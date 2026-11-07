@@ -17,7 +17,6 @@ use bytes::Bytes;
 
 use crate::error::{QdbError, Result};
 use crate::model::Compression;
-use qdb_storage::Payload;
 
 pub fn encode_schema(schema: &Schema) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
@@ -36,9 +35,6 @@ pub fn decode_schema(key: &str, bytes: &[u8]) -> Result<SchemaRef> {
 /// Segments whose compressed size is above this share of their raw size are stored
 /// uncompressed: decoding them is then free, at a small cost in space.
 const MIN_COMPRESSION_SAVING: f64 = 0.10;
-
-/// Average column size from which uncompressed segments are serialized in place by the store.
-const IN_PLACE_MIN_COLUMN_BYTES: usize = 128 << 10;
 
 /// Encode a segment with `compression`, falling back to no compression when it saves less
 /// than [`MIN_COMPRESSION_SAVING`]. Each IPC batch records its own codec, so readers handle
@@ -96,59 +92,6 @@ fn predicted_saving(batch: &RecordBatch) -> f64 {
         visit(&column.to_data(), &mut total, &mut saved);
     }
     if total == 0.0 { 0.0 } else { saved / total }
-}
-
-/// Encode a segment as a storage payload. Segments that end up uncompressed are returned as
-/// a writer of known length (found by a counting pass, which copies nothing), so stores that
-/// support it serialize straight into their destination instead of into an intermediate
-/// buffer first.
-pub fn encode_segment_payload(batch: &RecordBatch, compression: Compression) -> Result<Payload> {
-    if compression != Compression::None && predicted_saving(batch) >= MIN_COMPRESSION_SAVING {
-        let compressed = encode_batch(batch, compression)?;
-        if (compressed.len() as f64) <= raw_size(batch) as f64 * (1.0 - MIN_COMPRESSION_SAVING) {
-            return Ok(Payload::Bytes(compressed));
-        }
-    }
-    // Serializing in place moves the encoding into the store's (serial) write transaction, so
-    // it only pays off when columns are large; segments of many small columns are cheaper to
-    // encode in parallel up front.
-    let columns = batch.num_columns().max(1);
-    if raw_size(batch) / columns < IN_PLACE_MIN_COLUMN_BYTES {
-        return Ok(Payload::Bytes(encode_batch(batch, Compression::None)?));
-    }
-    let mut counter = Counter(0);
-    encode_into(batch, &mut counter)?;
-    let len = counter.0;
-    let batch = batch.clone();
-    Ok(Payload::Writer {
-        len,
-        write: Arc::new(move |out: &mut dyn std::io::Write| {
-            encode_into(&batch, out).map_err(std::io::Error::other)
-        }),
-    })
-}
-
-/// Write `batch` as an uncompressed Arrow IPC file to `out`.
-fn encode_into<W: std::io::Write>(batch: &RecordBatch, out: W) -> Result<()> {
-    let mut writer =
-        FileWriter::try_new_with_options(out, &batch.schema(), IpcWriteOptions::default())?;
-    writer.write(batch)?;
-    writer.finish()?;
-    Ok(())
-}
-
-/// A writer that only counts bytes.
-struct Counter(usize);
-
-impl std::io::Write for Counter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 += buf.len();
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
 }
 
 pub fn encode_batch(batch: &RecordBatch, compression: Compression) -> Result<Bytes> {
@@ -426,49 +369,5 @@ mod adaptive_tests {
         let raw = encode_batch(&b, Compression::None).unwrap();
         assert_eq!(adaptive.len(), raw.len());
         assert_eq!(decode_batch("k", adaptive, None, true, None).unwrap(), b);
-    }
-}
-
-#[cfg(test)]
-mod payload_tests {
-    use std::sync::Arc;
-
-    use arrow_array::{Float64Array, Int64Array, RecordBatch};
-
-    use super::*;
-
-    #[test]
-    fn writer_payloads_match_buffered_encoding() {
-        let mut state = 7u64;
-        let noise: Vec<f64> = (0..50_000)
-            .map(|_| {
-                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-                (state >> 11) as f64
-            })
-            .collect();
-        let batch = RecordBatch::try_from_iter(vec![(
-            "f",
-            Arc::new(Float64Array::from(noise)) as ArrayRef,
-        )])
-        .unwrap();
-        let payload = encode_segment_payload(&batch, Compression::Lz4).unwrap();
-        assert!(
-            matches!(payload, Payload::Writer { .. }),
-            "random data is stored raw"
-        );
-        let bytes = payload.clone().into_bytes().unwrap();
-        assert_eq!(bytes, encode_batch(&batch, Compression::None).unwrap());
-        assert_eq!(bytes.len(), payload.len());
-        assert_eq!(decode_batch("k", bytes, None, true, None).unwrap(), batch);
-
-        let repetitive = RecordBatch::try_from_iter(vec![(
-            "x",
-            Arc::new(Int64Array::from(vec![3; 50_000])) as ArrayRef,
-        )])
-        .unwrap();
-        assert!(matches!(
-            encode_segment_payload(&repetitive, Compression::Lz4).unwrap(),
-            Payload::Bytes(_)
-        ));
     }
 }

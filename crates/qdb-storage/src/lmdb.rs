@@ -9,25 +9,7 @@ use bytes::Bytes;
 use heed::types::{Bytes as RawBytes, Str};
 use heed::{CommitOrAbort, Database, Env, EnvOpenOptions, MdbError, RoTxn, WithoutTls};
 
-use crate::{Payload, PutMode, Result, Storage, StorageError};
-
-/// Counts the bytes passed through to the inner writer.
-struct Counted<'a, W: std::io::Write> {
-    inner: &'a mut W,
-    written: usize,
-}
-
-impl<W: std::io::Write> std::io::Write for Counted<'_, W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = self.inner.write(buf)?;
-        self.written += n;
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
-}
+use crate::{PutMode, Result, Storage, StorageError};
 
 // Windows allocates the whole map on disk up front, so start small there; the map doubles
 // automatically when full.
@@ -332,16 +314,6 @@ impl Storage for LmdbStorage {
     }
 
     async fn put_many(&self, items: Vec<(String, Bytes, PutMode)>) -> Result<()> {
-        self.put_payloads(
-            items
-                .into_iter()
-                .map(|(k, v, m)| (k, Payload::Bytes(v), m))
-                .collect(),
-        )
-        .await
-    }
-
-    async fn put_payloads(&self, items: Vec<(String, Payload, PutMode)>) -> Result<()> {
         let this = self.clone();
         let bytes = items.iter().map(|(k, v, _)| k.len() + v.len()).sum();
         blocking(move || {
@@ -350,26 +322,7 @@ impl Storage for LmdbStorage {
                     if *mode == PutMode::CreateNew && db.get(wtxn, key)?.is_some() {
                         return Err(StorageError::AlreadyExists(key.clone()).into());
                     }
-                    match value {
-                        Payload::Bytes(v) => db.put(wtxn, key, v)?,
-                        // Serialize straight into LMDB's reserved space: one copy fewer.
-                        Payload::Writer { len, write } => {
-                            db.put_reserved(wtxn, key, *len, |space| {
-                                let mut out = Counted {
-                                    inner: space,
-                                    written: 0,
-                                };
-                                write(&mut out)?;
-                                if out.written != *len {
-                                    return Err(std::io::Error::other(format!(
-                                        "payload writer produced {} bytes, expected {len}",
-                                        out.written
-                                    )));
-                                }
-                                Ok(())
-                            })?
-                        }
-                    }
+                    db.put(wtxn, key, value)?;
                 }
                 Ok(())
             })

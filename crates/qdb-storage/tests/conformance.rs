@@ -128,60 +128,6 @@ async fn check_backend(storage: Arc<dyn Storage>) {
         .await
         .unwrap();
 
-    let writer = |data: Vec<u8>, declared: usize| qdb_storage::Payload::Writer {
-        len: declared,
-        write: std::sync::Arc::new(move |out: &mut dyn std::io::Write| out.write_all(&data)),
-    };
-    storage
-        .put_payloads(vec![
-            (
-                "pay/w".into(),
-                writer(vec![5u8; 70_000], 70_000),
-                PutMode::CreateNew,
-            ),
-            (
-                "pay/b".into(),
-                Bytes::from_static(b"plain").into(),
-                PutMode::CreateNew,
-            ),
-        ])
-        .await
-        .unwrap();
-    assert_eq!(
-        storage.get("pay/w").await.unwrap().unwrap(),
-        Bytes::from(vec![5u8; 70_000])
-    );
-    assert_eq!(
-        storage.get("pay/b").await.unwrap().as_deref(),
-        Some(&b"plain"[..])
-    );
-    let err = storage
-        .put_payloads(vec![
-            (
-                "pay/c".into(),
-                Bytes::from_static(b"c").into(),
-                PutMode::CreateNew,
-            ),
-            (
-                "pay/bad".into(),
-                writer(vec![1u8; 10], 11),
-                PutMode::CreateNew,
-            ),
-        ])
-        .await;
-    assert!(
-        err.is_err(),
-        "a writer that produces the wrong length must fail"
-    );
-    assert_eq!(storage.get("pay/bad").await.unwrap(), None);
-    if storage.prefers_batched_writes() {
-        assert_eq!(storage.get("pay/c").await.unwrap(), None);
-    }
-    storage
-        .delete_many(&["pay/w".into(), "pay/b".into(), "pay/c".into()])
-        .await
-        .unwrap();
-
     let big = Bytes::from(vec![7u8; 3 << 20]);
     storage
         .put("big/obj", big.clone(), PutMode::Overwrite)
