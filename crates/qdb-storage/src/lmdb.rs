@@ -122,7 +122,9 @@ impl LmdbStorage {
         Ok(Self { inner, path })
     }
 
-    fn write_with<F>(&self, op: F) -> Result<()>
+    /// Run a write transaction, growing the map when it is full. `bytes` is roughly how much
+    /// the transaction writes, so the map can grow enough in one step.
+    fn write_with<F>(&self, bytes: usize, op: F) -> Result<()>
     where
         F: Fn(&mut heed::RwTxn<'_>, &Database<'static, Str, RawBytes>) -> Result<(), TxnError>,
     {
@@ -138,13 +140,15 @@ impl LmdbStorage {
             };
             match attempt {
                 Ok(()) => return Ok(()),
-                Err(TxnError::MapFull) => self.grow()?,
+                Err(TxnError::MapFull) => self.grow(bytes)?,
                 Err(TxnError::Other(e)) => return Err(e),
             }
         }
     }
 
-    fn grow(&self) -> Result<()> {
+    /// Grow the map to at least double its size and at least `2 * bytes` more, so one resize
+    /// usually suffices (each resize needs a moment with no values held).
+    fn grow(&self, bytes: usize) -> Result<()> {
         let _guard = self
             .inner
             .resize_lock
@@ -161,17 +165,40 @@ impl LmdbStorage {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
-        let new_size = self.inner.env.info().map_size.saturating_mul(2);
+        let old = self.inner.env.info().map_size;
+        // LMDB requires a multiple of the page size; 1 MiB is a multiple of every page size.
+        const ALIGN: usize = 1 << 20;
+        let new_size = old
+            .saturating_mul(2)
+            .max(old.saturating_add(bytes.saturating_mul(2)))
+            .div_ceil(ALIGN)
+            .saturating_mul(ALIGN);
         // SAFETY: the exclusive lock blocks new transactions and no read is pinned.
         unsafe { self.inner.env.resize(new_size) }.map_err(StorageError::backend)
     }
 
-    fn pin_txn(&self) -> Result<Arc<PinnedTxn>> {
-        let _guard = self
-            .inner
-            .resize_lock
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+    /// A shared hold on the resize lock. Without `wait`, returns `None` instead of blocking
+    /// while a resize holds it (callers on async workers then retry on the blocking pool).
+    fn read_guard(&self, wait: bool) -> Option<std::sync::RwLockReadGuard<'_, ()>> {
+        if wait {
+            return Some(
+                self.inner
+                    .resize_lock
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+        }
+        match self.inner.resize_lock.try_read() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
+    fn pin_txn(&self, wait: bool) -> Result<Option<Arc<PinnedTxn>>> {
+        let Some(_guard) = self.read_guard(wait) else {
+            return Ok(None);
+        };
         self.inner.pinned_readers.fetch_add(1, Ordering::AcqRel);
         // Constructed before opening so the counter is decremented even if opening fails.
         let mut pinned = PinnedTxn {
@@ -185,11 +212,13 @@ impl LmdbStorage {
                 .static_read_txn()
                 .map_err(StorageError::backend)?,
         );
-        Ok(Arc::new(pinned))
+        Ok(Some(Arc::new(pinned)))
     }
 
-    fn get_many_sync(&self, keys: &[String]) -> Result<Vec<Option<Bytes>>> {
-        let pinned = self.pin_txn()?;
+    fn get_many_sync(&self, keys: &[String], wait: bool) -> Result<Option<Vec<Option<Bytes>>>> {
+        let Some(pinned) = self.pin_txn(wait)? else {
+            return Ok(None);
+        };
         let txn = pinned.txn.as_ref().expect("open transaction");
         keys.iter()
             .map(|key| {
@@ -202,16 +231,15 @@ impl LmdbStorage {
                     })
                 }))
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()
+            .map(Some)
     }
 
-    fn list_sync(&self, prefix: &str) -> Result<Vec<String>> {
+    fn list_sync(&self, prefix: &str, wait: bool) -> Result<Option<Vec<String>>> {
         // Hold off map resizes while iterating over the memory map.
-        let _guard = self
-            .inner
-            .resize_lock
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+        let Some(_guard) = self.read_guard(wait) else {
+            return Ok(None);
+        };
         let rtxn = self.inner.env.read_txn().map_err(StorageError::backend)?;
         let iter = self
             .inner
@@ -222,7 +250,8 @@ impl LmdbStorage {
             item.map(|(k, _)| k.to_string())
                 .map_err(StorageError::backend)
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()
+        .map(Some)
     }
 }
 
@@ -258,23 +287,37 @@ where
 
 #[async_trait]
 impl Storage for LmdbStorage {
+    // Reads run inline: they are lookups in the memory map (no copying, since values are
+    // returned zero-copy), far cheaper than a hop to the blocking pool. Writes, which sync to
+    // disk, go through the blocking pool.
     async fn get(&self, key: &str) -> Result<Option<Bytes>> {
-        let this = self.clone();
-        let keys = vec![key.to_string()];
-        let mut values = blocking(move || this.get_many_sync(&keys)).await?;
+        let mut values = self.get_many(&[key.to_string()]).await?;
         Ok(values.pop().flatten())
     }
 
     async fn get_many(&self, keys: &[String]) -> Result<Vec<Option<Bytes>>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(values) = self.get_many_sync(keys, false)? {
+            return Ok(values);
+        }
+        // A map resize is in progress: wait for it off the async worker.
         let this = self.clone();
         let keys = keys.to_vec();
-        blocking(move || this.get_many_sync(&keys)).await
+        blocking(move || {
+            Ok(this
+                .get_many_sync(&keys, true)?
+                .expect("waited for the lock"))
+        })
+        .await
     }
 
     async fn put_many(&self, items: Vec<(String, Bytes, PutMode)>) -> Result<()> {
         let this = self.clone();
+        let bytes = items.iter().map(|(k, v, _)| k.len() + v.len()).sum();
         blocking(move || {
-            this.write_with(|wtxn, db| {
+            this.write_with(bytes, |wtxn, db| {
                 for (key, value, mode) in &items {
                     if *mode == PutMode::CreateNew && db.get(wtxn, key)?.is_some() {
                         return Err(StorageError::AlreadyExists(key.clone()).into());
@@ -298,8 +341,9 @@ impl Storage for LmdbStorage {
     async fn put(&self, key: &str, value: Bytes, mode: PutMode) -> Result<()> {
         let this = self.clone();
         let key = key.to_string();
+        let bytes = key.len() + value.len();
         blocking(move || {
-            this.write_with(|wtxn, db| {
+            this.write_with(bytes, |wtxn, db| {
                 if mode == PutMode::CreateNew && db.get(wtxn, &key)?.is_some() {
                     return Err(StorageError::AlreadyExists(key.clone()).into());
                 }
@@ -318,7 +362,7 @@ impl Storage for LmdbStorage {
         let this = self.clone();
         let keys = keys.to_vec();
         blocking(move || {
-            this.write_with(|wtxn, db| {
+            this.write_with(0, |wtxn, db| {
                 for key in &keys {
                     db.delete(wtxn, key)?;
                 }
@@ -329,9 +373,12 @@ impl Storage for LmdbStorage {
     }
 
     async fn list(&self, prefix: &str) -> Result<Vec<String>> {
+        if let Some(keys) = self.list_sync(prefix, false)? {
+            return Ok(keys);
+        }
         let this = self.clone();
         let prefix = prefix.to_string();
-        blocking(move || this.list_sync(&prefix)).await
+        blocking(move || Ok(this.list_sync(&prefix, true)?.expect("waited for the lock"))).await
     }
 
     fn describe(&self) -> String {

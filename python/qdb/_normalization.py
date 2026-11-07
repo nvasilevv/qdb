@@ -67,10 +67,19 @@ def _matrix_columns(df: pd.DataFrame) -> list[pa.Array] | None:
     matrix = df.to_numpy(copy=False)
     if matrix.ndim != 2 or not matrix.flags.c_contiguous:
         return None
-    code = f"{dtype.kind}{dtype.itemsize}"
-    names = [str(i) for i in range(df.shape[1])]
-    table = pa.table(_qdb.split_columns(matrix, code, names))
-    return [table.column(i).chunk(0) for i in range(table.num_columns)]
+    rows, cols = matrix.shape
+    column_bytes = rows * dtype.itemsize
+    # One buffer from pyarrow's memory pool (reused across writes, so no page fault per 4 KB on
+    # fresh memory), filled column by column in Rust; each column is a zero-copy slice of it.
+    buffer = pa.allocate_buffer(column_bytes * cols)
+    _qdb.split_columns_into(matrix, f"{dtype.kind}{dtype.itemsize}", buffer)
+    arrow_type = pa.from_numpy_dtype(dtype)
+    return [
+        pa.Array.from_buffers(
+            arrow_type, rows, [None, buffer.slice(i * column_bytes, column_bytes)]
+        )
+        for i in range(cols)
+    ]
 
 
 _COLUMN_METADATA: dict[np.dtype, dict[str, Any]] = {}
@@ -263,27 +272,20 @@ def _parse(normalization: str | None) -> dict[str, Any]:
 
 
 def _is_low_cardinality(column: pa.ChunkedArray) -> bool:
-    if column.num_chunks == 0 or len(column) == 0:
-        return False
-    sample = column.chunk(0)[:_CARDINALITY_SAMPLE]
+    """Whether at most ``_LOW_CARDINALITY`` of a sample of the column's values are distinct."""
+    sample = column.slice(0, _CARDINALITY_SAMPLE)
     if len(sample) == 0:
         return False
     return pc.count_distinct(sample).as_py() <= len(sample) * _LOW_CARDINALITY
 
 
-def _strings_via_dictionary(column: pa.ChunkedArray) -> np.ndarray:
-    encoded = column.combine_chunks().dictionary_encode()
-    values = encoded.dictionary.to_numpy(zero_copy_only=False)
-    return values[encoded.indices.to_numpy()]
-
-
 def _table_to_pandas(table: pa.Table) -> pd.DataFrame:
     """``table.to_pandas()``, faster for string columns before pandas 3.
 
-    Before pandas 3, strings become Python objects. pyarrow's default de-duplication of those
-    objects is slow; low-cardinality columns are decoded through a dictionary instead (one
-    object per distinct string) and the rest without de-duplication. pandas 3 keeps strings
-    in Arrow memory, so the default conversion is already fast there.
+    Before pandas 3, strings become Python objects. Low-cardinality columns are built in Rust,
+    one object per distinct value shared by its rows; the rest skip pyarrow's slow object
+    de-duplication. pandas 3 keeps strings in Arrow memory, so the default conversion is
+    already fast there.
     """
     if _PANDAS_MAJOR >= 3:
         return table.to_pandas()
@@ -300,8 +302,11 @@ def _table_to_pandas(table: pa.Table) -> pd.DataFrame:
             continue
         if pa.types.is_large_string(field.type) or pa.types.is_string(field.type):
             column = table.column(field.name)
-            if column.null_count == 0 and _is_low_cardinality(column):
-                special[field.name] = _strings_via_dictionary(column)
+            if _is_low_cardinality(column):
+                # One Python object per distinct value, shared by its rows.
+                objects = np.empty(len(column), dtype=object)
+                _qdb.strings_to_objects(column, objects, True)
+                special[field.name] = objects
     if not special or len(set(table.column_names)) != len(table.column_names):
         return table.to_pandas(deduplicate_objects=False)
     df = table.drop_columns(list(special)).to_pandas(deduplicate_objects=False)
@@ -362,7 +367,9 @@ def block_to_pandas(
         name = labels.get(index_column, index_column) if meta else index_column
         index = pd.DatetimeIndex(values, name=name, copy=False)
         if result.index_tz:
-            index = index.tz_localize("UTC").tz_convert(result.index_tz)
+            # pyarrow's own conversion, so the tzinfo matches the table path exactly (fixed
+            # offsets become pytz.FixedOffset there, for example).
+            index = index.tz_localize("UTC").tz_convert(pa.lib.string_to_tzinfo(result.index_tz))
     elif norm.get("kind") == "pandas_df" and (norm.get("index") or {}).get("type") == "range":
         info = norm["index"]
         step = info.get("step", 1)

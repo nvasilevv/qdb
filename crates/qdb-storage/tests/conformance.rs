@@ -222,3 +222,40 @@ async fn s3_backend() {
         .unwrap_or_default();
     check_backend(qdb_storage::open(&format!("{unique}{query}")).unwrap()).await;
 }
+
+/// Reads run inline on async workers; while a map resize waits for a held value, a new read
+/// must not block the worker (on a single-threaded runtime that would deadlock).
+#[cfg(feature = "lmdb")]
+#[tokio::test(flavor = "current_thread")]
+async fn lmdb_reads_during_growth_do_not_block_the_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = format!("lmdb://{}?map_size=1MB", dir.path().display());
+    let storage = qdb_storage::open(&uri).unwrap();
+    storage
+        .put("small", Bytes::from(vec![1u8; 1000]), PutMode::CreateNew)
+        .await
+        .unwrap();
+    let held = storage.get("small").await.unwrap().unwrap();
+    let writer = {
+        let storage = storage.clone();
+        tokio::spawn(async move {
+            storage
+                .put("big", Bytes::from(vec![2u8; 4 << 20]), PutMode::CreateNew)
+                .await
+        })
+    };
+    // Let the writer reach the resize, which now waits for `held`.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let reader = {
+        let storage = storage.clone();
+        tokio::spawn(async move { storage.get("small").await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    drop(held);
+    let start = std::time::Instant::now();
+    // The reader's value is released before awaiting the writer, in case it needs to resize
+    // again.
+    assert_eq!(reader.await.unwrap().unwrap().unwrap().len(), 1000);
+    writer.await.unwrap().unwrap();
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
+}

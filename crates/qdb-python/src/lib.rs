@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 use pyo3::create_exception;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
-use pyo3::types::{PyByteArray, PyBytes};
+use pyo3::types::PyBytes;
 use pyo3_arrow::{PySchema, PyTable};
 use qdb_core::{
     Arctic, AsOf, Compression, Description, InputTable, Library, LibraryOptions, QdbError,
@@ -242,7 +242,7 @@ struct PyReadResult {
     #[pyo3(get)]
     first_row: u64,
     /// Pandas fast path: data columns as one column-major block (see `pandas_block.rs`).
-    block: Option<(Py<PyByteArray>, Option<Py<PyByteArray>>)>,
+    block: Option<(Py<PyAny>, Option<Py<PyAny>>)>,
     #[pyo3(get)]
     block_dtype: Option<String>,
     #[pyo3(get)]
@@ -274,10 +274,7 @@ impl PyReadResult {
 
     /// Take `(data, index)`: `data` holds `len(block_columns)` columns of `block_rows` values
     /// of `block_dtype`, column after column; `index` holds int64 timestamps (or None).
-    fn take_block(
-        &mut self,
-        py: Python<'_>,
-    ) -> PyResult<(Py<PyByteArray>, Option<Py<PyByteArray>>)> {
+    fn take_block(&mut self, py: Python<'_>) -> PyResult<(Py<PyAny>, Option<Py<PyAny>>)> {
         let _ = py;
         self.block
             .take()
@@ -686,8 +683,9 @@ fn _qdb(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("FORMAT_VERSION", qdb_core::FORMAT_VERSION)?;
-    m.add_function(wrap_pyfunction!(convert::split_columns, m)?)?;
+    m.add_function(wrap_pyfunction!(convert::split_columns_into, m)?)?;
     m.add_function(wrap_pyfunction!(convert::strings_from_objects, m)?)?;
+    m.add_function(wrap_pyfunction!(convert::strings_to_objects, m)?)?;
     m.add_class::<PyArctic>()?;
     m.add_class::<PyLibrary>()?;
     m.add_class::<PyVersionInfo>()?;

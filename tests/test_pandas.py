@@ -435,3 +435,35 @@ def test_block_path_falls_back_when_it_does_not_apply(small_lib):
     small_lib.write("keyed", keyed)
     assert not _uses_block(small_lib, "keyed")
     assert_frame_equal(small_lib.read("keyed").data, keyed)
+
+
+def test_fixed_offset_timezone_matches_between_read_paths(small_lib):
+    idx = pd.date_range("2024-01-01", periods=4, tz="+05:30", name="t")
+    floats = pd.DataFrame({"a": np.arange(4.0), "b": np.arange(4.0)}, index=idx)
+    mixed = pd.DataFrame({"a": np.arange(4.0), "b": np.arange(4)}, index=idx)
+    small_lib.write("floats", floats)  # block path
+    small_lib.write("mixed", mixed)  # table path
+    assert _uses_block(small_lib, "floats") and not _uses_block(small_lib, "mixed")
+    a = small_lib.read("floats").data
+    b = small_lib.read("mixed").data
+    assert type(a.index.tz) is type(b.index.tz)
+    pd.testing.assert_index_equal(a.index, b.index)
+
+
+@pytest.mark.skipif(
+    int(pd.__version__.split(".")[0]) >= 3, reason="pandas 3 keeps strings in Arrow"
+)
+def test_low_cardinality_strings_share_objects_with_correct_refcounts(small_lib):
+    import sys
+
+    values = ["alpha", "beta", None, "alpha", "gamma", "alpha"] * 500
+    small_lib.write("s", pd.DataFrame({"s": values}))
+    out = small_lib.read("s").data["s"].to_numpy()
+    first = out[0]
+    assert all(out[i] is first for i in range(0, len(out), 6))
+    occurrences = sum(1 for v in out if v is first)
+    # One reference per occurrence plus the local name and getrefcount's argument.
+    assert sys.getrefcount(first) - 2 >= occurrences
+    assert sys.getrefcount(first) - 2 <= occurrences + 2
+    assert out[2] is None
+    del out

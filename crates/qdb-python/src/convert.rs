@@ -2,13 +2,9 @@
 
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, RecordBatch, make_array};
-use arrow_buffer::MutableBuffer;
-use arrow_data::ArrayData;
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::DataType;
 use pyo3::buffer::PyUntypedBuffer;
 use pyo3::prelude::*;
-use pyo3_arrow::PyTable;
 
 use crate::InvalidInput;
 
@@ -81,74 +77,45 @@ fn transpose(src: usize, rows: usize, cols: usize, item: usize, out: &[usize]) {
     });
 }
 
-/// Split a C-contiguous 2-D NumPy array (rows x columns) of one numeric dtype into one
-/// contiguous Arrow column per matrix column, returned as an Arrow table.
+/// Transpose a C-contiguous 2-D NumPy array (rows x columns) of one numeric dtype into
+/// `dest`, a mutable buffer (from pyarrow's memory pool) of `rows * columns * itemsize` bytes,
+/// column after column.
 ///
 /// pandas stores a DataFrame built from a 2-D array as one block whose columns are strided;
 /// converting those column by column costs a slow strided copy each.
 #[pyfunction]
-pub fn split_columns(
+pub fn split_columns_into(
     py: Python<'_>,
     array: &Bound<'_, PyAny>,
     dtype: &str,
-    names: Vec<String>,
-) -> PyResult<PyTable> {
-    let (data_type, item) = arrow_type(dtype)
+    dest: &Bound<'_, PyAny>,
+) -> PyResult<()> {
+    let (_, item) = arrow_type(dtype)
         .ok_or_else(|| InvalidInput::new_err(format!("unsupported dtype '{dtype}'")))?;
     let buffer = PyUntypedBuffer::get(array)?;
     if buffer.dimensions() != 2 || !buffer.is_c_contiguous() || buffer.item_size() != item {
         return Err(InvalidInput::new_err(
-            "split_columns needs a C-contiguous 2-D array of the given dtype",
+            "split_columns_into needs a C-contiguous 2-D array of the given dtype",
         ));
     }
     let (rows, cols) = (buffer.shape()[0], buffer.shape()[1]);
-    if cols != names.len() {
-        return Err(InvalidInput::new_err("one name per column is required"));
-    }
     let bytes = rows
         .checked_mul(item)
+        .and_then(|b| b.checked_mul(cols))
         .ok_or_else(|| InvalidInput::new_err("array too large"))?;
-    let mut outputs: Vec<MutableBuffer> = (0..cols)
-        .map(|_| {
-            let mut b = MutableBuffer::with_capacity(bytes);
-            // SAFETY: every byte is written by `transpose` before the buffer is read.
-            unsafe { b.set_len(bytes) };
-            b
-        })
-        .collect();
-    let out_ptrs: Vec<usize> = outputs
-        .iter_mut()
-        .map(|b| b.as_mut_ptr() as usize)
-        .collect();
+    if !dest.getattr("is_mutable")?.extract::<bool>()? || dest.len()? < bytes {
+        return Err(InvalidInput::new_err(
+            "destination buffer is too small or not mutable",
+        ));
+    }
+    let base: usize = dest.getattr("address")?.extract()?;
+    let column_bytes = rows * item;
+    let out_ptrs: Vec<usize> = (0..cols).map(|c| base + c * column_bytes).collect();
     let src = buffer.buf_ptr() as usize;
-    // The buffer (and so the NumPy array) stays alive until the end of this function.
+    // `buffer` keeps the NumPy array alive and `dest` is held by the caller throughout.
     py.detach(|| transpose(src, rows, cols, item, &out_ptrs));
     drop(buffer);
-
-    let columns = outputs
-        .into_iter()
-        .map(|b| {
-            let data = ArrayData::builder(data_type.clone())
-                .len(rows)
-                .add_buffer(b.into())
-                .build()
-                .map_err(|e| InvalidInput::new_err(e.to_string()))?;
-            Ok(make_array(data))
-        })
-        .collect::<PyResult<Vec<ArrayRef>>>()?;
-    let schema = Arc::new(Schema::new(
-        names
-            .iter()
-            .map(|n| Field::new(n, data_type.clone(), true))
-            .collect::<Vec<_>>(),
-    ));
-    let batch = RecordBatch::try_new_with_options(
-        schema.clone(),
-        columns,
-        &arrow_array::RecordBatchOptions::new().with_row_count(Some(rows)),
-    )
-    .map_err(|e| InvalidInput::new_err(e.to_string()))?;
-    PyTable::try_new(vec![batch], schema)
+    Ok(())
 }
 
 /// Convert a 1-D NumPy object array of Python `str` (with `None` or NaN for missing values)
@@ -220,4 +187,161 @@ pub fn strings_from_objects(
     )
     .map_err(|e| InvalidInput::new_err(e.to_string()))?;
     Ok(Some(pyo3_arrow::PyArray::from_array_ref(Arc::new(array))))
+}
+
+/// FxHash (as used by rustc): far faster than the default SipHash for short keys; the keys
+/// here are column values, not attacker-chosen in a way that matters for a one-off read.
+#[derive(Default, Clone, Copy)]
+struct FxBuild;
+
+struct FxHasher(u64);
+
+impl std::hash::BuildHasher for FxBuild {
+    type Hasher = FxHasher;
+    fn build_hasher(&self) -> FxHasher {
+        FxHasher(0)
+    }
+}
+
+impl std::hash::Hasher for FxHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+        let (words, rest) = bytes.as_chunks::<8>();
+        for word in words {
+            let word = u64::from_le_bytes(*word);
+            self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(SEED);
+        }
+        for &b in rest {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(SEED);
+        }
+    }
+    fn finish(&self) -> u64 {
+        // MurmurHash3 fmix64: spread entropy into the low bits the table indexes by (plain
+        // FxHash leaves them nearly constant for keys that differ only in their last bytes).
+        let mut h = self.0;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        h ^ (h >> 33)
+    }
+}
+
+/// Fill `out`, a 1-D NumPy object array (as from `np.empty(n, dtype=object)`), with Python
+/// `str` objects for an Arrow string column (`None` for nulls). With `dedup`, equal strings
+/// share one object, which is faster and smaller for low-cardinality columns.
+#[pyfunction]
+pub fn strings_to_objects(
+    py: Python<'_>,
+    column: pyo3_arrow::PyChunkedArray,
+    out: &Bound<'_, PyAny>,
+    dedup: bool,
+) -> PyResult<()> {
+    use arrow_array::Array;
+    use arrow_array::cast::AsArray;
+    use pyo3::ffi;
+
+    let (chunks, _field) = column.into_inner();
+    let total: usize = chunks.iter().map(|c| c.len()).sum();
+    let buffer = PyUntypedBuffer::get(out)?;
+    if buffer.dimensions() != 1
+        || buffer.shape()[0] != total
+        || buffer.item_size() != std::mem::size_of::<*mut ffi::PyObject>()
+        || buffer.format().to_bytes() != b"O"
+        || buffer.readonly()
+    {
+        return Err(InvalidInput::new_err(
+            "out must be a writable 1-D object array with one slot per value",
+        ));
+    }
+    let slots = buffer.buf_ptr() as *mut *mut ffi::PyObject;
+    let none = py.None();
+    let mut cache: std::collections::HashMap<&[u8], *mut ffi::PyObject, FxBuild> =
+        std::collections::HashMap::with_hasher(FxBuild);
+    let put = |i: usize, obj: *mut ffi::PyObject| {
+        // SAFETY: `i < total`; the slot holds an owned reference (None initially) which is
+        // released after the new owned reference is stored. The GIL is held throughout.
+        unsafe {
+            let old = *slots.add(i);
+            *slots.add(i) = obj;
+            ffi::Py_XDECREF(old);
+        }
+    };
+    let new_str = |s: &[u8]| -> PyResult<*mut ffi::PyObject> {
+        // SAFETY: valid UTF-8 bytes (Arrow strings) and the GIL is held.
+        let obj = unsafe {
+            ffi::PyUnicode_FromStringAndSize(s.as_ptr() as *const _, s.len() as ffi::Py_ssize_t)
+        };
+        if obj.is_null() {
+            Err(PyErr::fetch(py))
+        } else {
+            Ok(obj)
+        }
+    };
+    let mut i = 0;
+    let mut result = Ok(());
+    'outer: for chunk in &chunks {
+        let values: Box<dyn Iterator<Item = Option<&[u8]>>> = match chunk.data_type() {
+            DataType::LargeUtf8 => Box::new(
+                chunk
+                    .as_string::<i64>()
+                    .iter()
+                    .map(|v| v.map(str::as_bytes)),
+            ),
+            DataType::Utf8 => Box::new(
+                chunk
+                    .as_string::<i32>()
+                    .iter()
+                    .map(|v| v.map(str::as_bytes)),
+            ),
+            DataType::Utf8View => {
+                Box::new(chunk.as_string_view().iter().map(|v| v.map(str::as_bytes)))
+            }
+            other => {
+                result = Err(InvalidInput::new_err(format!(
+                    "not a string column: {other}"
+                )));
+                break 'outer;
+            }
+        };
+        for value in values {
+            let obj = match value {
+                None => none.clone_ref(py).into_ptr(),
+                Some(s) if dedup => match cache.get(s) {
+                    // SAFETY: cached objects are alive (the cache owns a reference).
+                    Some(&obj) => unsafe {
+                        ffi::Py_INCREF(obj);
+                        obj
+                    },
+                    None => match new_str(s) {
+                        Ok(obj) => {
+                            // SAFETY: one extra reference for the cache.
+                            unsafe { ffi::Py_INCREF(obj) };
+                            cache.insert(s, obj);
+                            obj
+                        }
+                        Err(e) => {
+                            result = Err(e);
+                            break 'outer;
+                        }
+                    },
+                },
+                Some(s) => match new_str(s) {
+                    Ok(obj) => obj,
+                    Err(e) => {
+                        result = Err(e);
+                        break 'outer;
+                    }
+                },
+            };
+            put(i, obj);
+            i += 1;
+        }
+    }
+    for (_, obj) in cache.drain() {
+        // SAFETY: release the cache's reference; the array keeps its own.
+        unsafe { ffi::Py_DECREF(obj) };
+    }
+    drop(buffer);
+    result
 }

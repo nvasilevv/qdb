@@ -1,5 +1,5 @@
 //! Fast path for reads into pandas: copy the decoded data once, straight into the layout of a
-//! pandas 2-D block, in memory Python owns (a `bytearray`, so the DataFrame stays writable).
+//! pandas 2-D block, in a mutable pyarrow buffer (so the DataFrame stays writable).
 //!
 //! Used for the common case of a frame whose data columns all have one plain NumPy numeric
 //! dtype and no nulls; everything else goes through the Arrow table and pyarrow.
@@ -7,7 +7,6 @@
 use arrow_array::{Array, RecordBatch};
 use arrow_schema::{DataType, TimeUnit};
 use pyo3::prelude::*;
-use pyo3::types::PyByteArray;
 use qdb_core::ReadResult;
 
 pub struct Layout {
@@ -141,20 +140,17 @@ pub fn layout(result: &ReadResult) -> Option<Layout> {
     })
 }
 
-/// A new `bytearray` of `len` bytes whose contents are left uninitialized.
-fn uninit_bytearray(py: Python<'_>, len: usize) -> PyResult<(Bound<'_, PyByteArray>, usize)> {
-    let len = isize::try_from(len).map_err(|_| crate::InvalidInput::new_err("result too large"))?;
-    // SAFETY: a null source asks CPython for an uninitialized buffer of `len` bytes.
-    let array = unsafe {
-        Bound::from_owned_ptr_or_err(
-            py,
-            pyo3::ffi::PyByteArray_FromStringAndSize(std::ptr::null(), len),
-        )?
-        .cast_into_unchecked::<PyByteArray>()
-    };
-    // SAFETY: `array` is a bytearray we just created.
-    let ptr = unsafe { pyo3::ffi::PyByteArray_AsString(array.as_ptr()) } as usize;
-    Ok((array, ptr))
+/// A mutable buffer of `len` bytes from pyarrow's memory pool, contents uninitialized.
+///
+/// The pool (jemalloc/mimalloc) reuses freed memory, so large results do not pay a page fault
+/// per 4 KB on every read the way a fresh system allocation does. NumPy views of these buffers
+/// are writable.
+fn pool_buffer(py: Python<'_>, len: usize) -> PyResult<(Bound<'_, PyAny>, usize)> {
+    let buffer = py
+        .import(pyo3::intern!(py, "pyarrow"))?
+        .call_method1(pyo3::intern!(py, "allocate_buffer"), (len,))?;
+    let address: usize = buffer.getattr(pyo3::intern!(py, "address"))?.extract()?;
+    Ok((buffer, address))
 }
 
 /// Copy `column` of `batch` into `dest`.
@@ -175,16 +171,12 @@ pub fn fill<'py>(
     py: Python<'py>,
     result: ReadResult,
     layout: &Layout,
-) -> PyResult<(
-    Bound<'py, PyByteArray>,
-    Option<Bound<'py, PyByteArray>>,
-    usize,
-)> {
+) -> PyResult<(Bound<'py, PyAny>, Option<Bound<'py, PyAny>>, usize)> {
     let rows = result.num_rows();
     let column_bytes = rows * layout.item;
-    let (block, block_ptr) = uninit_bytearray(py, column_bytes * layout.data.len())?;
+    let (block, block_ptr) = pool_buffer(py, column_bytes * layout.data.len())?;
     let index = if layout.index.is_some() {
-        Some(uninit_bytearray(py, rows * 8)?)
+        Some(pool_buffer(py, rows * 8)?)
     } else {
         None
     };

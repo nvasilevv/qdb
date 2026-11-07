@@ -52,6 +52,9 @@ pub trait Storage: Send + Sync + Debug {
     /// Fetch several objects, in the order given.
     async fn get_many(&self, keys: &[String]) -> Result<Vec<Option<Bytes>>> {
         use futures::{StreamExt, TryStreamExt};
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
         let fetches: Vec<_> = keys.iter().map(|k| self.get(k)).collect();
         futures::stream::iter(fetches)
             .buffered(16)

@@ -17,9 +17,9 @@ use crate::model::{
 
 const IO_CONCURRENCY: usize = 16;
 const MAX_COMMIT_ATTEMPTS: usize = 32;
-/// Bytes of segments per write transaction on stores with batched writes. Small batches keep
-/// the disk streaming while later segments encode (measured faster than large batches).
-const BATCH_WRITE_BYTES: usize = 8 << 20;
+/// Bytes of segments per write transaction on stores with batched writes. Moderate batches
+/// keep the disk streaming while later segments encode; 8-64 MB measured within noise.
+const BATCH_WRITE_BYTES: usize = 32 << 20;
 /// Segments fetched per `get_many` on reads.
 const FETCH_BATCH: usize = 64;
 /// Segments smaller than this are decoded on the calling task rather than the blocking pool.
@@ -524,7 +524,7 @@ impl Library {
                 })
             })
             .buffered(IO_CONCURRENCY);
-        // Local transactional stores: segments are written in batches of ~8 MB.
+        // Local transactional stores: segments are written in batches of ~32 MB.
         let mut written = Vec::new();
         let mut pending: Vec<(String, bytes::Bytes, PutMode)> = Vec::new();
         let mut pending_bytes = 0;
@@ -899,7 +899,7 @@ impl Library {
         // untouched rows in place as windows of the same segment files; only the index column
         // is read to find the window boundaries, and only the new rows are written.
         let bare = frame::bare_schema(schema.fields().iter().cloned());
-        let small_window = (self.options.rows_per_segment / 4).max(1);
+        let small_window = (self.options.rows_per_segment / 8).max(1);
         let all_fields: Vec<usize> = (0..schema.fields().len()).collect();
         let mut head_rows: Vec<RecordBatch> = Vec::new();
         let mut tail_rows: Vec<RecordBatch> = Vec::new();

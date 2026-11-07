@@ -1362,9 +1362,9 @@ async fn repeated_small_updates_keep_fragmentation_bounded() {
     }
     let desc = lib.get_description("sym", &AsOf::Latest).await.unwrap();
     assert_eq!(desc.num_rows, 1_000);
-    // Every kept window is at least a quarter segment; new rows join small neighbours.
+    // Every kept window is at least an eighth of a segment; new rows join small neighbours.
     assert!(
-        desc.num_row_slices <= 1_000 / 250 * 2 + 200 / 2,
+        desc.num_row_slices <= 1_000 / 125 * 2 + 200 / 2,
         "{} slices",
         desc.num_row_slices
     );

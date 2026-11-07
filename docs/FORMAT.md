@@ -72,7 +72,7 @@ uncompressed. Each IPC batch records its own codec, so readers handle both.
 - `offset` (format version 2 only, optional): the entry is a window into its segment file,
   covering `row_end - row_start` rows starting at row `offset` of the file. Absent means the
   entry covers the whole file. `update` uses windows to keep the untouched rows of a segment
-  without rewriting them; windows smaller than a quarter of `rows_per_segment` are rewritten
+  without rewriting them; windows smaller than an eighth of `rows_per_segment` are rewritten
   instead. An index object containing any window has `format_version: 2`, so older readers
   reject it rather than misread it; all other objects keep `format_version: 1`. Several
   entries (and versions) may reference the same file; garbage collection keeps a file while
