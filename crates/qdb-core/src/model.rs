@@ -4,8 +4,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{QdbError, Result};
 
-/// Bumped on any change older readers cannot interpret.
-pub const FORMAT_VERSION: u32 = 1;
+/// Newest format this build reads. Bumped on any change older readers cannot interpret.
+pub const FORMAT_VERSION: u32 = 2;
+/// Format written for objects that use no version-2 features, so older readers keep working.
+pub(crate) const BASE_FORMAT_VERSION: u32 = 1;
+/// Index objects with windowed segment references (`SegmentEntry::offset`).
+pub(crate) const WINDOWED_INDEX_FORMAT_VERSION: u32 = 2;
 
 pub const DEFAULT_ROWS_PER_SEGMENT: usize = 100_000;
 pub const DEFAULT_COLUMNS_PER_SEGMENT: usize = 127;
@@ -83,6 +87,11 @@ pub struct SegmentEntry {
     /// First/last index value in nanoseconds, for timeseries-indexed symbols.
     pub index_start: Option<i64>,
     pub index_end: Option<i64>,
+    /// A window into the segment file: the entry covers `row_end - row_start` rows starting
+    /// at this row of the file. Absent means the whole file. Windows (format version 2) let
+    /// `update` keep the untouched rows of a segment without rewriting them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
 }
 
 /// Describes the physical layout of one version. Shared by versions whose data is equal.

@@ -11,12 +11,17 @@ use crate::error::{QdbError, Result};
 use crate::frame::{self, Frame, InputTable};
 use crate::keys::{self, LibraryKeys};
 use crate::model::{
-    FORMAT_VERSION, IndexRecord, LibraryOptions, SegmentEntry, SnapshotRecord, VersionRecord,
-    check_format, from_json, to_json,
+    BASE_FORMAT_VERSION, IndexRecord, LibraryOptions, SegmentEntry, SnapshotRecord, VersionRecord,
+    WINDOWED_INDEX_FORMAT_VERSION, check_format, from_json, to_json,
 };
 
 const IO_CONCURRENCY: usize = 16;
 const MAX_COMMIT_ATTEMPTS: usize = 32;
+const BATCH_WRITE_BYTES: usize = 128 << 20;
+/// Segments fetched per `get_many` on reads.
+const FETCH_BATCH: usize = 64;
+/// Segments smaller than this are decoded on the calling task rather than the blocking pool.
+const INLINE_DECODE_BYTES: usize = 256 << 10;
 
 /// Which version of a symbol to read.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -163,6 +168,21 @@ pub struct Library {
     options: LibraryOptions,
 }
 
+/// Objects to create atomically with a version record. On stores with batched writes this
+/// includes the last data segments, so a small write commits in a single transaction.
+struct PendingIndex {
+    key: String,
+    bytes: bytes::Bytes,
+    unflushed: Vec<(String, bytes::Bytes, PutMode)>,
+}
+
+/// Segments written (or queued) by [`Library::write_segments`].
+struct WrittenSegments {
+    segments: Vec<SegmentEntry>,
+    /// Encoded segments not yet stored; they go into the commit transaction.
+    unflushed: Vec<(String, bytes::Bytes, PutMode)>,
+}
+
 enum Base {
     /// Plain write: take the next free version number.
     Any,
@@ -183,6 +203,76 @@ fn row_slices(index: &IndexRecord) -> Vec<&[SegmentEntry]> {
         .segments
         .chunk_by(|a, b| a.row_start == b.row_start)
         .collect()
+}
+
+/// One segment to fetch and decode for [`Library::fetch_slices`].
+struct Job {
+    slice: usize,
+    group: usize,
+    key: String,
+    cols: Vec<usize>,
+    window: Option<(usize, usize)>,
+}
+
+async fn decode_job(
+    item: Result<(Job, Option<bytes::Bytes>)>,
+    owned: bool,
+) -> Result<(usize, usize, Vec<usize>, RecordBatch)> {
+    let (job, bytes) = item?;
+    let Job {
+        slice,
+        group,
+        key,
+        cols,
+        window,
+    } = job;
+    let bytes = bytes.ok_or_else(|| QdbError::corrupt(&key, "segment is missing"))?;
+    let small = bytes.len() < INLINE_DECODE_BYTES;
+    let decode = move || {
+        codec::decode_batch(&key, bytes, Some(cols.clone()), owned, window)
+            .map(|b| (slice, group, cols, b))
+    };
+    if small {
+        decode()
+    } else {
+        tokio::task::spawn_blocking(decode)
+            .await
+            .map_err(|e| QdbError::Storage(StorageError::Backend(e.to_string())))?
+    }
+}
+
+/// Entries for rows `from..to` of one row slice (all its groups), as windows of the same
+/// segment files. `ns` holds the slice's index values.
+fn windows(slice: &[SegmentEntry], from: usize, to: usize, ns: &[i64]) -> Vec<SegmentEntry> {
+    slice
+        .iter()
+        .map(|s| SegmentEntry {
+            key: s.key.clone(),
+            row_start: 0,
+            row_end: (to - from) as u64,
+            group: s.group,
+            index_start: Some(ns[from]),
+            index_end: Some(ns[to - 1]),
+            offset: Some(s.offset.unwrap_or(0) + from as u64),
+        })
+        .collect()
+}
+
+/// Concatenate row slices, assigning consecutive row numbers.
+fn renumber(slices: impl Iterator<Item = Vec<SegmentEntry>>) -> Vec<SegmentEntry> {
+    let mut row = 0;
+    let mut out = Vec::new();
+    for slice in slices {
+        let Some(first) = slice.first() else { continue };
+        let len = first.row_end - first.row_start;
+        for mut s in slice {
+            s.row_start = row;
+            s.row_end = row + len;
+            out.push(s);
+        }
+        row += len;
+    }
+    out
 }
 
 impl Library {
@@ -236,12 +326,20 @@ impl Library {
     }
 
     async fn load_versions(&self, symbol: &str, versions: &[u64]) -> Result<Vec<VersionRecord>> {
-        let records: Vec<Option<VersionRecord>> = futures::stream::iter(versions.iter().copied())
-            .map(|v| self.load_version(symbol, v))
-            .buffered(IO_CONCURRENCY)
-            .try_collect()
-            .await?;
-        Ok(records.into_iter().flatten().collect())
+        let keys: Vec<String> = versions
+            .iter()
+            .map(|v| self.keys.version(symbol, *v))
+            .collect();
+        let values = self.storage.get_many(&keys).await?;
+        let mut records = Vec::with_capacity(values.len());
+        for (key, value) in keys.iter().zip(values) {
+            if let Some(bytes) = value {
+                let record: VersionRecord = from_json(key, &bytes)?;
+                check_format(key, record.format_version)?;
+                records.push(record);
+            }
+        }
+        Ok(records)
     }
 
     async fn latest(&self, symbol: &str) -> Result<Option<VersionRecord>> {
@@ -307,12 +405,16 @@ impl Library {
 
     async fn all_snapshots(&self) -> Result<Vec<SnapshotRecord>> {
         let keys = self.storage.list(&self.keys.snapshots_prefix()).await?;
-        let records: Vec<Option<SnapshotRecord>> = futures::stream::iter(keys)
-            .map(|k| async move { self.get_json::<SnapshotRecord>(&k).await })
-            .buffered(IO_CONCURRENCY)
-            .try_collect()
-            .await?;
-        Ok(records.into_iter().flatten().collect())
+        let values = self.storage.get_many(&keys).await?;
+        let mut records = Vec::with_capacity(values.len());
+        for (key, value) in keys.iter().zip(values) {
+            if let Some(bytes) = value {
+                let record: SnapshotRecord = from_json(key, &bytes)?;
+                check_format(key, record.format_version)?;
+                records.push(record);
+            }
+        }
+        Ok(records)
     }
 
     // ---------------------------------------------------------------- write path
@@ -324,7 +426,7 @@ impl Library {
         frame: &Frame,
         groups: &[Vec<usize>],
         row_offset: u64,
-    ) -> Result<Vec<SegmentEntry>> {
+    ) -> Result<WrittenSegments> {
         let fields: Vec<FieldRef> = frame.schema.fields().iter().cloned().collect();
         let schema = frame::bare_schema(fields.clone());
         let batches = frame
@@ -363,6 +465,7 @@ impl Library {
                     group,
                     index_start,
                     index_end,
+                    offset: None,
                 };
                 jobs.push((entry, batch));
             }
@@ -371,24 +474,46 @@ impl Library {
 
         let compression = self.options.compression;
         let storage = self.storage.clone();
-        let written: Vec<SegmentEntry> = futures::stream::iter(jobs)
+        let batched = storage.prefers_batched_writes();
+        let mut encoded = futures::stream::iter(jobs)
             .map(|(entry, batch)| {
                 let storage = storage.clone();
                 tokio::spawn(async move {
-                    let bytes = codec::encode_batch(&batch, compression)?;
+                    let bytes = codec::encode_segment(&batch, compression)?;
+                    if batched {
+                        return Ok::<_, QdbError>((entry, Some(bytes)));
+                    }
                     storage.put(&entry.key, bytes, PutMode::CreateNew).await?;
-                    Ok::<_, QdbError>(entry)
+                    Ok((entry, None))
                 })
             })
-            .buffered(IO_CONCURRENCY)
-            .map(|joined| {
-                joined.map_err(|e| QdbError::Storage(StorageError::Backend(e.to_string())))?
-            })
-            .try_collect()
-            .await?;
-        Ok(written)
+            .buffered(IO_CONCURRENCY);
+        // Local transactional stores: one transaction per ~64 MB instead of one per segment.
+        let mut written = Vec::new();
+        let mut pending: Vec<(String, bytes::Bytes, PutMode)> = Vec::new();
+        let mut pending_bytes = 0;
+        while let Some(joined) = encoded.next().await {
+            let (entry, bytes) =
+                joined.map_err(|e| QdbError::Storage(StorageError::Backend(e.to_string())))??;
+            if let Some(bytes) = bytes {
+                pending_bytes += bytes.len();
+                pending.push((entry.key.clone(), bytes, PutMode::CreateNew));
+                if pending_bytes >= BATCH_WRITE_BYTES {
+                    self.storage.put_many(std::mem::take(&mut pending)).await?;
+                    pending_bytes = 0;
+                }
+            }
+            written.push(entry);
+        }
+        Ok(WrittenSegments {
+            segments: written,
+            unflushed: pending,
+        })
     }
 
+    /// Serialize an index object. It is written immediately on stores without batched
+    /// writes, otherwise together with the version record in [`Library::commit`].
+    #[allow(clippy::too_many_arguments)]
     async fn put_index(
         &self,
         symbol: &str,
@@ -397,29 +522,51 @@ impl Library {
         num_rows: u64,
         column_groups: Vec<Vec<usize>>,
         segments: Vec<SegmentEntry>,
-    ) -> Result<String> {
+        unflushed: Vec<(String, bytes::Bytes, PutMode)>,
+    ) -> Result<PendingIndex> {
+        let windowed = segments.iter().any(|s| s.offset.is_some());
         let record = IndexRecord {
-            format_version: FORMAT_VERSION,
+            format_version: if windowed {
+                WINDOWED_INDEX_FORMAT_VERSION
+            } else {
+                BASE_FORMAT_VERSION
+            },
             schema: codec::encode_schema(schema)?,
             index_column,
             num_rows,
             column_groups,
             segments,
         };
-        let key = self.keys.new_index(symbol);
-        self.storage
-            .put(&key, to_json(&record), PutMode::CreateNew)
-            .await?;
-        Ok(key)
+        let pending = PendingIndex {
+            key: self.keys.new_index(symbol),
+            bytes: to_json(&record),
+            unflushed,
+        };
+        if !self.storage.prefers_batched_writes() {
+            self.storage
+                .put(&pending.key, pending.bytes.clone(), PutMode::CreateNew)
+                .await?;
+        }
+        Ok(pending)
     }
 
-    /// Atomically create the next version. `make` receives the version number.
+    /// Atomically create the next version. `make` receives the version number. On stores
+    /// with batched writes the index, version record and symbol entry go in one transaction.
     async fn commit(
         &self,
         symbol: &str,
         base: Base,
+        index: Option<&PendingIndex>,
         make: impl Fn(u64) -> VersionRecord,
     ) -> Result<VersionRecord> {
+        let batched = self.storage.prefers_batched_writes();
+        let symbol_entry = || {
+            (
+                self.keys.symbol(symbol),
+                bytes::Bytes::from(symbol.to_string()),
+                PutMode::Overwrite,
+            )
+        };
         for _ in 0..MAX_COMMIT_ATTEMPTS {
             let next = match base {
                 Base::Any => self
@@ -431,21 +578,31 @@ impl Library {
             };
             let record = make(next);
             let key = self.keys.version(symbol, next);
-            match self
-                .storage
-                .put(&key, to_json(&record), PutMode::CreateNew)
-                .await
-            {
-                Ok(()) => {
-                    self.storage
-                        .put(
-                            &self.keys.symbol(symbol),
-                            bytes::Bytes::from(symbol.to_string()),
-                            PutMode::Overwrite,
-                        )
-                        .await?;
-                    return Ok(record);
+            let attempt = if batched {
+                let mut items = Vec::new();
+                if let Some(index) = index {
+                    items.extend(index.unflushed.iter().cloned());
+                    items.push((index.key.clone(), index.bytes.clone(), PutMode::CreateNew));
                 }
+                items.push((key, to_json(&record), PutMode::CreateNew));
+                items.push(symbol_entry());
+                self.storage.put_many(items).await
+            } else {
+                match self
+                    .storage
+                    .put(&key, to_json(&record), PutMode::CreateNew)
+                    .await
+                {
+                    Ok(()) => {
+                        let (k, v, mode) = symbol_entry();
+                        self.storage.put(&k, v, mode).await
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            match attempt {
+                Ok(()) => return Ok(record),
+                // Index keys are fresh UUIDs, so a conflict is always the version record.
                 Err(StorageError::AlreadyExists(_)) if matches!(base, Base::Any) => continue,
                 Err(StorageError::AlreadyExists(_)) => {
                     return Err(QdbError::ConcurrentModification(format!(
@@ -466,9 +623,10 @@ impl Library {
         symbol: &str,
         base: Base,
         new_keys: Vec<String>,
+        index: &PendingIndex,
         make: impl Fn(u64) -> VersionRecord,
     ) -> Result<VersionRecord> {
-        match self.commit(symbol, base, make).await {
+        match self.commit(symbol, base, Some(index), make).await {
             Ok(record) => Ok(record),
             Err(e) => {
                 let _ = self.storage.delete_many(&new_keys).await;
@@ -489,7 +647,7 @@ impl Library {
         let symbol = symbol.to_string();
         let index_key = index_key.to_string();
         move |version| VersionRecord {
-            format_version: FORMAT_VERSION,
+            format_version: BASE_FORMAT_VERSION,
             symbol: symbol.clone(),
             version,
             created_ns: now_ns(),
@@ -515,29 +673,30 @@ impl Library {
             frame.has_index,
             self.options.columns_per_segment,
         );
-        let segments = self.write_segments(symbol, &frame, &groups, 0).await?;
-        let mut new_keys: Vec<String> = segments.iter().map(|s| s.key.clone()).collect();
-        let index_key = self
+        let written = self.write_segments(symbol, &frame, &groups, 0).await?;
+        let mut new_keys: Vec<String> = written.segments.iter().map(|s| s.key.clone()).collect();
+        let index = self
             .put_index(
                 symbol,
                 &frame.schema,
                 options.index_column.clone(),
                 frame.num_rows as u64,
                 groups,
-                segments,
+                written.segments,
+                written.unflushed,
             )
             .await?;
-        new_keys.push(index_key.clone());
+        new_keys.push(index.key.clone());
         let make = self.version_template(
             symbol,
-            &index_key,
+            &index.key,
             frame.num_rows as u64,
             options.index_column.clone(),
             options.metadata,
             options.normalization,
         );
         let record = self
-            .commit_or_cleanup(symbol, Base::Any, new_keys, make)
+            .commit_or_cleanup(symbol, Base::Any, new_keys, &index, make)
             .await?;
         if options.prune_previous_versions {
             self.prune_previous_versions(symbol).await?;
@@ -580,14 +739,14 @@ impl Library {
                 )));
             }
         }
-        let new_segments = self
+        let written = self
             .write_segments(symbol, &frame, &index.column_groups, index.num_rows)
             .await?;
-        let mut new_keys: Vec<String> = new_segments.iter().map(|s| s.key.clone()).collect();
+        let mut new_keys: Vec<String> = written.segments.iter().map(|s| s.key.clone()).collect();
         let num_rows = index.num_rows + frame.num_rows as u64;
         let mut segments = index.segments;
-        segments.extend(new_segments);
-        let index_key = self
+        segments.extend(written.segments);
+        let index = self
             .put_index(
                 symbol,
                 &schema,
@@ -595,19 +754,26 @@ impl Library {
                 num_rows,
                 index.column_groups,
                 segments,
+                written.unflushed,
             )
             .await?;
-        new_keys.push(index_key.clone());
+        new_keys.push(index.key.clone());
         let make = self.version_template(
             symbol,
-            &index_key,
+            &index.key,
             num_rows,
             index_column,
             options.metadata,
             prev.normalization.clone().or(options.normalization),
         );
         let record = self
-            .commit_or_cleanup(symbol, Base::Exactly(Some(prev.version)), new_keys, make)
+            .commit_or_cleanup(
+                symbol,
+                Base::Exactly(Some(prev.version)),
+                new_keys,
+                &index,
+                make,
+            )
             .await?;
         if options.prune_previous_versions {
             self.prune_previous_versions(symbol).await?;
@@ -693,12 +859,14 @@ impl Library {
             (None, _, _) => (i64::MAX, i64::MIN), // empty data, no range: nothing replaced
         };
 
+        // Slices entirely before/after the range are kept. Overlapping slices keep their
+        // untouched rows in place as windows of the same segment files; only the index column
+        // is read to find the window boundaries, and only the new rows are written.
         let bare = frame::bare_schema(schema.fields().iter().cloned());
-        let all_fields: Vec<usize> = (0..schema.fields().len()).collect();
-        let mut before: Vec<SegmentEntry> = Vec::new();
-        let mut after: Vec<SegmentEntry> = Vec::new();
-        let mut head_parts: Vec<RecordBatch> = Vec::new();
-        let mut tail_parts: Vec<RecordBatch> = Vec::new();
+        let mut before: Vec<Vec<SegmentEntry>> = Vec::new();
+        let mut head: Vec<Vec<SegmentEntry>> = Vec::new();
+        let mut tail: Vec<Vec<SegmentEntry>> = Vec::new();
+        let mut after: Vec<Vec<SegmentEntry>> = Vec::new();
         for slice in row_slices(&index) {
             let first = &slice[0];
             let (lo, hi) = (
@@ -706,54 +874,52 @@ impl Library {
                 first.index_end.unwrap_or(i64::MAX),
             );
             if hi < start {
-                before.extend(slice.iter().cloned());
+                before.push(slice.to_vec());
             } else if lo > end {
-                after.extend(slice.iter().cloned());
+                after.push(slice.to_vec());
             } else {
-                let batch = self
-                    .fetch_slice(&index, &schema, slice, &all_fields)
-                    .await?;
-                let batch = frame::with_schema(&batch, &bare)?;
-                let ns = frame::index_ns(batch.column(0).as_ref())?;
+                let idx = self.fetch_slice(&index, &schema, slice, &[0]).await?;
+                let ns = frame::index_ns(idx.column(0).as_ref())?;
                 let keep_head = ns.partition_point(|v| *v < start);
                 let keep_tail_from = ns.partition_point(|v| *v <= end);
                 if keep_head > 0 {
-                    head_parts.push(batch.slice(0, keep_head));
+                    head.push(windows(slice, 0, keep_head, &ns));
                 }
                 if keep_tail_from < ns.len() {
-                    tail_parts.push(batch.slice(keep_tail_from, ns.len() - keep_tail_from));
+                    tail.push(windows(slice, keep_tail_from, ns.len(), &ns));
                 }
             }
         }
 
-        let mut middle_batches = head_parts;
-        for batch in &frame.batches {
-            middle_batches.push(frame::with_schema(batch, &bare)?);
-        }
-        middle_batches.extend(tail_parts);
-        let middle = Frame {
-            num_rows: middle_batches.iter().map(RecordBatch::num_rows).sum(),
+        let data = Frame {
+            num_rows: frame.num_rows,
+            batches: frame
+                .batches
+                .iter()
+                .map(|b| frame::with_schema(b, &bare))
+                .collect::<Result<_>>()?,
             schema: bare.clone(),
-            batches: middle_batches,
             has_index: true,
         };
-
-        let rows_before = before.last().map_or(0, |s| s.row_end);
-        let new_segments = self
-            .write_segments(symbol, &middle, &index.column_groups, rows_before)
+        let written = self
+            .write_segments(symbol, &data, &index.column_groups, 0)
             .await?;
-        let mut new_keys: Vec<String> = new_segments.iter().map(|s| s.key.clone()).collect();
-        let after_start = rows_before + middle.num_rows as u64;
-        let shift_from = after.first().map_or(0, |s| s.row_start);
-        let mut segments = before;
-        segments.extend(new_segments);
-        for mut seg in after {
-            seg.row_start = seg.row_start - shift_from + after_start;
-            seg.row_end = seg.row_end - shift_from + after_start;
-            segments.push(seg);
-        }
-        let num_rows = segments.last().map_or(0, |s| s.row_end).max(after_start);
-        let index_key = self
+        let mut new_keys: Vec<String> = written.segments.iter().map(|s| s.key.clone()).collect();
+        let data_slices: Vec<Vec<SegmentEntry>> = written
+            .segments
+            .chunk_by(|a, b| a.row_start == b.row_start)
+            .map(<[SegmentEntry]>::to_vec)
+            .collect();
+        let segments = renumber(
+            before
+                .into_iter()
+                .chain(head)
+                .chain(data_slices)
+                .chain(tail)
+                .chain(after),
+        );
+        let num_rows = segments.last().map_or(0, |s| s.row_end);
+        let index = self
             .put_index(
                 symbol,
                 &schema,
@@ -761,19 +927,26 @@ impl Library {
                 num_rows,
                 index.column_groups,
                 segments,
+                written.unflushed,
             )
             .await?;
-        new_keys.push(index_key.clone());
+        new_keys.push(index.key.clone());
         let make = self.version_template(
             symbol,
-            &index_key,
+            &index.key,
             num_rows,
             Some(index_column),
             options.metadata,
             prev.normalization.clone().or(options.normalization),
         );
         let record = self
-            .commit_or_cleanup(symbol, Base::Exactly(Some(prev.version)), new_keys, make)
+            .commit_or_cleanup(
+                symbol,
+                Base::Exactly(Some(prev.version)),
+                new_keys,
+                &index,
+                make,
+            )
             .await?;
         if options.prune_previous_versions {
             self.prune_previous_versions(symbol).await?;
@@ -799,7 +972,7 @@ impl Library {
             metadata,
             prev.normalization.clone(),
         );
-        self.commit(symbol, Base::Exactly(Some(prev.version)), make)
+        self.commit(symbol, Base::Exactly(Some(prev.version)), None, make)
             .await
     }
 
@@ -813,8 +986,22 @@ impl Library {
         slice: &[SegmentEntry],
         fields: &[usize],
     ) -> Result<RecordBatch> {
+        let mut batches = self.fetch_slices(index, schema, &[slice], fields).await?;
+        Ok(batches.pop().expect("one batch per slice"))
+    }
+
+    /// Fetch row slices, returning for each the schema positions in `fields`, in order.
+    ///
+    /// Segments are fetched in groups with one `get_many` each (one LMDB transaction) and
+    /// decoded in parallel; small segments are decoded inline to avoid a thread hop.
+    async fn fetch_slices(
+        &self,
+        index: &IndexRecord,
+        schema: &SchemaRef,
+        slices: &[&[SegmentEntry]],
+        fields: &[usize],
+    ) -> Result<Vec<RecordBatch>> {
         let has_index = index.index_column.is_some();
-        let rows = (slice[0].row_end - slice[0].row_start) as usize;
         // Where each schema position lives: (group, column within the segment).
         let mut location: HashMap<usize, (usize, usize)> = HashMap::new();
         for (g, positions) in index.column_groups.iter().enumerate() {
@@ -822,84 +1009,107 @@ impl Library {
                 location.insert(p, (g, j + usize::from(has_index)));
             }
         }
+        let locate = |f: usize| -> Option<(usize, usize)> {
+            if has_index && f == 0 {
+                Some((0, 0))
+            } else {
+                location.get(&f).copied()
+            }
+        };
         let mut per_group: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for &f in fields {
-            let (g, col) = if has_index && f == 0 {
-                (0, 0)
-            } else {
-                *location
-                    .get(&f)
-                    .ok_or_else(|| QdbError::corrupt(&slice[0].key, "column missing from layout"))?
-            };
+            let (g, col) = locate(f)
+                .ok_or_else(|| QdbError::corrupt("index", "column missing from layout"))?;
             per_group.entry(g).or_default().push(col);
         }
-
-        let fetches = per_group.into_iter().map(|(g, mut cols)| {
+        for cols in per_group.values_mut() {
             cols.sort_unstable();
             cols.dedup();
-            let segment = slice
-                .iter()
-                .find(|s| s.group == g)
-                .cloned()
-                .ok_or_else(|| QdbError::corrupt(&slice[0].key, format!("missing group {g}")));
+        }
+
+        let mut jobs = Vec::new();
+        for (i, slice) in slices.iter().enumerate() {
+            let rows = (slice[0].row_end - slice[0].row_start) as usize;
+            for (&g, cols) in &per_group {
+                let segment = slice.iter().find(|s| s.group == g).ok_or_else(|| {
+                    QdbError::corrupt(&slice[0].key, format!("missing group {g}"))
+                })?;
+                jobs.push(Job {
+                    slice: i,
+                    group: g,
+                    key: segment.key.clone(),
+                    cols: cols.clone(),
+                    window: segment.offset.map(|o| (o as usize, rows)),
+                });
+            }
+        }
+
+        let owned = self.storage.values_pin_storage();
+        let decode_concurrency = std::thread::available_parallelism().map_or(4, |n| n.get() * 2);
+        let mut batches: Vec<Vec<Job>> = Vec::new();
+        for job in jobs {
+            match batches.last_mut() {
+                Some(b) if b.len() < FETCH_BATCH => b.push(job),
+                _ => batches.push(vec![job]),
+            }
+        }
+        let fetches = batches.into_iter().map(|batch| {
             let storage = self.storage.clone();
             async move {
-                let segment = segment?;
-                let bytes = storage
-                    .get(&segment.key)
-                    .await?
-                    .ok_or_else(|| QdbError::corrupt(&segment.key, "segment is missing"))?;
-                let key = segment.key.clone();
-                let batch = tokio::task::spawn_blocking(move || {
-                    codec::decode_batch(&key, bytes, Some(cols.clone())).map(|b| (cols, b))
-                })
-                .await
-                .map_err(|e| QdbError::Storage(StorageError::Backend(e.to_string())))??;
-                Ok::<_, QdbError>((g, batch))
+                let keys: Vec<String> = batch.iter().map(|j| j.key.clone()).collect();
+                let values = storage.get_many(&keys).await?;
+                Ok::<_, QdbError>(futures::stream::iter(
+                    batch.into_iter().zip(values).map(Ok::<_, QdbError>),
+                ))
             }
         });
-        let decoded: Vec<(usize, (Vec<usize>, RecordBatch))> =
-            futures::future::try_join_all(fetches).await?;
-        let mut columns: HashMap<(usize, usize), arrow_array::ArrayRef> = HashMap::new();
-        for (g, (cols, batch)) in decoded {
+        let decoded: Vec<(usize, usize, Vec<usize>, RecordBatch)> = futures::stream::iter(fetches)
+            // Prefetch the next batch of segments while this one decodes.
+            .buffered(2)
+            .try_flatten()
+            .map(move |item: Result<(Job, Option<bytes::Bytes>)>| decode_job(item, owned))
+            .buffered(decode_concurrency)
+            .try_collect()
+            .await?;
+
+        let mut columns: HashMap<(usize, usize, usize), arrow_array::ArrayRef> = HashMap::new();
+        for (slice, group, cols, batch) in decoded {
             for (k, col) in cols.into_iter().enumerate() {
-                columns.insert((g, col), batch.column(k).clone());
+                columns.insert((slice, group, col), batch.column(k).clone());
             }
         }
 
         let out_fields: Vec<FieldRef> =
             fields.iter().map(|&f| schema.fields()[f].clone()).collect();
-        let arrays = fields
+        let out_schema = frame::bare_schema(out_fields.clone());
+        slices
             .iter()
-            .map(|&f| {
-                let loc = if has_index && f == 0 {
-                    (0, 0)
-                } else {
-                    location[&f]
-                };
-                columns
-                    .get(&loc)
-                    .cloned()
-                    .ok_or_else(|| QdbError::corrupt(&slice[0].key, "decoded column missing"))
+            .enumerate()
+            .map(|(i, slice)| {
+                let rows = (slice[0].row_end - slice[0].row_start) as usize;
+                let arrays = fields
+                    .iter()
+                    .zip(&out_fields)
+                    .map(|(&f, field)| {
+                        let (g, col) = locate(f).expect("located above");
+                        let array = columns.get(&(i, g, col)).cloned().ok_or_else(|| {
+                            QdbError::corrupt(&slice[0].key, "decoded column missing")
+                        })?;
+                        // Older segments may hold a column as Null before its type was known.
+                        if array.data_type() == field.data_type() {
+                            Ok(array)
+                        } else {
+                            Ok(arrow_cast::cast(&array, field.data_type())?)
+                        }
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(RecordBatch::try_new_with_options(
+                    out_schema.clone(),
+                    arrays,
+                    &RecordBatchOptions::new().with_row_count(Some(rows)),
+                )?)
             })
-            .collect::<Result<Vec<_>>>()?;
-        // Older segments may hold a column as Null before its real type was known.
-        let arrays = arrays
-            .into_iter()
-            .zip(&out_fields)
-            .map(|(array, field)| {
-                if array.data_type() == field.data_type() {
-                    Ok(array)
-                } else {
-                    Ok(arrow_cast::cast(&array, field.data_type())?)
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(RecordBatch::try_new_with_options(
-            frame::bare_schema(out_fields),
-            arrays,
-            &RecordBatchOptions::new().with_row_count(Some(rows)),
-        )?)
+            .collect()
     }
 
     pub async fn read(&self, symbol: &str, options: ReadOptions) -> Result<ReadResult> {
@@ -943,13 +1153,8 @@ impl Library {
             })
             .collect();
 
-        let fetches: Vec<_> = selected
-            .iter()
-            .map(|slice| self.fetch_slice(&index, &schema, slice, &fields))
-            .collect();
-        let batches: Vec<RecordBatch> = futures::stream::iter(fetches)
-            .buffered(IO_CONCURRENCY)
-            .try_collect()
+        let batches = self
+            .fetch_slices(&index, &schema, &selected, &fields)
             .await?;
 
         let out_schema = Arc::new(Schema::new_with_metadata(
@@ -1174,7 +1379,7 @@ impl Library {
             }
         }
         let record = SnapshotRecord {
-            format_version: FORMAT_VERSION,
+            format_version: BASE_FORMAT_VERSION,
             name: name.to_string(),
             created_ns: now_ns(),
             metadata: options.metadata,

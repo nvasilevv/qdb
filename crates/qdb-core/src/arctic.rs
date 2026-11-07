@@ -6,7 +6,7 @@ use crate::error::{QdbError, Result};
 use crate::keys::{self, LibraryKeys, REGISTRY_PREFIX};
 use crate::library::Library;
 use crate::model::{
-    FORMAT_VERSION, LibraryConfig, LibraryOptions, check_format, from_json, to_json,
+    BASE_FORMAT_VERSION, LibraryConfig, LibraryOptions, check_format, from_json, to_json,
 };
 
 /// Entry point: a storage location holding any number of libraries.
@@ -41,7 +41,7 @@ impl Arctic {
         Self::validate_library_name(name)?;
         options.validate()?;
         let config = LibraryConfig {
-            format_version: FORMAT_VERSION,
+            format_version: BASE_FORMAT_VERSION,
             name: name.to_string(),
             options: options.clone(),
         };

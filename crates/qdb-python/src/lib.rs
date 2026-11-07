@@ -1,5 +1,7 @@
 //! Low-level Python bindings (`qdb._qdb`). The public API lives in the `qdb` Python package.
 
+mod convert;
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::OnceLock;
@@ -621,6 +623,8 @@ fn _qdb(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("FORMAT_VERSION", qdb_core::FORMAT_VERSION)?;
+    m.add_function(wrap_pyfunction!(convert::split_columns, m)?)?;
+    m.add_function(wrap_pyfunction!(convert::strings_from_objects, m)?)?;
     m.add_class::<PyArctic>()?;
     m.add_class::<PyLibrary>()?;
     m.add_class::<PyVersionInfo>()?;

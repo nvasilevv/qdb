@@ -34,7 +34,9 @@ numerically. The latest version is the highest-numbered version key.
  "options": {"rows_per_segment": 100000, "columns_per_segment": 127, "compression": "lz4"}}
 ```
 
-`compression` is `lz4`, `zstd` or `none` (Arrow IPC body compression).
+`compression` is `lz4`, `zstd` or `none` (Arrow IPC body compression). It is a preference:
+a segment whose compressed size would not be at least 10% smaller than its raw size is stored
+uncompressed. Each IPC batch records its own codec, so readers handle both.
 
 ### VersionRecord
 

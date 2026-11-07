@@ -1666,12 +1666,14 @@ dependencies = [
  "arrow-array",
  "arrow-buffer",
  "arrow-cast",
+ "arrow-data",
  "arrow-ipc",
  "arrow-schema",
  "arrow-select",
  "base64 0.22.1",
  "bytes",
  "futures",
+ "lz4_flex",
  "qdb-storage",
  "serde",
  "serde_json",
@@ -1686,6 +1688,8 @@ name = "qdb-python"
 version = "0.1.0"
 dependencies = [
  "arrow-array",
+ "arrow-buffer",
+ "arrow-data",
  "arrow-schema",
  "pyo3",
  "pyo3-arrow",

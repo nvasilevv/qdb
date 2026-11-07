@@ -251,3 +251,83 @@ def test_append_with_different_datetime_resolution(small_lib):
     out = small_lib.read("ts").data
     assert out["x"].tolist() == [1, 2]
     assert list(out.index) == [pd.Timestamp("2024-01-01"), pd.Timestamp("2024-01-02 10:00")]
+
+
+def test_low_cardinality_strings_keep_column_order(small_lib):
+    n = 3_000
+    rng = np.random.default_rng(1)
+    df = pd.DataFrame(
+        {
+            "qty": np.arange(n),
+            "ticker": np.array(["AAA", "BBB", "CCC"], dtype=object)[rng.integers(0, 3, n)],
+            "px": rng.normal(size=n),
+            "order_id": [f"o{i}" for i in range(n)],
+            "side": np.array(["B", "S"], dtype=object)[rng.integers(0, 2, n)],
+        },
+        index=pd.date_range("2024-01-01", periods=n, freq="s", name="ts"),
+    )
+    small_lib.write("orders", df)
+    assert_frame_equal(small_lib.read("orders").data, df)
+    assert_frame_equal(
+        small_lib.read("orders", columns=["side", "qty", "ticker"]).data,
+        df[["side", "qty", "ticker"]],
+    )
+    assert_frame_equal(small_lib.tail("orders", 7).data, df.tail(7))
+
+
+def test_float_nan_and_frames_from_2d_arrays(small_lib):
+    values = np.random.default_rng(2).normal(size=(1_000, 4))
+    values[::7, 1] = np.nan
+    df = pd.DataFrame(values, columns=list("abcd"))  # columns are strided views
+    small_lib.write("strided", df)
+    assert_frame_equal(small_lib.read("strided").data, df)
+    contiguous = pd.DataFrame({c: np.ascontiguousarray(df[c]) for c in df.columns})
+    small_lib.write("contiguous", contiguous)
+    assert_frame_equal(small_lib.read("contiguous").data, contiguous)
+
+
+def test_datetime_and_timedelta_columns_with_missing_values(small_lib):
+    df = pd.DataFrame(
+        {
+            "when": pd.to_datetime(["2024-01-01 00:00", None, "2024-03-01 12:30"]),
+            "took": pd.to_timedelta(["1s", None, "3min"]),
+            "flag": [True, False, True],
+            "small": np.array([1, 2, 3], dtype=np.int16),
+        }
+    )
+    small_lib.write("dt", df)
+    assert_frame_equal(small_lib.read("dt").data, df)
+
+
+@pytest.mark.parametrize("dtype", ["f8", "f4", "i8", "i4", "i2", "i1", "u8", "u2", "u1"])
+def test_frames_from_2d_arrays_of_every_numeric_dtype(mem_lib, dtype):
+    rng = np.random.default_rng(3)
+    rows, cols = 9_001, 5  # crosses the transpose's row blocks and thread splits
+    values = (rng.normal(size=(rows, cols)) * 100).astype(dtype)
+    df = pd.DataFrame(values, columns=[f"c{i}" for i in range(cols)])
+    df.index = pd.date_range("2024-01-01", periods=rows, freq="min", name="t")
+    mem_lib.write("m", df)
+    assert_frame_equal(mem_lib.read("m").data, df)
+
+
+def test_object_columns_of_every_kind(small_lib):
+    df = pd.DataFrame(
+        {
+            "text": ["plain", "ünïcødé 日本", "", None, "emoji 🎉"],
+            "nan_missing": ["a", float("nan"), "c", "d", None],
+            "raw": [b"\x00\x01", b"", b"bytes", b"x", b"yz"],
+        }
+    )
+    small_lib.write("objects", df)
+    out = small_lib.read("objects").data
+    assert out["text"].tolist()[:3] == ["plain", "ünïcødé 日本", ""]
+    assert pd.isna(out["text"][3])
+    assert out["text"][4] == "emoji 🎉"
+    assert out["nan_missing"].isna().tolist() == [False, True, False, False, True]
+    assert out["raw"].tolist() == [b"\x00\x01", b"", b"bytes", b"x", b"yz"]
+
+
+def test_mixed_object_column_is_rejected(small_lib):
+    with pytest.raises(Exception, match=r"(?i)str|int|convert|type"):
+        small_lib.write("mixed", pd.DataFrame({"m": ["a", 1, "c"]}))
+    assert not small_lib.has_symbol("mixed")

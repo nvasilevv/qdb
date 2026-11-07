@@ -49,6 +49,37 @@ pub trait Storage: Send + Sync + Debug {
     /// List every key starting with `prefix`, sorted ascending.
     async fn list(&self, prefix: &str) -> Result<Vec<String>>;
 
+    /// Fetch several objects, in the order given.
+    async fn get_many(&self, keys: &[String]) -> Result<Vec<Option<Bytes>>> {
+        use futures::{StreamExt, TryStreamExt};
+        let fetches: Vec<_> = keys.iter().map(|k| self.get(k)).collect();
+        futures::stream::iter(fetches)
+            .buffered(16)
+            .try_collect()
+            .await
+    }
+
+    /// Write several objects, applied in order. Backends that can (LMDB, memory) apply the
+    /// batch atomically; others stop at the first failure, leaving earlier writes in place.
+    async fn put_many(&self, items: Vec<(String, Bytes, PutMode)>) -> Result<()> {
+        for (key, value, mode) in items {
+            self.put(&key, value, mode).await?;
+        }
+        Ok(())
+    }
+
+    /// True when returned values borrow backend resources (LMDB: an open read transaction
+    /// over the memory map). Callers should copy out what they keep and drop values promptly.
+    fn values_pin_storage(&self) -> bool {
+        false
+    }
+
+    /// True when one `put_many` is much cheaper than many `put`s (local transactional
+    /// stores). Object stores prefer concurrent individual puts.
+    fn prefers_batched_writes(&self) -> bool {
+        false
+    }
+
     /// Delete several objects. Backends may override this with a batched implementation.
     async fn delete_many(&self, keys: &[String]) -> Result<()> {
         for key in keys {

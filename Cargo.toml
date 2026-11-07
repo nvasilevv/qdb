@@ -16,6 +16,7 @@ qdb-core = { path = "crates/qdb-core" }
 arrow-array = "60.1"
 arrow-buffer = "60.1"
 arrow-cast = "60.1"
+arrow-data = "60.1"
 arrow-ipc = { version = "60.1", features = ["lz4", "zstd"] }
 arrow-schema = "60.1"
 arrow-select = "60.1"
@@ -24,6 +25,7 @@ base64 = "0.22"
 bytes = "1.12"
 futures = "0.3.34"
 heed = "0.23.1"
+lz4_flex = { version = "0.14", default-features = false }
 object_store = { version = "0.14.2", default-features = false }
 percent-encoding = "2.3"
 pyo3 = "0.30.1"

@@ -18,13 +18,17 @@ const COLS: usize = 10;
 fn frame(rows: usize, start: i64, seed: u64) -> InputTable {
     let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
     let mut next = move || {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (state >> 11) as f64 / (1u64 << 53) as f64
     };
     let mut cols: Vec<(String, ArrayRef)> = vec![(
         "ts".into(),
         Arc::new(TimestampNanosecondArray::from(
-            (0..rows as i64).map(|i| (start + i) * 1_000_000_000).collect::<Vec<_>>(),
+            (0..rows as i64)
+                .map(|i| (start + i) * 1_000_000_000)
+                .collect::<Vec<_>>(),
         )),
     )];
     for c in 0..COLS {
@@ -66,8 +70,21 @@ async fn main() {
     };
 
     for (label, uri, compression) in [
-        ("lmdb lz4 ", format!("lmdb://{dir}/a?map_size=16GB"), Compression::Lz4),
-        ("lmdb none", format!("lmdb://{dir}/b?map_size=16GB"), Compression::None),
+        (
+            "lmdb lz4 ",
+            format!("lmdb://{dir}/a?map_size=16GB"),
+            Compression::Lz4,
+        ),
+        (
+            "lmdb none",
+            format!("lmdb://{dir}/b?map_size=16GB"),
+            Compression::None,
+        ),
+        (
+            "lmdb zstd",
+            format!("lmdb://{dir}/c?map_size=16GB"),
+            Compression::Zstd,
+        ),
     ] {
         let lib = Arctic::open(&uri)
             .unwrap()

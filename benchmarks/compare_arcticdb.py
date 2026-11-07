@@ -166,11 +166,23 @@ def run_suite(engine: str, workdir: Path) -> dict:
         timeit(lambda: lib.write(f"w{next(counter)}", df), reps=3),
         mb=df.memory_usage().sum() / 1e6,
     )
+    for i in range(4):  # free the space the timed writes used, as for every engine
+        lib.delete(f"w{i}")
     lib.write("long", df)
 
     size_lib = open_library(engine, workdir / "size")
     size_lib.write("long", df)
     results["disk numeric 5Mx10 (MB)"] = {"value": disk_bytes(workdir / "size") / 1e6}
+
+    # Everything the later steps need from the source frame, so it can be freed before the
+    # reads (identical for every engine; keeps memory pressure off the timed reads).
+    mid = df.index[LONG_ROWS // 2]
+    dr = (mid, mid + pd.Timedelta(seconds=LONG_ROWS // 100 - 1))
+    cols = list(df.columns)
+    next_start = df.index[-1] + pd.Timedelta(seconds=1)
+    update_start = df.index[LONG_ROWS // 3]
+    df = None
+    gc.collect()
 
     record("read numeric 5Mx10 -> pandas", timeit(lambda: lib.read("long").data, reps=5))
     record(
@@ -185,8 +197,6 @@ def run_suite(engine: str, workdir: Path) -> dict:
         "read 2 of 10 columns",
         timeit(lambda: lib.read("long", columns=["c3", "c7"]).data, reps=5),
     )
-    mid = df.index[LONG_ROWS // 2]
-    dr = (mid, mid + pd.Timedelta(seconds=LONG_ROWS // 100 - 1))
     record("read date_range 1%", timeit(lambda: lib.read("long", date_range=dr).data, reps=20))
     record(
         "read row_range 1%",
@@ -201,8 +211,6 @@ def run_suite(engine: str, workdir: Path) -> dict:
     record("tail(100)", timeit(lambda: lib.tail("long", 100).data, reps=50))
     record("read_metadata", timeit(lambda: lib.read_metadata("long"), reps=100))
 
-    cols = list(df.columns)
-    next_start = df.index[-1] + pd.Timedelta(seconds=1)
     appends = [
         tail_frame(next_start + pd.Timedelta(seconds=i * APPEND_ROWS), APPEND_ROWS, cols, i)
         for i in range(APPENDS + 1)
@@ -210,14 +218,14 @@ def run_suite(engine: str, workdir: Path) -> dict:
     it = iter(appends)
     record("append 1k rows", timeit(lambda: lib.append("long", next(it)), reps=APPENDS))
 
-    patch = tail_frame(df.index[LONG_ROWS // 3], 10_000, cols, 99)
+    patch = tail_frame(update_start, 10_000, cols, 99)
     record("update 10k rows (middle)", timeit(lambda: lib.update("long", patch), reps=5))
     record("list_versions (~40 versions)", timeit(lambda: lib.list_versions("long"), reps=20))
     record(
         "read after 30 appends",
         timeit(lambda: lib.read("long", date_range=(next_start, None)).data, reps=20),
     )
-    df = None
+    appends = patch = None
     gc.collect()
 
     # ---- polars input ---------------------------------------------------------------
@@ -228,7 +236,11 @@ def run_suite(engine: str, workdir: Path) -> dict:
         "write polars 5Mx10",
         timeit(lambda: write_polars(engine, lib_pl, f"p{next(counter_pl)}", pdf), reps=3),
     )
+    for i in range(4):
+        lib_pl.delete(f"p{i}")
     write_polars(engine, lib_pl, "p", pdf)
+    pdf = None
+    gc.collect()
     record(
         "read polars-written -> polars",
         timeit(lambda: lib_pl.read("p", output_format="polars").data, reps=5),
@@ -241,7 +253,11 @@ def run_suite(engine: str, workdir: Path) -> dict:
     lib_s = open_library(engine, workdir / "strings")
     counter_s = iter(range(1000))
     record("write strings 1Mx3", timeit(lambda: lib_s.write(f"s{next(counter_s)}", sdf), reps=3))
+    for i in range(4):
+        lib_s.delete(f"s{i}")
     lib_s.write("s", sdf)
+    sdf = None
+    gc.collect()
     record("read strings 1Mx3 -> pandas", timeit(lambda: lib_s.read("s").data, reps=5))
     record(
         "read strings 1Mx3 -> pyarrow",
@@ -255,7 +271,11 @@ def run_suite(engine: str, workdir: Path) -> dict:
     lib_w = open_library(engine, workdir / "wide")
     counter_w = iter(range(1000))
     record("write wide 10kx2000", timeit(lambda: lib_w.write(f"x{next(counter_w)}", wdf), reps=3))
+    for i in range(4):
+        lib_w.delete(f"x{i}")
     lib_w.write("wide", wdf)
+    wdf = None
+    gc.collect()
     record("read wide 10kx2000", timeit(lambda: lib_w.read("wide").data, reps=5))
     some = [f"w{i}" for i in range(0, WIDE_COLS, WIDE_COLS // 10)]
     record(
@@ -351,6 +371,12 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=Path("results.json"))
     parser.add_argument("--verify", action="store_true")
     parser.add_argument("--workdir", type=Path, default=None)
+    parser.add_argument(
+        "--engine-order",
+        default=None,
+        help="comma-separated engine order used in every round, e.g. 'arcticdb,qdb' "
+        "(default: alternate the order between rounds)",
+    )
     args = parser.parse_args()
 
     if args.child:
@@ -364,7 +390,10 @@ def main() -> None:
             return
         rounds: dict[str, list[dict]] = {"qdb": [], "arcticdb": []}
         for r in range(args.rounds):
-            order = ["qdb", "arcticdb"] if r % 2 == 0 else ["arcticdb", "qdb"]
+            if args.engine_order:
+                order = [e.strip() for e in args.engine_order.split(",")]
+            else:
+                order = ["qdb", "arcticdb"] if r % 2 == 0 else ["arcticdb", "qdb"]
             for engine in order:
                 print(f"round {r + 1}/{args.rounds}: {engine}", file=sys.stderr, flush=True)
                 out = base / f"{engine}-{r}.json"

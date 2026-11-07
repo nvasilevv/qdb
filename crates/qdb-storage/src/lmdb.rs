@@ -1,11 +1,13 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use heed::types::{Bytes as RawBytes, Str};
-use heed::{CommitOrAbort, Database, Env, EnvOpenOptions, MdbError, WithoutTls};
+use heed::{CommitOrAbort, Database, Env, EnvOpenOptions, MdbError, RoTxn, WithoutTls};
 
 use crate::{PutMode, Result, Storage, StorageError};
 
@@ -16,11 +18,52 @@ pub const DEFAULT_MAP_SIZE: usize = 64 << 20;
 #[cfg(not(windows))]
 pub const DEFAULT_MAP_SIZE: usize = 64 << 30;
 
+const MAX_READERS: u32 = 4096;
+/// How long a map resize waits for outstanding zero-copy reads to be released.
+const RESIZE_WAIT: Duration = Duration::from_secs(30);
+
 struct LmdbInner {
     env: Env<WithoutTls>,
     db: Database<'static, Str, RawBytes>,
-    // Writers take this shared; a map resize takes it exclusively (no open transactions allowed).
+    // Writers and new readers take this shared; a map resize takes it exclusively.
     resize_lock: RwLock<()>,
+    // Read transactions still pinned by returned values. A resize waits for zero.
+    pinned_readers: AtomicUsize,
+}
+
+/// A read transaction kept open while values borrowed from it are alive.
+struct PinnedTxn {
+    txn: Option<RoTxn<'static, WithoutTls>>,
+    inner: Arc<LmdbInner>,
+}
+
+// SAFETY: the transaction is only touched on creation and drop; LMDB read transactions
+// opened without TLS may be used and closed from any thread.
+unsafe impl Sync for PinnedTxn {}
+
+impl Drop for PinnedTxn {
+    fn drop(&mut self) {
+        drop(self.txn.take());
+        self.inner.pinned_readers.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A value read without copying: points into the LMDB memory map.
+struct PinnedValue {
+    _txn: Arc<PinnedTxn>,
+    ptr: *const u8,
+    len: usize,
+}
+
+// SAFETY: `ptr` points into the memory map, which stays mapped and unchanged while the read
+// transaction held by `_txn` is open (resizing waits for all pinned transactions).
+unsafe impl Send for PinnedValue {}
+
+impl AsRef<[u8]> for PinnedValue {
+    fn as_ref(&self) -> &[u8] {
+        // SAFETY: see `Send` above.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
 }
 
 /// LMDB-backed storage in a local directory.
@@ -57,7 +100,8 @@ impl LmdbStorage {
         let mut options = EnvOpenOptions::new().read_txn_without_tls();
         options
             .map_size(map_size.unwrap_or(DEFAULT_MAP_SIZE))
-            .max_dbs(1);
+            .max_dbs(1)
+            .max_readers(MAX_READERS);
         // SAFETY: the registry guarantees a single environment per path within this process.
         let env = unsafe { options.open(&path) }.map_err(StorageError::backend)?;
         let wtxn = env.write_txn().map_err(StorageError::backend)?;
@@ -72,6 +116,7 @@ impl LmdbStorage {
             env,
             db,
             resize_lock: RwLock::new(()),
+            pinned_readers: AtomicUsize::new(0),
         });
         registry.insert(path.clone(), Arc::downgrade(&inner));
         Ok(Self { inner, path })
@@ -105,19 +150,59 @@ impl LmdbStorage {
             .resize_lock
             .write()
             .unwrap_or_else(|e| e.into_inner());
+        // Values returned by `get` pin read transactions; resizing needs none open.
+        let start = Instant::now();
+        while self.inner.pinned_readers.load(Ordering::Acquire) > 0 {
+            if start.elapsed() > RESIZE_WAIT {
+                return Err(StorageError::Backend(
+                    "LMDB map is full and cannot grow while values read from it are still held"
+                        .into(),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let new_size = self.inner.env.info().map_size.saturating_mul(2);
-        // SAFETY: the exclusive lock ensures no write transaction is open in this process.
+        // SAFETY: the exclusive lock blocks new transactions and no read is pinned.
         unsafe { self.inner.env.resize(new_size) }.map_err(StorageError::backend)
     }
 
-    fn get_sync(&self, key: &str) -> Result<Option<Bytes>> {
-        let rtxn = self.inner.env.read_txn().map_err(StorageError::backend)?;
-        let value = self
+    fn pin_txn(&self) -> Result<Arc<PinnedTxn>> {
+        let _guard = self
             .inner
-            .db
-            .get(&rtxn, key)
-            .map_err(StorageError::backend)?;
-        Ok(value.map(Bytes::copy_from_slice))
+            .resize_lock
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        self.inner.pinned_readers.fetch_add(1, Ordering::AcqRel);
+        // Constructed before opening so the counter is decremented even if opening fails.
+        let mut pinned = PinnedTxn {
+            txn: None,
+            inner: self.inner.clone(),
+        };
+        pinned.txn = Some(
+            self.inner
+                .env
+                .clone()
+                .static_read_txn()
+                .map_err(StorageError::backend)?,
+        );
+        Ok(Arc::new(pinned))
+    }
+
+    fn get_many_sync(&self, keys: &[String]) -> Result<Vec<Option<Bytes>>> {
+        let pinned = self.pin_txn()?;
+        let txn = pinned.txn.as_ref().expect("open transaction");
+        keys.iter()
+            .map(|key| {
+                let value = self.inner.db.get(txn, key).map_err(StorageError::backend)?;
+                Ok(value.map(|v| {
+                    Bytes::from_owner(PinnedValue {
+                        _txn: pinned.clone(),
+                        ptr: v.as_ptr(),
+                        len: v.len(),
+                    })
+                }))
+            })
+            .collect()
     }
 
     fn list_sync(&self, prefix: &str) -> Result<Vec<String>> {
@@ -169,8 +254,39 @@ where
 impl Storage for LmdbStorage {
     async fn get(&self, key: &str) -> Result<Option<Bytes>> {
         let this = self.clone();
-        let key = key.to_string();
-        blocking(move || this.get_sync(&key)).await
+        let keys = vec![key.to_string()];
+        let mut values = blocking(move || this.get_many_sync(&keys)).await?;
+        Ok(values.pop().flatten())
+    }
+
+    async fn get_many(&self, keys: &[String]) -> Result<Vec<Option<Bytes>>> {
+        let this = self.clone();
+        let keys = keys.to_vec();
+        blocking(move || this.get_many_sync(&keys)).await
+    }
+
+    async fn put_many(&self, items: Vec<(String, Bytes, PutMode)>) -> Result<()> {
+        let this = self.clone();
+        blocking(move || {
+            this.write_with(|wtxn, db| {
+                for (key, value, mode) in &items {
+                    if *mode == PutMode::CreateNew && db.get(wtxn, key)?.is_some() {
+                        return Err(StorageError::AlreadyExists(key.clone()).into());
+                    }
+                    db.put(wtxn, key, value)?;
+                }
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    fn values_pin_storage(&self) -> bool {
+        true
+    }
+
+    fn prefers_batched_writes(&self) -> bool {
+        true
     }
 
     async fn put(&self, key: &str, value: Bytes, mode: PutMode) -> Result<()> {
