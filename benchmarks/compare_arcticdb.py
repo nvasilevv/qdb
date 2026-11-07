@@ -390,6 +390,8 @@ def main() -> None:
             verify(base)
             return
         rounds: dict[str, list[dict]] = {"qdb": [], "arcticdb": []}
+        os.sync()  # every engine, including the first, starts on a settled disk
+        time.sleep(SETTLE_SECONDS)
         for r in range(args.rounds):
             if args.engine_order:
                 order = [e.strip() for e in args.engine_order.split(",")]

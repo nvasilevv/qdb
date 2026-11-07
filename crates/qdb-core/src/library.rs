@@ -4,7 +4,7 @@ use std::sync::Arc;
 use arrow_array::{RecordBatch, RecordBatchOptions};
 use arrow_schema::{FieldRef, Schema, SchemaRef};
 use futures::{StreamExt, TryStreamExt};
-use qdb_storage::{PutMode, Storage, StorageError};
+use qdb_storage::{Payload, PutMode, Storage, StorageError};
 
 use crate::codec;
 use crate::error::{QdbError, Result};
@@ -196,14 +196,14 @@ pub struct Library {
 struct PendingIndex {
     key: String,
     bytes: bytes::Bytes,
-    unflushed: Vec<(String, bytes::Bytes, PutMode)>,
+    unflushed: Vec<(String, Payload, PutMode)>,
 }
 
 /// Segments written (or queued) by [`Library::write_segments`].
 struct WrittenSegments {
     segments: Vec<SegmentEntry>,
     /// Encoded segments not yet stored; they go into the commit transaction.
-    unflushed: Vec<(String, bytes::Bytes, PutMode)>,
+    unflushed: Vec<(String, Payload, PutMode)>,
 }
 
 enum Base {
@@ -521,10 +521,11 @@ impl Library {
             .map(|(entry, batch)| {
                 let storage = storage.clone();
                 tokio::spawn(async move {
-                    let bytes = codec::encode_segment(&batch, compression)?;
                     if batched {
-                        return Ok::<_, QdbError>((entry, Some(bytes)));
+                        let payload = codec::encode_segment_payload(&batch, compression)?;
+                        return Ok::<_, QdbError>((entry, Some(payload)));
                     }
+                    let bytes = codec::encode_segment(&batch, compression)?;
                     storage.put(&entry.key, bytes, PutMode::CreateNew).await?;
                     Ok((entry, None))
                 })
@@ -532,7 +533,7 @@ impl Library {
             .buffered(IO_CONCURRENCY);
         // Local transactional stores: segments are written in batches of ~32 MB.
         let mut written = Vec::new();
-        let mut pending: Vec<(String, bytes::Bytes, PutMode)> = Vec::new();
+        let mut pending: Vec<(String, Payload, PutMode)> = Vec::new();
         let mut pending_bytes = 0;
         while let Some(joined) = encoded.next().await {
             let (entry, bytes) =
@@ -541,7 +542,9 @@ impl Library {
                 pending_bytes += bytes.len();
                 pending.push((entry.key.clone(), bytes, PutMode::CreateNew));
                 if pending_bytes >= BATCH_WRITE_BYTES {
-                    self.storage.put_many(std::mem::take(&mut pending)).await?;
+                    self.storage
+                        .put_payloads(std::mem::take(&mut pending))
+                        .await?;
                     pending_bytes = 0;
                 }
             }
@@ -564,7 +567,7 @@ impl Library {
         num_rows: u64,
         column_groups: Vec<Vec<usize>>,
         segments: Vec<SegmentEntry>,
-        unflushed: Vec<(String, bytes::Bytes, PutMode)>,
+        unflushed: Vec<(String, Payload, PutMode)>,
     ) -> Result<PendingIndex> {
         let windowed = segments.iter().any(|s| s.offset.is_some());
         let record = IndexRecord {
@@ -624,11 +627,16 @@ impl Library {
                 let mut items = Vec::new();
                 if let Some(index) = index {
                     items.extend(index.unflushed.iter().cloned());
-                    items.push((index.key.clone(), index.bytes.clone(), PutMode::CreateNew));
+                    items.push((
+                        index.key.clone(),
+                        Payload::Bytes(index.bytes.clone()),
+                        PutMode::CreateNew,
+                    ));
                 }
-                items.push((key, to_json(&record), PutMode::CreateNew));
-                items.push(symbol_entry());
-                self.storage.put_many(items).await
+                items.push((key, Payload::Bytes(to_json(&record)), PutMode::CreateNew));
+                let (k, v, mode) = symbol_entry();
+                items.push((k, Payload::Bytes(v), mode));
+                self.storage.put_payloads(items).await
             } else {
                 match self
                     .storage

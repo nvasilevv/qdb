@@ -11,6 +11,7 @@ mod object;
 mod uri;
 
 use std::fmt::Debug;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -20,7 +21,66 @@ pub use error::{Result, StorageError};
 pub use lmdb::LmdbStorage;
 pub use memory::MemoryStorage;
 pub use object::ObjectStorage;
+
 pub use uri::{ParsedUri, open, open_uri, parse_size};
+
+/// Serializes an object straight into its destination. It must write exactly the declared
+/// number of bytes and be deterministic: it may run more than once (a retried transaction).
+pub type WriteFn = Arc<dyn Fn(&mut dyn std::io::Write) -> std::io::Result<()> + Send + Sync>;
+
+/// An object to store: ready bytes, or a writer that produces them on demand (LMDB writes it
+/// directly into the reserved space of the transaction, saving a copy).
+#[derive(Clone)]
+pub enum Payload {
+    Bytes(Bytes),
+    Writer { len: usize, write: WriteFn },
+}
+
+impl Payload {
+    pub fn len(&self) -> usize {
+        match self {
+            Payload::Bytes(b) => b.len(),
+            Payload::Writer { len, .. } => *len,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The payload as bytes, running the writer if needed.
+    pub fn into_bytes(self) -> Result<Bytes> {
+        match self {
+            Payload::Bytes(b) => Ok(b),
+            Payload::Writer { len, write } => {
+                let mut buf = Vec::with_capacity(len);
+                write(&mut buf).map_err(StorageError::backend)?;
+                if buf.len() != len {
+                    return Err(StorageError::Backend(format!(
+                        "payload writer produced {} bytes, expected {len}",
+                        buf.len()
+                    )));
+                }
+                Ok(buf.into())
+            }
+        }
+    }
+}
+
+impl From<Bytes> for Payload {
+    fn from(bytes: Bytes) -> Self {
+        Payload::Bytes(bytes)
+    }
+}
+
+impl Debug for Payload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Payload::Bytes(b) => write!(f, "Payload::Bytes({} bytes)", b.len()),
+            Payload::Writer { len, .. } => write!(f, "Payload::Writer({len} bytes)"),
+        }
+    }
+}
 
 /// How [`Storage::put`] treats an existing object at the same key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +129,17 @@ pub trait Storage: Send + Sync + Debug {
             self.put(&key, value, mode).await?;
         }
         Ok(())
+    }
+
+    /// Like [`Storage::put_many`] for payloads that may be produced by writers. Backends that
+    /// can serialize straight into their destination override this; the default materializes
+    /// the bytes first.
+    async fn put_payloads(&self, items: Vec<(String, Payload, PutMode)>) -> Result<()> {
+        let items = items
+            .into_iter()
+            .map(|(k, p, m)| Ok((k, p.into_bytes()?, m)))
+            .collect::<Result<Vec<_>>>()?;
+        self.put_many(items).await
     }
 
     /// True when returned values borrow backend resources (LMDB: an open read transaction
