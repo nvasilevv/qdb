@@ -1,0 +1,1089 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use arrow_array::cast::AsArray;
+use arrow_array::types::{Float64Type, Int64Type, TimestampNanosecondType};
+use arrow_array::{
+    ArrayRef, Float64Array, Int64Array, LargeStringArray, RecordBatch, StringArray,
+    TimestampNanosecondArray,
+};
+use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use qdb_core::{
+    Arctic, AsOf, Compression, InputTable, Library, LibraryOptions, QdbError, ReadOptions,
+    RowRange, SnapshotOptions, UpdateOptions, WriteOptions,
+};
+
+const DAY: i64 = 86_400_000_000_000;
+
+struct Backend {
+    arctic: Arctic,
+    _dir: Option<tempfile::TempDir>,
+}
+
+fn backends() -> Vec<(&'static str, Backend)> {
+    let file_dir = tempfile::tempdir().unwrap();
+    let lmdb_dir = tempfile::tempdir().unwrap();
+    vec![
+        (
+            "mem",
+            Backend {
+                arctic: Arctic::open("mem://").unwrap(),
+                _dir: None,
+            },
+        ),
+        (
+            "file",
+            Backend {
+                arctic: Arctic::open(&format!("file://{}", file_dir.path().display())).unwrap(),
+                _dir: Some(file_dir),
+            },
+        ),
+        (
+            "lmdb",
+            Backend {
+                arctic: Arctic::open(&format!("lmdb://{}", lmdb_dir.path().display())).unwrap(),
+                _dir: Some(lmdb_dir),
+            },
+        ),
+    ]
+}
+
+fn small_options() -> LibraryOptions {
+    LibraryOptions {
+        rows_per_segment: 3,
+        columns_per_segment: 2,
+        compression: Compression::Zstd,
+    }
+}
+
+async fn library(arctic: &Arctic, options: LibraryOptions) -> Library {
+    arctic.create_library("lib", options).await.unwrap()
+}
+
+/// Timeseries frame: ts (daily from `start_day`), a: i64, b: f64, s: utf8, c: i64.
+fn ts_frame(start_day: i64, n: usize, base: i64) -> InputTable {
+    let ts: Vec<i64> = (0..n as i64).map(|i| (start_day + i) * DAY).collect();
+    let a: Vec<i64> = (0..n as i64).map(|i| base + i).collect();
+    let b: Vec<f64> = a.iter().map(|v| *v as f64 * 0.5).collect();
+    let s: Vec<String> = a.iter().map(|v| format!("s{v}")).collect();
+    let c: Vec<i64> = a.iter().map(|v| v * 10).collect();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ts", DataType::Timestamp(TimeUnit::Nanosecond, None), false),
+        Field::new("a", DataType::Int64, false),
+        Field::new("b", DataType::Float64, true),
+        Field::new("s", DataType::Utf8, true),
+        Field::new("c", DataType::Int64, true),
+    ]));
+    let cols: Vec<ArrayRef> = vec![
+        Arc::new(TimestampNanosecondArray::from(ts)),
+        Arc::new(Int64Array::from(a)),
+        Arc::new(Float64Array::from(b)),
+        Arc::new(StringArray::from(s)),
+        Arc::new(Int64Array::from(c)),
+    ];
+    InputTable::from_batch(RecordBatch::try_new(schema, cols).unwrap())
+}
+
+fn ts_options() -> WriteOptions {
+    WriteOptions {
+        index_column: Some("ts".into()),
+        ..Default::default()
+    }
+}
+
+fn column_i64(batches: &[RecordBatch], name: &str) -> Vec<i64> {
+    batches
+        .iter()
+        .flat_map(|b| {
+            let col = b.column_by_name(name).unwrap();
+            col.as_primitive::<Int64Type>().values().to_vec()
+        })
+        .collect()
+}
+
+fn column_ts(batches: &[RecordBatch]) -> Vec<i64> {
+    batches
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_primitive::<TimestampNanosecondType>()
+                .values()
+                .to_vec()
+        })
+        .collect()
+}
+
+fn column_names(schema: &SchemaRef) -> Vec<&str> {
+    schema.fields().iter().map(|f| f.name().as_str()).collect()
+}
+
+async fn read_all(lib: &Library, symbol: &str) -> qdb_core::ReadResult {
+    lib.read(symbol, ReadOptions::default()).await.unwrap()
+}
+
+async fn object_count(arctic: &Arctic, prefix: &str) -> usize {
+    arctic.storage().list(prefix).await.unwrap().len()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn round_trip_all_backends() {
+    for (name, backend) in backends() {
+        let lib = library(&backend.arctic, small_options()).await;
+        let version = lib
+            .write("sym", ts_frame(0, 10, 0), ts_options())
+            .await
+            .unwrap();
+        assert_eq!(version.version, 0, "{name}");
+        assert_eq!(version.num_rows, 10);
+
+        let result = read_all(&lib, "sym").await;
+        assert_eq!(result.num_rows(), 10, "{name}");
+        assert_eq!(column_names(&result.schema), ["ts", "a", "b", "s", "c"]);
+        assert_eq!(
+            column_i64(&result.batches, "a"),
+            (0..10).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            column_i64(&result.batches, "c"),
+            (0..10).map(|v| v * 10).collect::<Vec<_>>()
+        );
+        assert_eq!(result.schema.field(3).data_type(), &DataType::LargeUtf8);
+        let strings: Vec<String> = result
+            .batches
+            .iter()
+            .flat_map(|b| {
+                b.column(3)
+                    .as_string::<i64>()
+                    .iter()
+                    .map(|v| v.unwrap().to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(strings[7], "s7");
+        let floats: Vec<f64> = result
+            .batches
+            .iter()
+            .flat_map(|b| b.column(2).as_primitive::<Float64Type>().values().to_vec())
+            .collect();
+        assert_eq!(floats[4], 2.0);
+
+        let desc = lib.get_description("sym", &AsOf::Latest).await.unwrap();
+        assert_eq!(desc.num_row_slices, 4, "10 rows / 3 per slice");
+        assert_eq!(desc.num_column_groups, 2, "4 data columns / 2 per group");
+        assert_eq!((desc.index_start, desc.index_end), (Some(0), Some(9 * DAY)));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn column_and_row_selection() {
+    let arctic = Arctic::open("mem://").unwrap();
+    let lib = library(&arctic, small_options()).await;
+    lib.write("sym", ts_frame(0, 10, 0), ts_options())
+        .await
+        .unwrap();
+
+    let result = lib
+        .read(
+            "sym",
+            ReadOptions {
+                columns: Some(vec!["c".into(), "a".into()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(column_names(&result.schema), ["ts", "c", "a"]);
+    assert_eq!(column_i64(&result.batches, "c")[9], 90);
+
+    let result = lib
+        .read(
+            "sym",
+            ReadOptions {
+                columns: Some(vec![]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(column_names(&result.schema), ["ts"]);
+    assert_eq!(result.num_rows(), 10);
+
+    let read_rows = |range: RowRange| {
+        let lib = lib.clone();
+        async move {
+            let r = lib
+                .read(
+                    "sym",
+                    ReadOptions {
+                        row_range: Some(range),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            (column_i64(&r.batches, "a"), r.first_row)
+        }
+    };
+    assert_eq!(
+        read_rows(RowRange::Range {
+            start: Some(2),
+            end: Some(7)
+        })
+        .await,
+        (vec![2, 3, 4, 5, 6], 2)
+    );
+    assert_eq!(read_rows(RowRange::Head(4)).await, (vec![0, 1, 2, 3], 0));
+    assert_eq!(read_rows(RowRange::Head(-8)).await, (vec![0, 1], 0));
+    assert_eq!(read_rows(RowRange::Tail(3)).await, (vec![7, 8, 9], 7));
+    assert_eq!(read_rows(RowRange::Tail(-8)).await, (vec![8, 9], 8));
+    assert_eq!(read_rows(RowRange::Tail(0)).await.0, Vec::<i64>::new());
+    assert_eq!(
+        read_rows(RowRange::Range {
+            start: Some(-3),
+            end: None
+        })
+        .await
+        .0,
+        vec![7, 8, 9]
+    );
+    assert_eq!(
+        read_rows(RowRange::Range {
+            start: Some(5),
+            end: Some(100)
+        })
+        .await
+        .0,
+        vec![5, 6, 7, 8, 9]
+    );
+
+    let r = lib
+        .read(
+            "sym",
+            ReadOptions {
+                date_range: Some((2 * DAY, 5 * DAY)),
+                columns: Some(vec!["a".into()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(column_i64(&r.batches, "a"), vec![2, 3, 4, 5]);
+    assert_eq!(
+        column_ts(&r.batches),
+        vec![2 * DAY, 3 * DAY, 4 * DAY, 5 * DAY]
+    );
+    assert_eq!(r.first_row, 2);
+
+    let r = lib
+        .read(
+            "sym",
+            ReadOptions {
+                date_range: Some((2 * DAY + 1, 100 * DAY)),
+                row_range: Some(RowRange::Head(6)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(column_i64(&r.batches, "a"), vec![3, 4, 5]);
+
+    let err = lib
+        .read(
+            "sym",
+            ReadOptions {
+                columns: Some(vec!["nope".into()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, QdbError::InvalidInput(_)), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn append_extends_and_validates() {
+    let arctic = Arctic::open("mem://").unwrap();
+    let lib = library(&arctic, small_options()).await;
+
+    let v0 = lib
+        .append("sym", ts_frame(0, 4, 0), ts_options())
+        .await
+        .unwrap();
+    assert_eq!(v0.version, 0, "append creates a missing symbol");
+    lib.append("sym", ts_frame(4, 5, 4), WriteOptions::default())
+        .await
+        .unwrap();
+    let v2 = lib
+        .append("sym", ts_frame(9, 2, 9), ts_options())
+        .await
+        .unwrap();
+    assert_eq!(v2.version, 2);
+    assert_eq!(v2.num_rows, 11);
+    assert_eq!(
+        column_i64(&read_all(&lib, "sym").await.batches, "a"),
+        (0..11).collect::<Vec<_>>()
+    );
+
+    let old = lib
+        .read(
+            "sym",
+            ReadOptions {
+                as_of: AsOf::Version(0),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(column_i64(&old.batches, "a"), vec![0, 1, 2, 3]);
+
+    let err = lib
+        .append("sym", ts_frame(3, 2, 0), ts_options())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, QdbError::UnsortedIndex(_)), "{err}");
+
+    // Same timestamp as the last stored row is allowed.
+    lib.append("sym", ts_frame(10, 1, 11), ts_options())
+        .await
+        .unwrap();
+
+    let other = InputTable::from_batch(
+        RecordBatch::try_from_iter(vec![(
+            "ts",
+            Arc::new(TimestampNanosecondArray::from(vec![20 * DAY])) as ArrayRef,
+        )])
+        .unwrap(),
+    );
+    let err = lib.append("sym", other, ts_options()).await.unwrap_err();
+    assert!(matches!(err, QdbError::SchemaMismatch(_)), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn string_types_from_different_producers_append() {
+    let arctic = Arctic::open("mem://").unwrap();
+    let lib = library(&arctic, LibraryOptions::default()).await;
+    let utf8 = RecordBatch::try_from_iter(vec![(
+        "s",
+        Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef,
+    )])
+    .unwrap();
+    let large = RecordBatch::try_from_iter(vec![(
+        "s",
+        Arc::new(LargeStringArray::from(vec!["c"])) as ArrayRef,
+    )])
+    .unwrap();
+    lib.write("s", InputTable::from_batch(utf8), WriteOptions::default())
+        .await
+        .unwrap();
+    lib.append("s", InputTable::from_batch(large), WriteOptions::default())
+        .await
+        .unwrap();
+    let result = read_all(&lib, "s").await;
+    let values: Vec<&str> = result
+        .batches
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_string::<i64>()
+                .iter()
+                .map(Option::unwrap)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(values, ["a", "b", "c"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn update_replaces_ranges() {
+    let arctic = Arctic::open("mem://").unwrap();
+    let lib = library(&arctic, small_options()).await;
+    lib.write("sym", ts_frame(0, 10, 0), ts_options())
+        .await
+        .unwrap();
+
+    // Replace days 4..=5 with two rows at days 4 and 5 (values 100, 101).
+    lib.update("sym", ts_frame(4, 2, 100), UpdateOptions::default())
+        .await
+        .unwrap();
+    let r = read_all(&lib, "sym").await;
+    assert_eq!(
+        column_i64(&r.batches, "a"),
+        vec![0, 1, 2, 3, 100, 101, 6, 7, 8, 9]
+    );
+    assert_eq!(
+        column_ts(&r.batches),
+        (0..10).map(|d| d * DAY).collect::<Vec<_>>()
+    );
+
+    // Wider date range than the data: days 1..=8 replaced by a single row at day 3.
+    lib.update(
+        "sym",
+        ts_frame(3, 1, 500),
+        UpdateOptions {
+            date_range: Some((DAY, 8 * DAY)),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let r = read_all(&lib, "sym").await;
+    assert_eq!(column_i64(&r.batches, "a"), vec![0, 500, 9]);
+    assert_eq!(column_ts(&r.batches), vec![0, 3 * DAY, 9 * DAY]);
+
+    // Extending past the end and before the start.
+    lib.update("sym", ts_frame(9, 3, 900), UpdateOptions::default())
+        .await
+        .unwrap();
+    lib.update("sym", ts_frame(-2, 2, -20), UpdateOptions::default())
+        .await
+        .unwrap();
+    let r = read_all(&lib, "sym").await;
+    assert_eq!(
+        column_i64(&r.batches, "a"),
+        vec![-20, -19, 0, 500, 900, 901, 902]
+    );
+    assert_eq!(r.version.num_rows, 7);
+    let desc = lib.get_description("sym", &AsOf::Latest).await.unwrap();
+    assert_eq!(desc.num_rows, 7);
+    assert_eq!(desc.index_start, Some(-2 * DAY));
+
+    // Row positions stay consistent for row_range reads after updates.
+    let tail = lib
+        .read(
+            "sym",
+            ReadOptions {
+                row_range: Some(RowRange::Tail(2)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(column_i64(&tail.batches, "a"), vec![901, 902]);
+
+    // Empty data with a date range deletes rows.
+    let empty = ts_frame(0, 0, 0);
+    lib.update(
+        "sym",
+        empty,
+        UpdateOptions {
+            date_range: Some((0, 9 * DAY)),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        column_i64(&read_all(&lib, "sym").await.batches, "a"),
+        vec![-20, -19, 901, 902]
+    );
+
+    let err = lib
+        .update(
+            "sym",
+            ts_frame(0, 3, 0),
+            UpdateOptions {
+                date_range: Some((DAY, DAY)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, QdbError::InvalidInput(_)), "{err}");
+
+    let err = lib
+        .update("missing", ts_frame(0, 1, 0), UpdateOptions::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, QdbError::SymbolNotFound(_)));
+    lib.update(
+        "missing",
+        ts_frame(0, 1, 0),
+        UpdateOptions {
+            upsert: true,
+            index_column: Some("ts".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(lib.has_symbol("missing").await.unwrap());
+
+    lib.write("plain", ts_frame(0, 2, 0), WriteOptions::default())
+        .await
+        .unwrap();
+    let err = lib
+        .update("plain", ts_frame(0, 1, 0), UpdateOptions::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, QdbError::InvalidInput(_)), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn versions_metadata_and_time_travel() {
+    let arctic = Arctic::open("mem://").unwrap();
+    let lib = library(&arctic, LibraryOptions::default()).await;
+    let v0 = lib
+        .write(
+            "sym",
+            ts_frame(0, 3, 0),
+            WriteOptions {
+                metadata: Some(b"first".to_vec()),
+                normalization: Some("{\"kind\":\"test\"}".into()),
+                ..ts_options()
+            },
+        )
+        .await
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let v1 = lib
+        .write("sym", ts_frame(0, 5, 10), ts_options())
+        .await
+        .unwrap();
+    assert_eq!(v1.version, 1);
+    assert_eq!(v1.metadata, None);
+
+    let meta = lib.read_metadata("sym", &AsOf::Version(0)).await.unwrap();
+    assert_eq!(meta.metadata.as_deref(), Some(&b"first"[..]));
+    assert_eq!(meta.normalization.as_deref(), Some("{\"kind\":\"test\"}"));
+
+    let v2 = lib
+        .write_metadata("sym", Some(b"meta2".to_vec()))
+        .await
+        .unwrap();
+    assert_eq!(v2.version, 2);
+    assert_eq!(
+        v2.index_key, v1.index_key,
+        "metadata-only version shares data"
+    );
+    assert_eq!(
+        column_i64(&read_all(&lib, "sym").await.batches, "a"),
+        (10..15).collect::<Vec<_>>()
+    );
+
+    let at_v0 = lib
+        .read(
+            "sym",
+            ReadOptions {
+                as_of: AsOf::Timestamp(v0.created_ns),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(at_v0.version.version, 0);
+    let err = lib
+        .read(
+            "sym",
+            ReadOptions {
+                as_of: AsOf::Timestamp(v0.created_ns - 1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, QdbError::VersionNotFound { .. }));
+
+    let versions: Vec<u64> = lib
+        .list_versions(Some("sym"))
+        .await
+        .unwrap()
+        .iter()
+        .map(|v| v.version)
+        .collect();
+    assert_eq!(versions, vec![2, 1, 0]);
+
+    let err = lib.read("nope", ReadOptions::default()).await.unwrap_err();
+    assert!(matches!(err, QdbError::SymbolNotFound(_)));
+    let err = lib
+        .read(
+            "sym",
+            ReadOptions {
+                as_of: AsOf::Version(7),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, QdbError::VersionNotFound { .. }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deletion_collects_unreferenced_data() {
+    let arctic = Arctic::open("mem://").unwrap();
+    let lib = library(&arctic, small_options()).await;
+    lib.write("sym", ts_frame(0, 6, 0), ts_options())
+        .await
+        .unwrap();
+    lib.append("sym", ts_frame(6, 3, 6), ts_options())
+        .await
+        .unwrap();
+    lib.write("other", ts_frame(0, 3, 0), ts_options())
+        .await
+        .unwrap();
+    let data_prefix = "lib/data/sym/";
+    // v0: 2 slices x 2 groups; v1 adds 1 slice x 2 groups.
+    assert_eq!(object_count(&arctic, data_prefix).await, 6);
+
+    // Deleting v0 keeps the segments v1 still shares.
+    lib.delete_versions("sym", &[0]).await.unwrap();
+    assert_eq!(object_count(&arctic, data_prefix).await, 6);
+    assert_eq!(
+        column_i64(&read_all(&lib, "sym").await.batches, "a"),
+        (0..9).collect::<Vec<_>>()
+    );
+
+    lib.write("sym", ts_frame(0, 1, 0), ts_options())
+        .await
+        .unwrap();
+    lib.prune_previous_versions("sym").await.unwrap();
+    assert_eq!(object_count(&arctic, data_prefix).await, 2);
+    assert_eq!(object_count(&arctic, "lib/index/sym/").await, 1);
+    let versions: Vec<u64> = lib
+        .list_versions(Some("sym"))
+        .await
+        .unwrap()
+        .iter()
+        .map(|v| v.version)
+        .collect();
+    assert_eq!(versions, vec![2]);
+
+    lib.write(
+        "sym",
+        ts_frame(0, 2, 0),
+        WriteOptions {
+            prune_previous_versions: true,
+            ..ts_options()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(object_count(&arctic, "lib/versions/sym/").await, 1);
+
+    lib.delete("sym").await.unwrap();
+    assert!(!lib.has_symbol("sym").await.unwrap());
+    assert_eq!(lib.list_symbols().await.unwrap(), vec!["other"]);
+    assert_eq!(object_count(&arctic, data_prefix).await, 0);
+    assert_eq!(object_count(&arctic, "lib/index/sym/").await, 0);
+    assert!(matches!(
+        lib.delete("sym").await.unwrap_err(),
+        QdbError::SymbolNotFound(_)
+    ));
+
+    let v = lib
+        .write("sym", ts_frame(0, 1, 0), ts_options())
+        .await
+        .unwrap();
+    assert_eq!(v.version, 0, "numbering restarts after a full delete");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn snapshots_pin_versions() {
+    let arctic = Arctic::open("mem://").unwrap();
+    let lib = library(&arctic, small_options()).await;
+    lib.write("a", ts_frame(0, 4, 0), ts_options())
+        .await
+        .unwrap();
+    lib.write("b", ts_frame(0, 2, 50), ts_options())
+        .await
+        .unwrap();
+    lib.snapshot(
+        "snap1",
+        SnapshotOptions {
+            metadata: Some(b"m".to_vec()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        lib.snapshot("snap1", SnapshotOptions::default())
+            .await
+            .unwrap_err(),
+        QdbError::SnapshotExists(_)
+    ));
+
+    lib.write("a", ts_frame(0, 1, 100), ts_options())
+        .await
+        .unwrap();
+    lib.delete("b").await.unwrap();
+
+    let from_snap = |symbol: &'static str| {
+        let lib = lib.clone();
+        async move {
+            lib.read(
+                symbol,
+                ReadOptions {
+                    as_of: AsOf::Snapshot("snap1".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+        }
+    };
+    assert_eq!(
+        column_i64(&from_snap("a").await.unwrap().batches, "a"),
+        vec![0, 1, 2, 3]
+    );
+    assert_eq!(
+        column_i64(&from_snap("b").await.unwrap().batches, "a"),
+        vec![50, 51]
+    );
+    assert_eq!(
+        column_i64(&read_all(&lib, "a").await.batches, "a"),
+        vec![100]
+    );
+
+    let snaps = lib.list_snapshots().await.unwrap();
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(snaps[0].metadata.as_deref(), Some(&b"m"[..]));
+    let mut symbols = snaps[0].symbols.clone();
+    symbols.sort();
+    assert_eq!(symbols, vec![("a".to_string(), 0), ("b".to_string(), 0)]);
+    let listing = lib.list_versions(Some("a")).await.unwrap();
+    assert_eq!(listing[1].snapshots, vec!["snap1".to_string()]);
+
+    // Pruning keeps data still referenced by the snapshot.
+    lib.prune_previous_versions("a").await.unwrap();
+    assert_eq!(
+        column_i64(&from_snap("a").await.unwrap().batches, "a"),
+        vec![0, 1, 2, 3]
+    );
+
+    let mut pinned = HashMap::new();
+    pinned.insert("a".to_string(), 1);
+    lib.snapshot(
+        "snap2",
+        SnapshotOptions {
+            symbols: Some(vec!["a".into()]),
+            versions: pinned,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    lib.delete_snapshot("snap1").await.unwrap();
+    assert!(matches!(
+        from_snap("a").await.unwrap_err(),
+        QdbError::SnapshotNotFound(_)
+    ));
+    assert_eq!(object_count(&arctic, "lib/data/b/").await, 0);
+    // Only the current version of 'a' (1 slice x 2 groups) remains.
+    assert_eq!(object_count(&arctic, "lib/data/a/").await, 2);
+    assert!(matches!(
+        lib.delete_snapshot("snap1").await.unwrap_err(),
+        QdbError::SnapshotNotFound(_)
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_writes_get_distinct_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let arctic = Arctic::open(&format!("lmdb://{}", dir.path().display())).unwrap();
+    let lib = library(&arctic, LibraryOptions::default()).await;
+    let tasks: Vec<_> = (0..8)
+        .map(|i| {
+            let lib = lib.clone();
+            tokio::spawn(async move { lib.write("sym", ts_frame(0, 2, i), ts_options()).await })
+        })
+        .collect();
+    let mut versions = Vec::new();
+    for t in tasks {
+        versions.push(t.await.unwrap().unwrap().version);
+    }
+    versions.sort_unstable();
+    assert_eq!(versions, (0..8).collect::<Vec<_>>());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_appends_never_lose_data() {
+    let arctic = Arctic::open("mem://").unwrap();
+    let lib = library(&arctic, LibraryOptions::default()).await;
+    lib.write("sym", ts_frame(0, 2, 0), WriteOptions::default())
+        .await
+        .unwrap();
+    let tasks: Vec<_> = (0..8)
+        .map(|i| {
+            let lib = lib.clone();
+            tokio::spawn(async move {
+                lib.append(
+                    "sym",
+                    ts_frame(0, 2, 100 * (i + 1)),
+                    WriteOptions::default(),
+                )
+                .await
+            })
+        })
+        .collect();
+    let mut committed = 0;
+    for t in tasks {
+        match t.await.unwrap() {
+            Ok(_) => committed += 1,
+            Err(QdbError::ConcurrentModification(_)) => {}
+            Err(e) => panic!("unexpected error {e}"),
+        }
+    }
+    assert!(committed >= 1);
+    let latest = read_all(&lib, "sym").await;
+    assert_eq!(latest.version.version, committed);
+    assert_eq!(latest.num_rows(), 2 + 2 * committed as usize);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn libraries_lifecycle() {
+    let arctic = Arctic::open("mem://").unwrap();
+    assert!(arctic.list_libraries().await.unwrap().is_empty());
+    let lib = arctic
+        .create_library("Research/Equities v2", LibraryOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(lib.name(), "Research/Equities v2");
+    lib.write("AAPL", ts_frame(0, 1, 0), ts_options())
+        .await
+        .unwrap();
+    lib.write("aapl", ts_frame(0, 1, 5), ts_options())
+        .await
+        .unwrap();
+    assert_eq!(lib.list_symbols().await.unwrap(), vec!["AAPL", "aapl"]);
+
+    assert!(matches!(
+        arctic
+            .create_library("Research/Equities v2", LibraryOptions::default())
+            .await
+            .unwrap_err(),
+        QdbError::LibraryExists(_)
+    ));
+    assert!(matches!(
+        arctic.get_library("nope").await.unwrap_err(),
+        QdbError::LibraryNotFound(_)
+    ));
+    arctic
+        .get_or_create_library("second", small_options())
+        .await
+        .unwrap();
+    let again = arctic
+        .get_or_create_library("second", LibraryOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(again.options(), &small_options(), "existing options win");
+    assert_eq!(
+        arctic.list_libraries().await.unwrap(),
+        vec!["Research/Equities v2", "second"]
+    );
+
+    arctic.delete_library("Research/Equities v2").await.unwrap();
+    assert_eq!(arctic.list_libraries().await.unwrap(), vec!["second"]);
+    assert!(arctic.storage().list("Research").await.unwrap().is_empty());
+    assert!(arctic.storage().list("R").await.unwrap().is_empty());
+    arctic.delete_library("never-existed").await.unwrap();
+    assert!(
+        arctic
+            .create_library("_qdb", LibraryOptions::default())
+            .await
+            .is_err()
+    );
+    assert!(
+        arctic
+            .create_library("", LibraryOptions::default())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_and_index_only_frames() {
+    let arctic = Arctic::open("mem://").unwrap();
+    let lib = library(&arctic, small_options()).await;
+    lib.write("empty", ts_frame(0, 0, 0), ts_options())
+        .await
+        .unwrap();
+    let r = read_all(&lib, "empty").await;
+    assert_eq!(r.num_rows(), 0);
+    assert_eq!(column_names(&r.schema), ["ts", "a", "b", "s", "c"]);
+    lib.append("empty", ts_frame(0, 2, 0), ts_options())
+        .await
+        .unwrap();
+    assert_eq!(read_all(&lib, "empty").await.num_rows(), 2);
+
+    let index_only = InputTable::from_batch(
+        RecordBatch::try_from_iter(vec![(
+            "ts",
+            Arc::new(TimestampNanosecondArray::from(vec![
+                0,
+                DAY,
+                2 * DAY,
+                3 * DAY,
+            ])) as ArrayRef,
+        )])
+        .unwrap(),
+    );
+    lib.write("idx", index_only, ts_options()).await.unwrap();
+    let r = read_all(&lib, "idx").await;
+    assert_eq!(column_ts(&r.batches), vec![0, DAY, 2 * DAY, 3 * DAY]);
+
+    let unsorted = InputTable::from_batch(
+        RecordBatch::try_from_iter(vec![(
+            "ts",
+            Arc::new(TimestampNanosecondArray::from(vec![DAY, 0])) as ArrayRef,
+        )])
+        .unwrap(),
+    );
+    assert!(matches!(
+        lib.write("bad", unsorted, ts_options()).await.unwrap_err(),
+        QdbError::UnsortedIndex(_)
+    ));
+    let not_ts = InputTable::from_batch(
+        RecordBatch::try_from_iter(vec![(
+            "ts",
+            Arc::new(Int64Array::from(vec![1])) as ArrayRef,
+        )])
+        .unwrap(),
+    );
+    assert!(matches!(
+        lib.write("bad", not_ts, ts_options()).await.unwrap_err(),
+        QdbError::InvalidInput(_)
+    ));
+    assert!(!lib.has_symbol("bad").await.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn large_frame_across_many_segments() {
+    let arctic = Arctic::open("mem://").unwrap();
+    let lib = library(
+        &arctic,
+        LibraryOptions {
+            rows_per_segment: 1_000,
+            columns_per_segment: 3,
+            compression: Compression::Lz4,
+        },
+    )
+    .await;
+    let n = 25_500;
+    lib.write("big", ts_frame(0, n, 0), ts_options())
+        .await
+        .unwrap();
+    let r = read_all(&lib, "big").await;
+    assert_eq!(r.num_rows(), n);
+    assert_eq!(
+        column_i64(&r.batches, "a"),
+        (0..n as i64).collect::<Vec<_>>()
+    );
+    let desc = lib.get_description("big", &AsOf::Latest).await.unwrap();
+    assert_eq!(desc.num_row_slices, 26);
+    assert_eq!(desc.num_column_groups, 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn null_typed_columns_adopt_the_first_real_type() {
+    use arrow_array::NullArray;
+    let arctic = Arctic::open("mem://").unwrap();
+    let lib = library(&arctic, small_options()).await;
+    let nulls = RecordBatch::try_from_iter(vec![
+        ("x", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef),
+        ("s", Arc::new(NullArray::new(2)) as ArrayRef),
+    ])
+    .unwrap();
+    let strings = RecordBatch::try_from_iter(vec![
+        ("x", Arc::new(Int64Array::from(vec![3])) as ArrayRef),
+        ("s", Arc::new(StringArray::from(vec!["a"])) as ArrayRef),
+    ])
+    .unwrap();
+    lib.write(
+        "sym",
+        InputTable::from_batch(nulls.clone()),
+        WriteOptions::default(),
+    )
+    .await
+    .unwrap();
+    lib.append(
+        "sym",
+        InputTable::from_batch(strings),
+        WriteOptions::default(),
+    )
+    .await
+    .unwrap();
+    // Null-typed data can also be appended to a typed column.
+    lib.append(
+        "sym",
+        InputTable::from_batch(nulls),
+        WriteOptions::default(),
+    )
+    .await
+    .unwrap();
+    let r = read_all(&lib, "sym").await;
+    assert_eq!(r.schema.field(1).data_type(), &DataType::LargeUtf8);
+    let s: Vec<Option<String>> = r
+        .batches
+        .iter()
+        .flat_map(|b| {
+            b.column(1)
+                .as_string::<i64>()
+                .iter()
+                .map(|v| v.map(str::to_string))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(s, vec![None, None, Some("a".into()), None, None]);
+    let first = lib
+        .read(
+            "sym",
+            ReadOptions {
+                as_of: AsOf::Version(0),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.schema.field(1).data_type(), &DataType::Null);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn timestamp_units_are_reconciled_losslessly() {
+    use arrow_array::{TimestampMicrosecondArray, TimestampSecondArray};
+    let arctic = Arctic::open("mem://").unwrap();
+    let lib = library(&arctic, small_options()).await;
+    let ns = RecordBatch::try_from_iter(vec![(
+        "ts",
+        Arc::new(TimestampNanosecondArray::from(vec![0, DAY])) as ArrayRef,
+    )])
+    .unwrap();
+    let us = RecordBatch::try_from_iter(vec![(
+        "ts",
+        Arc::new(TimestampMicrosecondArray::from(vec![
+            2 * DAY / 1000,
+            3 * DAY / 1000,
+        ])) as ArrayRef,
+    )])
+    .unwrap();
+    lib.write("sym", InputTable::from_batch(ns), ts_options())
+        .await
+        .unwrap();
+    lib.append("sym", InputTable::from_batch(us.clone()), ts_options())
+        .await
+        .unwrap();
+    let r = read_all(&lib, "sym").await;
+    assert_eq!(column_ts(&r.batches), vec![0, DAY, 2 * DAY, 3 * DAY]);
+
+    // Coarser stored unit: values that fit are accepted, sub-second ones are refused.
+    let secs = RecordBatch::try_from_iter(vec![(
+        "ts",
+        Arc::new(TimestampSecondArray::from(vec![0])) as ArrayRef,
+    )])
+    .unwrap();
+    lib.write("coarse", InputTable::from_batch(secs), ts_options())
+        .await
+        .unwrap();
+    lib.append("coarse", InputTable::from_batch(us), ts_options())
+        .await
+        .unwrap();
+    let fine = RecordBatch::try_from_iter(vec![(
+        "ts",
+        Arc::new(TimestampNanosecondArray::from(vec![5 * DAY + 1])) as ArrayRef,
+    )])
+    .unwrap();
+    let err = lib
+        .append("coarse", InputTable::from_batch(fine), ts_options())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, QdbError::SchemaMismatch(_)), "{err}");
+}

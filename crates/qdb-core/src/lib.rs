@@ -1,0 +1,23 @@
+//! QDB: a serverless, versioned, Arrow-native dataframe store.
+//!
+//! Data is organised as `Arctic` (a storage location) → `Library` → symbol → versions.
+//! Every write creates an immutable version; data is split into row slices and column
+//! groups stored as Arrow IPC segments. See `docs/ARCHITECTURE.md` and `docs/FORMAT.md`.
+
+mod arctic;
+mod codec;
+mod error;
+mod frame;
+mod keys;
+mod library;
+mod model;
+
+pub use arctic::Arctic;
+pub use error::{QdbError, Result};
+pub use frame::InputTable;
+pub use library::{
+    AsOf, Description, Library, ReadOptions, ReadResult, RowRange, SnapshotInfo, SnapshotOptions,
+    UpdateOptions, VersionListing, WriteOptions,
+};
+pub use model::{Compression, FORMAT_VERSION, LibraryOptions, VersionRecord};
+pub use qdb_storage as storage;

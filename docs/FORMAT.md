@@ -1,0 +1,87 @@
+# On-disk format (format version 1)
+
+All objects live in one flat key space. Metadata objects are JSON; data segments are Arrow
+IPC files. Any change older readers cannot interpret must bump `FORMAT_VERSION`
+(`crates/qdb-core/src/model.rs`); readers refuse objects with a newer version.
+
+## Name escaping
+
+Library, symbol and snapshot names are escaped into keys: bytes `[a-z0-9_-]` pass through,
+every other byte of the UTF-8 encoding becomes `%XX` (upper-case hex). Upper-case letters are
+escaped too, so `AAPL` and `aapl` never collide on case-insensitive filesystems. Names must
+be 1–255 bytes with no control characters. `_qdb` is reserved as a library name.
+
+## Keys
+
+| Key | Content | Mutability |
+|---|---|---|
+| `_qdb/libraries/{lib}` | `LibraryConfig` | created once |
+| `{lib}/symbols/{sym}` | symbol name (UTF-8); its presence lists the symbol | overwritten |
+| `{lib}/versions/{sym}/{version:020}` | `VersionRecord` | created once (atomic create) |
+| `{lib}/index/{sym}/{uuid}` | `IndexRecord` | immutable |
+| `{lib}/data/{sym}/{uuid}` | Arrow IPC file (one segment) | immutable |
+| `{lib}/snapshots/{snap}` | `SnapshotRecord` | created once |
+
+`{lib}`, `{sym}` and `{snap}` are escaped names. Version numbers are zero-padded so keys sort
+numerically. The latest version is the highest-numbered version key.
+
+## Objects
+
+### LibraryConfig
+
+```json
+{"format_version": 1, "name": "research",
+ "options": {"rows_per_segment": 100000, "columns_per_segment": 127, "compression": "lz4"}}
+```
+
+`compression` is `lz4`, `zstd` or `none` (Arrow IPC body compression).
+
+### VersionRecord
+
+```json
+{"format_version": 1, "symbol": "AAPL", "version": 3, "created_ns": 1730000000000000000,
+ "index_key": "research/index/%41%41%50%4C/5f0c...", "num_rows": 1250000,
+ "index_column": "date", "metadata": "<base64>", "normalization": "<json string>"}
+```
+
+- `index_column`: name of the sorted timeseries index column, or null.
+- `metadata`: opaque bytes, base64. The Python client stores a pickle.
+- `normalization`: opaque client data. The Python client stores JSON describing the original
+  object: `{"kind": "pandas_df" | "pandas_series" | "polars_df" | "polars_series" | "arrow",
+  "index": {"type": "range" | "datetime" | "other", ...}, "name": ...}`.
+
+### IndexRecord
+
+```json
+{"format_version": 1, "schema": "<base64 Arrow IPC stream with schema only>",
+ "index_column": "date", "num_rows": 1250000,
+ "column_groups": [[1, 2, 3], [4, 5]],
+ "segments": [{"key": "research/data/...", "row_start": 0, "row_end": 100000, "group": 0,
+               "index_start": 1704067200000000000, "index_end": 1712000000000000000}]}
+```
+
+- `schema`: the full table schema including schema-level metadata (pyarrow's `pandas` key).
+  If there is an index column it is field 0. All fields are nullable.
+- `column_groups`: schema field positions stored in each group, excluding the index column.
+  A table with no data columns has one empty group.
+- `segments`: sorted by `row_start` then `group`. All groups of a row slice share
+  `row_start`/`row_end`. `index_start`/`index_end` are the first/last index values in
+  nanoseconds (null without an index).
+
+Variable-width types are stored widened: `utf8`/`utf8_view` as `large_utf8`, `binary`/
+`binary_view` as `large_binary`. A column stored as Arrow `null` type (no values seen yet)
+takes the type of the first non-null data appended to it; older segments are cast on read.
+Timestamps appended with a different unit but the same time zone are converted to the stored
+unit when that is exact, and rejected otherwise.
+
+### Segment
+
+An Arrow IPC **file** holding one record batch with the index column (if any) followed by
+the group's columns, in schema order. Its schema carries no schema-level metadata.
+
+### SnapshotRecord
+
+```json
+{"format_version": 1, "name": "eod", "created_ns": 1730000000000000000,
+ "metadata": "<base64>", "versions": [<VersionRecord>, ...]}
+```

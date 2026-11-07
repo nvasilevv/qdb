@@ -1,0 +1,47 @@
+[workspace]
+resolver = "3"
+members = ["crates/qdb-storage", "crates/qdb-core", "crates/qdb-python"]
+default-members = ["crates/qdb-storage", "crates/qdb-core"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+repository = "https://github.com/nvasilevv/qdb"
+
+[workspace.dependencies]
+qdb-storage = { path = "crates/qdb-storage" }
+qdb-core = { path = "crates/qdb-core" }
+
+arrow-array = "60.1"
+arrow-buffer = "60.1"
+arrow-cast = "60.1"
+arrow-ipc = { version = "60.1", features = ["lz4", "zstd"] }
+arrow-schema = "60.1"
+arrow-select = "60.1"
+async-trait = "0.1.92"
+base64 = "0.22"
+bytes = "1.12"
+futures = "0.3.34"
+heed = "0.23.1"
+object_store = { version = "0.14.2", default-features = false }
+percent-encoding = "2.3"
+pyo3 = "0.30.1"
+pyo3-arrow = "0.21.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tempfile = "3.27"
+thiserror = "2.0.21"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync"] }
+url = "2.5.8"
+uuid = { version = "1.29", features = ["v4"] }
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 4

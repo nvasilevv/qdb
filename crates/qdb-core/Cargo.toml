@@ -1,0 +1,33 @@
+[package]
+name = "qdb-core"
+description = "QDB storage engine: versioned, Arrow-native dataframe storage"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+default = ["lmdb", "s3", "azure", "gcp"]
+lmdb = ["qdb-storage/lmdb"]
+s3 = ["qdb-storage/s3"]
+azure = ["qdb-storage/azure"]
+gcp = ["qdb-storage/gcp"]
+
+[dependencies]
+qdb-storage = { workspace = true, default-features = false }
+arrow-array.workspace = true
+arrow-buffer.workspace = true
+arrow-cast.workspace = true
+arrow-ipc.workspace = true
+arrow-schema.workspace = true
+arrow-select.workspace = true
+base64.workspace = true
+bytes.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

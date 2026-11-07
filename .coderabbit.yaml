@@ -1,0 +1,52 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: en-US
+early_access: false
+reviews:
+  profile: assertive
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  review_status: true
+  collapse_walkthrough: true
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches: [".*"]
+  path_filters:
+    - "!**/Cargo.lock"
+  path_instructions:
+    - path: "crates/qdb-core/src/{model,keys,codec}.rs"
+      instructions: |
+        These files define the on-disk format (docs/FORMAT.md). Flag any change that would
+        stop existing data from being read, or that is not reflected in docs/FORMAT.md.
+        Incompatible changes must bump FORMAT_VERSION.
+    - path: "crates/**/*.rs"
+      instructions: |
+        Check for panics reachable from user input (unwrap/expect/indexing), blocking calls
+        inside async code (LMDB and CPU-heavy decoding must use spawn_blocking), and
+        correctness of version commits under concurrent writers. Every behaviour change
+        needs a test.
+    - path: "crates/qdb-python/**"
+      instructions: |
+        Engine calls must release the GIL (run via `py.detach`). Errors must map to the
+        specific exception classes, not a generic one.
+    - path: "python/**/*.py"
+      instructions: |
+        Public API mirrors ArcticDB's V2 Library API where it makes sense. Keep imports at
+        module scope (polars is the only optional dependency). Supported: Python >=3.11,
+        NumPy >=2.0, pandas >=2.2.2, pyarrow >=16.
+    - path: "tests/**"
+      instructions: |
+        Prefer standalone pytest functions. Tests should exercise the mem, lmdb and file
+        backends through the `arctic`/`lib`/`small_lib` fixtures.
+  tools:
+    ruff:
+      enabled: true
+    clippy:
+      enabled: true
+    actionlint:
+      enabled: true
+    markdownlint:
+      enabled: true
+chat:
+  auto_reply: true

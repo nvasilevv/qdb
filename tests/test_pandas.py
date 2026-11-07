@@ -1,0 +1,253 @@
+import functools
+
+import numpy as np
+import pandas as pd
+import pandas.testing
+import pytest
+
+from qdb.exceptions import (
+    InvalidInput,
+    SchemaMismatch,
+    SymbolNotFound,
+    UnsortedIndex,
+    VersionNotFound,
+)
+
+# Index frequency is not stored (ArcticDB does not store it either).
+assert_frame_equal = functools.partial(pandas.testing.assert_frame_equal, check_freq=False)
+assert_series_equal = functools.partial(pandas.testing.assert_series_equal, check_freq=False)
+
+
+def timeseries(n=10, start="2024-01-01", seed=0, tz=None):
+    rng = np.random.default_rng(seed)
+    idx = pd.date_range(start, periods=n, freq="D", tz=tz, name="date")
+    return pd.DataFrame(
+        {
+            "i": np.arange(n, dtype=np.int64) + seed * 1000,
+            "f": rng.normal(size=n),
+            "s": [f"v{k}" for k in range(n)],
+            "b": np.arange(n) % 2 == 0,
+            "u8": np.arange(n, dtype=np.uint8),
+        },
+        index=idx,
+    )
+
+
+def test_round_trip_timeseries(small_lib):
+    df = timeseries()
+    small_lib.write("ts", df)
+    assert_frame_equal(small_lib.read("ts").data, df)
+
+
+def test_round_trip_dtypes(small_lib):
+    df = pd.DataFrame(
+        {
+            "i8": np.array([1, -2, 3], dtype=np.int8),
+            "i16": np.array([1, -2, 3], dtype=np.int16),
+            "i32": np.array([1, -2, 3], dtype=np.int32),
+            "u64": np.array([1, 2, 2**63], dtype=np.uint64),
+            "f32": np.array([1.5, np.nan, 3.0], dtype=np.float32),
+            "f64": [1.0, np.nan, -np.inf],
+            "b": [True, False, True],
+            "dt": pd.to_datetime(["2020-01-01 00:00", None, "2021-06-30 12:00"]),
+            "td": pd.to_timedelta([1, 2, 3], unit="s"),
+            "nullable_int": pd.array([1, None, 3], dtype="Int64"),
+            "cat": pd.Categorical(["a", "b", "a"]),
+        }
+    )
+    small_lib.write("dtypes", df)
+    assert_frame_equal(small_lib.read("dtypes").data, df)
+
+
+def test_strings_with_missing_values(small_lib):
+    df = pd.DataFrame({"s": ["a", None, "ccc", "", "üñï"]})
+    small_lib.write("s", df)
+    assert_frame_equal(small_lib.read("s").data, df)
+
+
+def test_range_index_start_and_step(small_lib):
+    df = pd.DataFrame({"x": np.arange(7)}, index=pd.RangeIndex(10, 24, 2, name="r"))
+    small_lib.write("r", df)
+    assert_frame_equal(small_lib.read("r").data, df)
+    assert_frame_equal(small_lib.read("r", row_range=(2, 5)).data, df.iloc[2:5])
+    assert_frame_equal(small_lib.tail("r", 2).data, df.iloc[-2:])
+
+
+def test_timezone_index(small_lib):
+    df = timeseries(tz="America/New_York")
+    small_lib.write("tz", df)
+    out = small_lib.read("tz").data
+    assert str(out.index.tz) == "America/New_York"
+    assert_frame_equal(out, df)
+
+
+def test_unnamed_datetime_index(small_lib):
+    df = timeseries()
+    df.index.name = None
+    small_lib.write("ts", df)
+    assert_frame_equal(small_lib.read("ts").data, df)
+
+
+def test_other_index_types(small_lib):
+    df = pd.DataFrame({"x": [1, 2, 3]}, index=pd.Index(["a", "b", "c"], name="key"))
+    small_lib.write("str_index", df)
+    assert_frame_equal(small_lib.read("str_index").data, df)
+
+    mi = pd.MultiIndex.from_product([["x", "y"], [1, 2]], names=["l0", "l1"])
+    df = pd.DataFrame({"v": [1.0, 2.0, 3.0, 4.0]}, index=mi)
+    small_lib.write("multi", df)
+    assert_frame_equal(small_lib.read("multi").data, df)
+
+
+def test_series(small_lib):
+    s = pd.Series(np.arange(5.0), index=pd.date_range("2024", periods=5), name="px")
+    small_lib.write("s", s)
+    assert_series_equal(small_lib.read("s").data, s)
+    unnamed = pd.Series([1, 2, 3])
+    small_lib.write("u", unnamed)
+    assert_series_equal(small_lib.read("u").data, unnamed)
+
+
+def test_empty_frame(small_lib):
+    df = timeseries(0)
+    small_lib.write("empty", df)
+    out = small_lib.read("empty").data
+    assert len(out) == 0
+    assert list(out.columns) == list(df.columns)
+
+
+def test_date_range(small_lib):
+    df = timeseries(10)
+    small_lib.write("ts", df)
+    out = small_lib.read("ts", date_range=("2024-01-03", "2024-01-06")).data
+    assert_frame_equal(out, df.loc["2024-01-03":"2024-01-06"])
+    out = small_lib.read("ts", date_range=(None, pd.Timestamp("2024-01-02"))).data
+    assert_frame_equal(out, df.iloc[:2])
+    out = small_lib.read("ts", date_range=("2024-01-09 12:00", None)).data
+    assert_frame_equal(out, df.iloc[9:])
+    assert small_lib.read("ts", date_range=("2030", "2031")).data.empty
+
+
+def test_date_range_needs_index(small_lib):
+    small_lib.write("plain", pd.DataFrame({"x": [1, 2]}))
+    with pytest.raises(InvalidInput):
+        small_lib.read("plain", date_range=("2024", "2025"))
+
+
+def test_row_range_head_tail_columns(small_lib):
+    df = timeseries(10)
+    small_lib.write("ts", df)
+    assert_frame_equal(small_lib.read("ts", row_range=(2, 8)).data, df.iloc[2:8])
+    assert_frame_equal(small_lib.read("ts", row_range=(-3, None)).data, df.iloc[-3:])
+    assert_frame_equal(small_lib.head("ts", 4).data, df.head(4))
+    assert_frame_equal(small_lib.head("ts", -7).data, df.head(-7))
+    assert_frame_equal(small_lib.tail("ts", 3).data, df.tail(3))
+    assert_frame_equal(small_lib.tail("ts", -8).data, df.tail(-8))
+    assert_frame_equal(small_lib.read("ts", columns=["s", "i"]).data, df[["s", "i"]])
+    assert_frame_equal(small_lib.read("ts", columns=[]).data, df[[]])
+    with pytest.raises(InvalidInput):
+        small_lib.read("ts", columns=["missing"])
+    with pytest.raises(InvalidInput):
+        small_lib.read("ts", columns="i")
+
+
+def test_append(small_lib):
+    df = timeseries(10)
+    small_lib.write("ts", df.iloc[:4])
+    small_lib.append("ts", df.iloc[4:7])
+    item = small_lib.append("ts", df.iloc[7:])
+    assert item.version == 2
+    assert_frame_equal(small_lib.read("ts").data, df)
+    assert_frame_equal(small_lib.read("ts", as_of=0).data, df.iloc[:4])
+
+
+def test_append_range_index(small_lib):
+    df = pd.DataFrame({"x": np.arange(6)})
+    small_lib.write("r", df.iloc[:2])
+    small_lib.append("r", df.iloc[2:].reset_index(drop=True))
+    assert_frame_equal(small_lib.read("r").data, df)
+
+
+def test_append_validation(small_lib):
+    df = timeseries(5)
+    small_lib.write("ts", df)
+    with pytest.raises(UnsortedIndex):
+        small_lib.append("ts", df.iloc[:2])
+    with pytest.raises(SchemaMismatch):
+        small_lib.append("ts", timeseries(2, start="2025-01-01")[["i", "f"]])
+    with pytest.raises(SchemaMismatch):
+        bad = timeseries(2, start="2025-01-01")
+        bad["i"] = bad["i"].astype("float64")
+        small_lib.append("ts", bad)
+
+
+def test_unsorted_datetime_index_rejected(small_lib):
+    df = timeseries(5).iloc[::-1]
+    with pytest.raises(UnsortedIndex):
+        small_lib.write("ts", df)
+
+
+def test_update(small_lib):
+    df = timeseries(10)
+    small_lib.write("ts", df)
+    patch = timeseries(3, start="2024-01-04", seed=1)
+    small_lib.update("ts", patch)
+    expected = pd.concat([df.iloc[:3], patch, df.iloc[6:]])
+    assert_frame_equal(small_lib.read("ts").data, expected)
+
+    # A wider date_range clears everything in it before inserting.
+    patch2 = timeseries(1, start="2024-01-05", seed=2)
+    small_lib.update("ts", patch2, date_range=("2024-01-02", "2024-01-08"))
+    expected = pd.concat([df.iloc[:1], patch2, df.iloc[8:]])
+    assert_frame_equal(small_lib.read("ts").data, expected)
+
+    with pytest.raises(SymbolNotFound):
+        small_lib.update("missing", patch)
+    small_lib.update("missing", patch, upsert=True)
+    assert_frame_equal(small_lib.read("missing").data, patch)
+
+
+def test_metadata_and_versions(small_lib):
+    df = timeseries(3)
+    v0 = small_lib.write("ts", df, metadata={"source": "vendor", "n": [1, 2]})
+    assert v0.version == 0
+    assert v0.metadata == {"source": "vendor", "n": [1, 2]}
+    small_lib.write("ts", df.iloc[:1])
+    item = small_lib.read("ts", as_of=0)
+    assert item.metadata == {"source": "vendor", "n": [1, 2]}
+    assert_frame_equal(item.data, df)
+    assert small_lib.read("ts").metadata is None
+
+    v2 = small_lib.write_metadata("ts", "new")
+    assert v2.version == 2
+    assert small_lib.read_metadata("ts").metadata == "new"
+    assert_frame_equal(small_lib.read("ts").data, df.iloc[:1])
+
+    at_time = small_lib.read("ts", as_of=v0.created)
+    assert at_time.version == 0
+    with pytest.raises(VersionNotFound):
+        small_lib.read("ts", as_of=v0.created - pd.Timedelta("1s"))
+    with pytest.raises(VersionNotFound):
+        small_lib.read("ts", as_of=99)
+    with pytest.raises(SymbolNotFound):
+        small_lib.read("nope")
+
+
+def test_non_string_columns_rejected(small_lib):
+    with pytest.raises(InvalidInput):
+        small_lib.write("bad", pd.DataFrame({0: [1]}))
+
+
+def test_unsupported_type_rejected(small_lib):
+    with pytest.raises(InvalidInput):
+        small_lib.write("bad", [1, 2, 3])
+
+
+def test_append_with_different_datetime_resolution(small_lib):
+    ns_index = pd.DatetimeIndex(np.array(["2024-01-01"], dtype="datetime64[ns]"), name="d")
+    us_index = pd.DatetimeIndex(np.array(["2024-01-02T10:00"], dtype="datetime64[us]"), name="d")
+    small_lib.write("ts", pd.DataFrame({"x": [1]}, index=ns_index))
+    small_lib.append("ts", pd.DataFrame({"x": [2]}, index=us_index))
+    out = small_lib.read("ts").data
+    assert out["x"].tolist() == [1, 2]
+    assert list(out.index) == [pd.Timestamp("2024-01-01"), pd.Timestamp("2024-01-02 10:00")]

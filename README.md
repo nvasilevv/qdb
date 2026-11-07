@@ -1,0 +1,100 @@
+# QDB
+
+A serverless, versioned DataFrame database for Python research workflows, with a Rust engine
+and Arrow-native storage.
+
+- **Serverless**: the Python client reads and writes storage directly. Point it at a local
+  directory (LMDB or plain files), S3 (or anything S3-compatible), Azure Blob Storage or
+  Google Cloud Storage.
+- **Versioned**: every write creates an immutable version. Read any past version by number,
+  by timestamp or through a named snapshot.
+- **Arrow-native**: data is stored as Arrow IPC segments. Write and read **pandas**,
+  **Polars** or **pyarrow** objects, mixed freely.
+- **Built for timeseries**: a sorted timestamp index enables fast `date_range` reads,
+  `append` and `update`.
+- **Cross-platform**: Linux, macOS and Windows, Python 3.11+, NumPy 2.
+
+QDB's data model and Python API are modelled on [ArcticDB](https://github.com/man-group/ArcticDB)
+5.0 (Apache 2.0). It is an independent implementation with its own storage format; it does not
+read ArcticDB libraries.
+
+## Quick start
+
+```python
+import pandas as pd
+import polars as pl
+import qdb
+
+ac = qdb.Arctic("lmdb:///data/qdb")            # or "s3://bucket/prefix?region=eu-west-1"
+lib = ac.get_library("research", create_if_missing=True)
+
+prices = pd.DataFrame(
+    {"close": [101.2, 102.5, 101.9]},
+    index=pd.date_range("2024-01-01", periods=3, name="date"),
+)
+lib.write("AAPL", prices, metadata={"source": "vendor-x"})
+lib.append("AAPL", pd.DataFrame({"close": [103.0]},
+                                index=pd.DatetimeIndex(["2024-01-04"], name="date")))
+
+lib.read("AAPL").data                                  # pandas DataFrame
+lib.read("AAPL", output_format="polars").data          # Polars DataFrame
+lib.read("AAPL", output_format="pyarrow").data         # pyarrow Table
+lib.read("AAPL", date_range=("2024-01-02", None), columns=["close"]).data
+lib.read("AAPL", as_of=0).data                         # first version
+
+# Polars and Arrow data are written directly, without pandas.
+df = pl.DataFrame({"ts": pl.datetime_range(pd.Timestamp("2024-01-01"), pd.Timestamp("2024-01-05"),
+                                           "1d", eager=True, time_unit="ns"),
+                   "v": [1, 2, 3, 4, 5]})
+lib.write("signal", df, index_column="ts")
+
+lib.snapshot("2024-01-close")
+lib.list_versions("AAPL")
+```
+
+## API overview
+
+| `Arctic` | `Library` |
+|---|---|
+| `Arctic(uri, output_format="pandas")` | `write`, `append`, `update`, `write_metadata` |
+| `create_library`, `get_library(create_if_missing=)` | `read`, `head`, `tail`, `read_metadata`, `get_description` |
+| `list_libraries`, `has_library`, `delete_library` | `list_symbols`, `has_symbol`, `list_versions` |
+| `ac["name"]` | `delete(symbol, versions=)`, `prune_previous_versions` |
+| | `snapshot`, `list_snapshots`, `delete_snapshot` |
+
+Storage URIs:
+
+| URI | Backend |
+|---|---|
+| `lmdb:///path[?map_size=10GB]` | LMDB in a local directory |
+| `file:///path` | One file per object in a local directory |
+| `mem://` | In-memory (tests) |
+| `s3://bucket[/prefix]?region=..&endpoint=..&access_key_id=..&secret_access_key=..&allow_http=true` | S3 / S3-compatible |
+| `azure://container[/prefix]?account=..&access_key=..` | Azure Blob Storage |
+| `gs://bucket[/prefix]` | Google Cloud Storage |
+
+Cloud credentials may also come from each provider's standard environment variables.
+
+## Development
+
+Requirements: a stable Rust toolchain and Python 3.11+.
+
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install maturin ".[dev]"
+maturin develop --profile dev     # build the extension into the venv
+pytest                            # Python tests (mem, lmdb and file backends)
+cargo test                        # Rust tests
+cargo clippy --workspace --all-targets -- -D warnings && cargo fmt --all --check
+ruff check python tests && ruff format --check python tests
+```
+
+Set `QDB_TEST_S3_URI` (e.g. against a local `moto_server`) to run the S3 tests too; see
+`.github/workflows/ci.yml`.
+
+Docs: [architecture](docs/ARCHITECTURE.md), [on-disk format](docs/FORMAT.md),
+[roadmap](docs/ROADMAP.md).
+
+## License
+
+Proprietary. All rights reserved.

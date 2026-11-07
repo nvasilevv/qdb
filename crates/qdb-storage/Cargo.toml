@@ -1,0 +1,28 @@
+[package]
+name = "qdb-storage"
+description = "Key-value storage backends for QDB"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+default = ["lmdb", "s3", "azure", "gcp"]
+lmdb = ["dep:heed"]
+s3 = ["object_store/aws"]
+azure = ["object_store/azure"]
+gcp = ["object_store/gcp"]
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+futures.workspace = true
+heed = { workspace = true, optional = true }
+object_store = { workspace = true, features = ["fs"] }
+percent-encoding.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs"] }
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true

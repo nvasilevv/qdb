@@ -1,0 +1,349 @@
+//! Normalization of incoming tables and Arrow helpers shared by read and write paths.
+
+use std::sync::Arc;
+
+use arrow_array::cast::AsArray;
+use arrow_array::types::Int64Type;
+use arrow_array::{Array, RecordBatch, RecordBatchOptions};
+use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef, TimeUnit};
+
+use crate::error::{QdbError, Result};
+
+/// A table supplied by a client.
+#[derive(Debug, Clone)]
+pub struct InputTable {
+    pub schema: SchemaRef,
+    pub batches: Vec<RecordBatch>,
+}
+
+impl InputTable {
+    pub fn new(schema: SchemaRef, batches: Vec<RecordBatch>) -> Self {
+        Self { schema, batches }
+    }
+
+    pub fn from_batch(batch: RecordBatch) -> Self {
+        Self {
+            schema: batch.schema(),
+            batches: vec![batch],
+        }
+    }
+}
+
+/// A normalized table: storage types applied, index column (if any) moved to position 0
+/// and validated.
+#[derive(Debug, Clone)]
+pub(crate) struct Frame {
+    pub schema: SchemaRef,
+    pub batches: Vec<RecordBatch>,
+    pub has_index: bool,
+    pub num_rows: usize,
+}
+
+/// The type a column is stored as. Variable-width types are widened so that data from
+/// different producers (pandas emits `utf8`, Polars `large_utf8`/`utf8_view`) can be appended
+/// to the same symbol.
+pub(crate) fn storage_type(dt: &DataType) -> DataType {
+    match dt {
+        DataType::Utf8 | DataType::Utf8View => DataType::LargeUtf8,
+        DataType::Binary | DataType::BinaryView => DataType::LargeBinary,
+        other => other.clone(),
+    }
+}
+
+pub(crate) fn normalize(input: InputTable, index_column: Option<&str>) -> Result<Frame> {
+    let source = input.schema;
+    let index_pos = index_column
+        .map(|name| {
+            source
+                .index_of(name)
+                .map_err(|_| QdbError::invalid(format!("index column '{name}' is not in the data")))
+        })
+        .transpose()?;
+
+    let mut order: Vec<usize> = Vec::with_capacity(source.fields().len());
+    order.extend(index_pos);
+    order.extend((0..source.fields().len()).filter(|i| Some(*i) != index_pos));
+
+    let mut seen = std::collections::HashSet::new();
+    for field in source.fields() {
+        if !seen.insert(field.name().as_str()) {
+            return Err(QdbError::invalid(format!(
+                "duplicate column name '{}'",
+                field.name()
+            )));
+        }
+    }
+
+    let fields: Vec<FieldRef> = order
+        .iter()
+        .map(|&i| {
+            let f = source.field(i);
+            Arc::new(
+                Field::new(f.name(), storage_type(f.data_type()), true)
+                    .with_metadata(f.metadata().clone()),
+            )
+        })
+        .collect();
+    let schema = Arc::new(Schema::new_with_metadata(fields, source.metadata().clone()));
+
+    if let Some(pos) = index_pos {
+        let field = source.field(pos);
+        if !matches!(field.data_type(), DataType::Timestamp(_, _)) {
+            return Err(QdbError::invalid(format!(
+                "index column '{}' must be a timestamp, got {}",
+                field.name(),
+                field.data_type()
+            )));
+        }
+    }
+
+    let mut batches = Vec::with_capacity(input.batches.len());
+    let mut num_rows = 0;
+    let mut last_index: Option<i64> = None;
+    for batch in input.batches {
+        if batch.num_columns() != source.fields().len() {
+            return Err(QdbError::invalid(
+                "record batch does not match the table schema",
+            ));
+        }
+        let columns = order
+            .iter()
+            .zip(schema.fields())
+            .map(|(&i, target)| {
+                let col = batch.column(i);
+                if col.data_type() == target.data_type() {
+                    Ok(col.clone())
+                } else {
+                    Ok(arrow_cast::cast(col, target.data_type())?)
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let batch = RecordBatch::try_new_with_options(
+            schema.clone(),
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+        )?;
+        if index_pos.is_some() && batch.num_rows() > 0 {
+            let idx = batch.column(0);
+            if idx.null_count() > 0 {
+                return Err(QdbError::invalid("index column must not contain nulls"));
+            }
+            let values = index_ns(idx.as_ref())?;
+            check_sorted(&values, last_index)?;
+            last_index = values.last().copied();
+        }
+        num_rows += batch.num_rows();
+        if batch.num_rows() > 0 {
+            batches.push(batch);
+        }
+    }
+
+    Ok(Frame {
+        schema,
+        batches,
+        has_index: index_pos.is_some(),
+        num_rows,
+    })
+}
+
+fn check_sorted(values: &[i64], previous: Option<i64>) -> Result<()> {
+    if let (Some(prev), Some(first)) = (previous, values.first())
+        && *first < prev
+    {
+        return Err(QdbError::UnsortedIndex(
+            "index values must be non-decreasing".into(),
+        ));
+    }
+    if values.windows(2).any(|w| w[1] < w[0]) {
+        return Err(QdbError::UnsortedIndex(
+            "index values must be non-decreasing".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Timestamp values converted to nanoseconds.
+pub(crate) fn index_ns(array: &dyn Array) -> Result<Vec<i64>> {
+    let DataType::Timestamp(unit, _) = array.data_type() else {
+        return Err(QdbError::invalid(format!(
+            "index column must be a timestamp, got {}",
+            array.data_type()
+        )));
+    };
+    let factor: i64 = match unit {
+        TimeUnit::Second => 1_000_000_000,
+        TimeUnit::Millisecond => 1_000_000,
+        TimeUnit::Microsecond => 1_000,
+        TimeUnit::Nanosecond => 1,
+    };
+    let ints = arrow_cast::cast(array, &DataType::Int64)?;
+    Ok(ints
+        .as_primitive::<Int64Type>()
+        .values()
+        .iter()
+        .map(|v| v.saturating_mul(factor))
+        .collect())
+}
+
+/// The schema without schema-level metadata, as stored inside segments.
+pub(crate) fn bare_schema(fields: impl IntoIterator<Item = FieldRef>) -> SchemaRef {
+    Arc::new(Schema::new(fields.into_iter().collect::<Vec<_>>()))
+}
+
+pub(crate) fn with_schema(batch: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
+    Ok(RecordBatch::try_new_with_options(
+        schema.clone(),
+        batch.columns().to_vec(),
+        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )?)
+}
+
+/// Split batches into chunks of exactly `rows` rows (the last may be shorter).
+pub(crate) fn row_chunks(
+    schema: &SchemaRef,
+    batches: &[RecordBatch],
+    rows: usize,
+) -> Result<Vec<RecordBatch>> {
+    let mut chunks = Vec::new();
+    let mut pending: Vec<RecordBatch> = Vec::new();
+    let mut pending_rows = 0;
+    let flush = |pending: &mut Vec<RecordBatch>, chunks: &mut Vec<RecordBatch>| -> Result<()> {
+        match pending.len() {
+            0 => {}
+            1 => chunks.push(pending.pop().expect("one pending")),
+            _ => {
+                let rows = pending.iter().map(RecordBatch::num_rows).sum();
+                let merged = if schema.fields().is_empty() {
+                    RecordBatch::try_new_with_options(
+                        schema.clone(),
+                        vec![],
+                        &RecordBatchOptions::new().with_row_count(Some(rows)),
+                    )?
+                } else {
+                    arrow_select::concat::concat_batches(schema, pending.iter())?
+                };
+                chunks.push(merged);
+                pending.clear();
+            }
+        }
+        Ok(())
+    };
+    for batch in batches {
+        let mut offset = 0;
+        while offset < batch.num_rows() {
+            let take = (rows - pending_rows).min(batch.num_rows() - offset);
+            pending.push(batch.slice(offset, take));
+            pending_rows += take;
+            offset += take;
+            if pending_rows == rows {
+                flush(&mut pending, &mut chunks)?;
+                pending_rows = 0;
+            }
+        }
+    }
+    flush(&mut pending, &mut chunks)?;
+    Ok(chunks)
+}
+
+/// Check that `incoming` can extend or replace data stored under `stored`, returning the
+/// schema the new version should have and `incoming` cast to it.
+///
+/// Columns must match by name, order and type, except that a `Null`-typed column (e.g. an
+/// all-missing pandas object column) is compatible with any type: the first real type wins.
+pub(crate) fn reconcile(stored: &SchemaRef, incoming: Frame) -> Result<(SchemaRef, Frame)> {
+    let describe = |s: &Schema| {
+        s.fields()
+            .iter()
+            .map(|f| format!("{}: {}", f.name(), f.data_type()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mismatch = || {
+        QdbError::SchemaMismatch(format!(
+            "stored columns [{}] but got [{}]",
+            describe(stored),
+            describe(&incoming.schema)
+        ))
+    };
+    if stored.fields().len() != incoming.schema.fields().len() {
+        return Err(mismatch());
+    }
+    let mut fields: Vec<FieldRef> = Vec::with_capacity(stored.fields().len());
+    for (s, i) in stored.fields().iter().zip(incoming.schema.fields()) {
+        if s.name() != i.name() {
+            return Err(mismatch());
+        }
+        let field = match (s.data_type(), i.data_type()) {
+            (a, b) if a == b => s.clone(),
+            (DataType::Null, _) => {
+                Arc::new(s.as_ref().clone().with_data_type(i.data_type().clone()))
+            }
+            (_, DataType::Null) => s.clone(),
+            // Same time zone, different unit (e.g. pandas 3 microseconds vs nanoseconds):
+            // convert to the stored unit; `cast_to` refuses lossy conversions.
+            (DataType::Timestamp(_, a), DataType::Timestamp(_, b)) if a == b => s.clone(),
+            _ => return Err(mismatch()),
+        };
+        fields.push(field);
+    }
+    let schema = Arc::new(Schema::new_with_metadata(fields, stored.metadata().clone()));
+    let batches = incoming
+        .batches
+        .iter()
+        .map(|b| cast_to(b, &schema))
+        .collect::<Result<Vec<_>>>()?;
+    Ok((
+        schema.clone(),
+        Frame {
+            schema,
+            batches,
+            has_index: incoming.has_index,
+            num_rows: incoming.num_rows,
+        },
+    ))
+}
+
+/// Rebuild `batch` with `schema`, casting columns whose type differs. Timestamp unit
+/// conversions must be exact.
+pub(crate) fn cast_to(batch: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
+    let columns = batch
+        .columns()
+        .iter()
+        .zip(schema.fields())
+        .map(|(col, field)| {
+            if col.data_type() == field.data_type() {
+                return Ok(col.clone());
+            }
+            let cast = arrow_cast::cast(col, field.data_type())?;
+            if matches!(col.data_type(), DataType::Timestamp(_, _))
+                && arrow_cast::cast(&cast, col.data_type())?.as_ref() != col.as_ref()
+            {
+                return Err(QdbError::SchemaMismatch(format!(
+                    "column '{}' is stored as {} and the new values would lose precision",
+                    field.name(),
+                    field.data_type()
+                )));
+            }
+            Ok(cast)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(RecordBatch::try_new_with_options(
+        schema.clone(),
+        columns,
+        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )?)
+}
+
+/// Positions of data (non-index) columns split into groups of at most `per_group`.
+pub(crate) fn column_groups(
+    num_fields: usize,
+    has_index: bool,
+    per_group: usize,
+) -> Vec<Vec<usize>> {
+    let start = usize::from(has_index);
+    let positions: Vec<usize> = (start..num_fields).collect();
+    if positions.is_empty() {
+        return vec![vec![]];
+    }
+    positions.chunks(per_group).map(<[usize]>::to_vec).collect()
+}

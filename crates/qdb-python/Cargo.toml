@@ -1,0 +1,18 @@
+[package]
+name = "qdb-python"
+description = "Python bindings for QDB"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+name = "_qdb"
+crate-type = ["cdylib"]
+
+[dependencies]
+qdb-core.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
+pyo3 = { workspace = true, features = ["abi3-py311"] }
+pyo3-arrow.workspace = true
+tokio.workspace = true

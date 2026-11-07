@@ -1,0 +1,15 @@
+/target/
+/dist/
+.venv/
+__pycache__/
+*.py[cod]
+*.so
+*.pyd
+*.dylib
+.pytest_cache/
+.hypothesis/
+.ruff_cache/
+*.egg-info/
+.DS_Store
+.idea/
+.vscode/

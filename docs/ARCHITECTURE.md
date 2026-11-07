@@ -1,0 +1,90 @@
+# Architecture
+
+```
+ Python user code
+       │  pandas / Polars / pyarrow objects
+ ┌─────▼──────────────────────────────────────────────┐
+ │ qdb (Python package)            python/qdb/        │
+ │  Arctic, Library, VersionedItem                    │
+ │  _normalization: client object ⇄ Arrow table +     │
+ │                  normalization JSON                │
+ └─────┬──────────────────────────────────────────────┘
+       │  Arrow C stream (PyCapsule, zero-copy)
+ ┌─────▼──────────────────────────────────────────────┐
+ │ qdb._qdb (PyO3, abi3)          crates/qdb-python   │
+ │  releases the GIL, runs engine futures on a shared │
+ │  tokio runtime, maps errors to exception classes   │
+ └─────┬──────────────────────────────────────────────┘
+ ┌─────▼──────────────────────────────────────────────┐
+ │ qdb-core                       crates/qdb-core     │
+ │  Arctic → Library → symbol → versions              │
+ │  frame: normalize input, index validation, slicing │
+ │  library: write/append/update/read, snapshots, GC  │
+ │  codec: Arrow IPC segments (LZ4/ZSTD)              │
+ │  model/keys: JSON metadata objects, key layout     │
+ └─────┬──────────────────────────────────────────────┘
+ ┌─────▼──────────────────────────────────────────────┐
+ │ qdb-storage                    crates/qdb-storage  │
+ │  trait Storage { get, put(Overwrite|CreateNew),    │
+ │                  delete, delete_many, list }       │
+ │  MemoryStorage · LmdbStorage (heed) ·              │
+ │  ObjectStorage (object_store: fs, S3, Azure, GCS)  │
+ └────────────────────────────────────────────────────┘
+```
+
+## Layers
+
+**qdb-storage** knows nothing about dataframes. A backend needs four things: get, atomic put,
+atomic create-if-absent and prefix listing. Adding a backend means implementing `Storage` and
+a URI scheme in `uri.rs`; the conformance suite in `crates/qdb-storage/tests` defines the
+required behaviour.
+
+**qdb-core** is the engine. Its unit of exchange is an Arrow `RecordBatch`, so it has no
+dependency on Python, pandas or Polars. Any other front end (a Rust API, a CLI, another
+language binding) sits directly on it.
+
+**qdb-python** is a thin binding. Data crosses the boundary through the Arrow PyCapsule
+interface (`__arrow_c_stream__`), so no copy is made and any Arrow producer works as input.
+
+**qdb (Python)** converts client objects to Arrow tables and back. pandas index layout is
+recorded in a per-version "normalization" JSON document; pyarrow's own pandas metadata
+(stored in the schema) handles dtypes such as categoricals and nullable integers.
+
+## Data model
+
+- An **Arctic** is a storage location. It holds **libraries**.
+- A library holds **symbols**. Each symbol has a chain of immutable **versions**.
+- A version points at an **index object** listing its **segments**. A segment is one row
+  slice (default 100,000 rows) × one column group (default 127 columns), stored as an Arrow
+  IPC file. A timeseries index column is repeated in every segment of a row slice.
+- Versions share segments: `append` adds segments and reuses the old ones, `update` rewrites
+  only the row slices that overlap the updated range, and `write_metadata` reuses the
+  whole index.
+- **Snapshots** embed copies of version records, so pinned data stays readable after the
+  live versions are deleted.
+
+## Concurrency
+
+Version records are created with an atomic create-if-absent write (`PutMode::CreateNew`):
+conditional PUT on S3/GCS/Azure, `O_EXCL`-style creation on the filesystem, a transaction on
+LMDB. Two writers can never both create version *N*.
+
+- `write` retries on the next version number, so concurrent writes all succeed.
+- `append`, `update` and `write_metadata` derive from a specific version. If another writer
+  committed first they fail with `ConcurrentModification` (nothing is lost; retry) and the
+  objects they uploaded are removed.
+
+Readers never block writers: everything except version and symbol-registry entries is
+immutable once written.
+
+## Deletion and garbage collection
+
+Deleting versions removes their version records first, then deletes index and data objects
+that are no longer reachable from any remaining version or snapshot of that symbol. Deleting
+a snapshot runs the same reachability check. Objects are never shared across symbols.
+
+## Threading
+
+The engine is async. Python calls release the GIL and block on a process-wide multi-threaded
+tokio runtime. Segment uploads, downloads and decoding run in parallel (up to 16 in flight).
+LMDB calls and Arrow decoding run on the blocking pool.
