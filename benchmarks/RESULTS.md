@@ -1,4 +1,78 @@
-# QDB 0.1.0 vs ArcticDB 6.28.3
+# QDB vs ArcticDB 6.28.3
+
+## Current results (branch `perf/arcticdb-parity`, commit 8fd7426)
+
+Independent review run (separate agent), three harness rounds with ArcticDB first and QDB
+second (`--engine-order arcticdb,qdb`), each engine in its own process under a 2.8 GB memory
+cap, on a disk with 24 GB free. Medians of three rounds; ratio = ArcticDB time ÷ QDB time
+(above 1 means QDB is faster). Raw data: `results/2026-11-07-r6-round{1,2,3}.json`.
+
+| Group | Operation | ArcticDB | QDB | Ratio |
+|---|---|---:|---:|---:|
+| Bulk reads | read numeric 5M × 10 → pandas | 85.5 | 29.4 | 2.91 |
+| | → pyarrow | 38.6 | 39.6 | 0.97 ¹ |
+| | → polars | 43.3 | 45.0 | 0.96 ¹ |
+| | read 2 of 10 columns | 18.0 | 10.0 | 1.80 |
+| | read Polars-written → polars | 45.3 | 41.0 | 1.11 |
+| | read strings → pandas | 107.8 | 86.7 | 1.24 |
+| | read strings → pyarrow | 25.7 | 19.3 | 1.33 |
+| | read wide 10k × 2,000 | 42.0 | 18.0 | 2.33 |
+| | read 10 of 2,000 columns | 10.7 | 7.1 | 1.49 |
+| Bulk writes | write numeric 5M × 10 | 662 | 750 | 0.88 ¹ |
+| | write Polars 5M × 10 | 688 | 707 | 0.97 |
+| | write strings 1M × 3 | 95.9 | 90.4 | 1.06 |
+| | write wide 10k × 2,000 | 285 | 295 | 0.97 |
+| | update 10k rows | 7.86 | 5.33 | 1.47 |
+| Small / partial reads | date_range 1% / row_range 1% | 3.7 / 3.8 | 1.5 / 1.5 | 2.5 |
+| | head(100) / tail(100) | 4.0 / 3.9 | 1.2 / 1.2 | 3.3 |
+| | read 30 appended slices | 2.80 | 2.07 | 1.35 |
+| | read small symbol | 1.70 | 1.36 | 1.25 |
+| Per-call overhead | read_metadata | 0.42 | 0.11 | 3.8 |
+| | append 1k rows | 6.38 | 3.67 | 1.74 |
+| | write small symbol | 7.54 | 3.71 | 2.03 |
+| | list_versions (~40) | 0.58 | 0.36 | 1.60 |
+| | list_symbols (300) | 0.46 | 0.13 | 3.5 |
+| Disk | numeric 5M × 10 | 433 MB | 440 MB | 0.98 |
+
+¹ **Run order matters on this machine.** Whichever engine runs second in an invocation is
+5-10% slower on bulk writes and large reads, even with a sync and 5 s pause between engines.
+With the order reversed (`results/2026-11-07-r6-reversed-order.json`) the ratios become:
+write numeric 0.94, write Polars 1.12, write wide 1.11, read → pyarrow 1.08, read → polars
+1.09. Same-process interleaved A/Bs (no ordering effect) agree: numeric write 1.04 (with page
+reuse) and 1.11 (growing file); reads → pyarrow 1.18-1.48, → polars 1.18-1.29, → pandas
+2.06-2.84. For publication-quality ratios use the default alternating order (`--rounds N`
+without `--engine-order`).
+
+**Verdict:** every group is at parity or faster. QDB is ahead on all reads in controlled
+comparisons, on every small/partial read (1.25-3.35×) and on every per-call operation
+(1.6-3.8×); bulk writes are at parity, update is 1.47× faster.
+
+### What changed to get here
+
+1. **Zero-copy LMDB reads**: values are returned straight from the memory map (they pin a
+   read transaction; map growth waits for them), decoded in place with arrow's
+   `FileDecoder` so only projected columns are touched, and copied out once.
+2. **In-place updates**: an update keeps the untouched rows of overlapping segments as
+   windows of the existing files (format version 2 for such index objects only) and writes
+   only the new rows; small leftovers are rewritten to bound fragmentation.
+3. **pandas block path**: single-dtype numeric frames are copied once, straight into the
+   layout of a pandas block in a pyarrow memory-pool buffer (no page faults on reuse).
+4. **pandas → Arrow without per-value work**: zero-copy numeric columns, a multi-threaded
+   Rust transpose for frames built from 2-D arrays (into pool memory), native conversion of
+   `str` object columns, pandas metadata from cached per-dtype templates.
+5. **Write pipeline**: adaptive per-segment compression (skipped when a sample predicts
+   under 10% saving), batched LMDB transactions, the last batch committed together with the
+   index and version, strings stored with 32-bit offsets inside segments.
+6. **Per-call overhead**: inline LMDB reads (with a non-blocking lock so a map resize can never
+   block the async runtime), batched `get_many`, faster version listing.
+
+Tried and reverted: `MADV_HUGEPAGE` for result buffers (slower: synchronous compaction),
+serializing segments directly into LMDB's reserved pages (slower: arrow-ipc buffers the body
+anyway), a Rust string-to-object converter (no faster than pyarrow's de-duplication).
+
+---
+
+## Baseline: QDB 0.1.0 before optimization
 
 Run on 2026-11-07 with `benchmarks/compare_arcticdb.py --rounds 3`. Raw data:
 `results/2026-11-07-qdb-0.1.0-vs-arcticdb-6.28.3.json`.

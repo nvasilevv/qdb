@@ -1,0 +1,339 @@
+{
+ "environment": {
+  "python": "3.12.3",
+  "platform": "Linux-6.8.0-142-generic-x86_64-with-glibc2.39",
+  "cpus": 4,
+  "qdb": "0.1.0",
+  "arcticdb": "6.28.3",
+  "pandas": "2.3.3",
+  "pyarrow": "26.0.1",
+  "polars": "2.1.0",
+  "numpy": "2.5.4"
+ },
+ "rounds": {
+  "qdb": [
+   {
+    "write numeric 5Mx10": {
+     "median": 0.6883750706911087,
+     "min": 0.6869216002523899,
+     "reps": 3,
+     "mb": 440.0
+    },
+    "disk numeric 5Mx10 (MB)": {
+     "value": 440.168448
+    },
+    "read numeric 5Mx10 -> pandas": {
+     "median": 0.019325850997120142,
+     "min": 0.01893726922571659,
+     "reps": 5
+    },
+    "read numeric 5Mx10 -> pyarrow": {
+     "median": 0.03439522394910455,
+     "min": 0.031719697173684835,
+     "reps": 5
+    },
+    "read numeric 5Mx10 -> polars": {
+     "median": 0.03782931109890342,
+     "min": 0.03256702562794089,
+     "reps": 5
+    },
+    "read 2 of 10 columns": {
+     "median": 0.008046295959502459,
+     "min": 0.00701997010037303,
+     "reps": 5
+    },
+    "read date_range 1%": {
+     "median": 0.0015987157821655273,
+     "min": 0.0013083769008517265,
+     "reps": 20
+    },
+    "read row_range 1%": {
+     "median": 0.0015164550859481096,
+     "min": 0.0013333549723029137,
+     "reps": 20
+    },
+    "head(100)": {
+     "median": 0.0012058501597493887,
+     "min": 0.0009591281414031982,
+     "reps": 50
+    },
+    "tail(100)": {
+     "median": 0.001190264942124486,
+     "min": 0.0009422358125448227,
+     "reps": 50
+    },
+    "read_metadata": {
+     "median": 0.0001012005377560854,
+     "min": 7.449090480804443e-05,
+     "reps": 100
+    },
+    "append 1k rows": {
+     "median": 0.0035616534296423197,
+     "min": 0.0030123009346425533,
+     "reps": 30
+    },
+    "update 10k rows (middle)": {
+     "median": 0.005229294300079346,
+     "min": 0.004581199958920479,
+     "reps": 5
+    },
+    "list_versions (~40 versions)": {
+     "median": 0.0003779779653996229,
+     "min": 0.00032538315281271935,
+     "reps": 20
+    },
+    "read after 30 appends": {
+     "median": 0.002064918866381049,
+     "min": 0.0018660398200154305,
+     "reps": 20
+    },
+    "write polars 5Mx10": {
+     "median": 0.6405912758782506,
+     "min": 0.6140693221241236,
+     "reps": 3
+    },
+    "read polars-written -> polars": {
+     "median": 0.04197466792538762,
+     "min": 0.03687160508707166,
+     "reps": 5
+    },
+    "write strings 1Mx3": {
+     "median": 0.08870942471548915,
+     "min": 0.08724795933812857,
+     "reps": 3
+    },
+    "read strings 1Mx3 -> pandas": {
+     "median": 0.09129748586565256,
+     "min": 0.0828005108051002,
+     "reps": 5
+    },
+    "read strings 1Mx3 -> pyarrow": {
+     "median": 0.018322077114135027,
+     "min": 0.017049527261406183,
+     "reps": 5
+    },
+    "write wide 10kx2000": {
+     "median": 0.2750701499171555,
+     "min": 0.2668409598991275,
+     "reps": 3
+    },
+    "read wide 10kx2000": {
+     "median": 0.020682489033788443,
+     "min": 0.019565450958907604,
+     "reps": 5
+    },
+    "read 10 of 2000 columns": {
+     "median": 0.006755205802619457,
+     "min": 0.006351148709654808,
+     "reps": 10
+    },
+    "write small (100 rows)": {
+     "median": 0.003827248467132449,
+     "min": 0.003110026940703392,
+     "reps": 300
+    },
+    "read small (100 rows)": {
+     "median": 0.001304900972172618,
+     "min": 0.001022248063236475,
+     "reps": 300
+    },
+    "list_symbols (300 symbols)": {
+     "median": 0.00015072966925799847,
+     "min": 0.00011566700413823128,
+     "reps": 20
+    }
+   }
+  ],
+  "arcticdb": [
+   {
+    "write numeric 5Mx10": {
+     "median": 0.6479037110693753,
+     "min": 0.6267649307847023,
+     "reps": 3,
+     "mb": 440.0
+    },
+    "disk numeric 5Mx10 (MB)": {
+     "value": 433.451008
+    },
+    "read numeric 5Mx10 -> pandas": {
+     "median": 0.08777823485434055,
+     "min": 0.08343717735260725,
+     "reps": 5
+    },
+    "read numeric 5Mx10 -> pyarrow": {
+     "median": 0.0372118940576911,
+     "min": 0.03662855410948396,
+     "reps": 5
+    },
+    "read numeric 5Mx10 -> polars": {
+     "median": 0.04110158095136285,
+     "min": 0.038568011950701475,
+     "reps": 5
+    },
+    "read 2 of 10 columns": {
+     "median": 0.016681581735610962,
+     "min": 0.01598907681182027,
+     "reps": 5
+    },
+    "read date_range 1%": {
+     "median": 0.0036260541528463364,
+     "min": 0.0033507910557091236,
+     "reps": 20
+    },
+    "read row_range 1%": {
+     "median": 0.0036727781407535076,
+     "min": 0.003354107029736042,
+     "reps": 20
+    },
+    "head(100)": {
+     "median": 0.003983017057180405,
+     "min": 0.0035938583314418793,
+     "reps": 50
+    },
+    "tail(100)": {
+     "median": 0.0038189077749848366,
+     "min": 0.0034391572698950768,
+     "reps": 50
+    },
+    "read_metadata": {
+     "median": 0.00035778526216745377,
+     "min": 0.00030055688694119453,
+     "reps": 100
+    },
+    "append 1k rows": {
+     "median": 0.006587374489754438,
+     "min": 0.005147378891706467,
+     "reps": 30
+    },
+    "update 10k rows (middle)": {
+     "median": 0.007776165846735239,
+     "min": 0.0071258097887039185,
+     "reps": 5
+    },
+    "list_versions (~40 versions)": {
+     "median": 0.0006109476089477539,
+     "min": 0.0005345386452972889,
+     "reps": 20
+    },
+    "read after 30 appends": {
+     "median": 0.0029733828268945217,
+     "min": 0.0026756967417895794,
+     "reps": 20
+    },
+    "write polars 5Mx10": {
+     "median": 0.7189730601385236,
+     "min": 0.6924083870835602,
+     "reps": 3
+    },
+    "read polars-written -> polars": {
+     "median": 0.04789350833743811,
+     "min": 0.04176791710779071,
+     "reps": 5
+    },
+    "write strings 1Mx3": {
+     "median": 0.10405693622305989,
+     "min": 0.0897291237488389,
+     "reps": 3
+    },
+    "read strings 1Mx3 -> pandas": {
+     "median": 0.1076260069385171,
+     "min": 0.09252569824457169,
+     "reps": 5
+    },
+    "read strings 1Mx3 -> pyarrow": {
+     "median": 0.025142318569123745,
+     "min": 0.02410063473507762,
+     "reps": 5
+    },
+    "write wide 10kx2000": {
+     "median": 0.3054700600914657,
+     "min": 0.2621639217250049,
+     "reps": 3
+    },
+    "read wide 10kx2000": {
+     "median": 0.045077589340507984,
+     "min": 0.04203012026846409,
+     "reps": 5
+    },
+    "read 10 of 2000 columns": {
+     "median": 0.011231889016926289,
+     "min": 0.010134775191545486,
+     "reps": 10
+    },
+    "write small (100 rows)": {
+     "median": 0.00742342509329319,
+     "min": 0.00543834688141942,
+     "reps": 300
+    },
+    "read small (100 rows)": {
+     "median": 0.001662655733525753,
+     "min": 0.0013385550118982792,
+     "reps": 300
+    },
+    "list_symbols (300 symbols)": {
+     "median": 0.0004850903060287237,
+     "min": 0.00044310465455055237,
+     "reps": 20
+    }
+   }
+  ]
+ },
+ "summary": {
+  "qdb": {
+   "write numeric 5Mx10": 0.6883750706911087,
+   "disk numeric 5Mx10 (MB)": 440.168448,
+   "read numeric 5Mx10 -> pandas": 0.019325850997120142,
+   "read numeric 5Mx10 -> pyarrow": 0.03439522394910455,
+   "read numeric 5Mx10 -> polars": 0.03782931109890342,
+   "read 2 of 10 columns": 0.008046295959502459,
+   "read date_range 1%": 0.0015987157821655273,
+   "read row_range 1%": 0.0015164550859481096,
+   "head(100)": 0.0012058501597493887,
+   "tail(100)": 0.001190264942124486,
+   "read_metadata": 0.0001012005377560854,
+   "append 1k rows": 0.0035616534296423197,
+   "update 10k rows (middle)": 0.005229294300079346,
+   "list_versions (~40 versions)": 0.0003779779653996229,
+   "read after 30 appends": 0.002064918866381049,
+   "write polars 5Mx10": 0.6405912758782506,
+   "read polars-written -> polars": 0.04197466792538762,
+   "write strings 1Mx3": 0.08870942471548915,
+   "read strings 1Mx3 -> pandas": 0.09129748586565256,
+   "read strings 1Mx3 -> pyarrow": 0.018322077114135027,
+   "write wide 10kx2000": 0.2750701499171555,
+   "read wide 10kx2000": 0.020682489033788443,
+   "read 10 of 2000 columns": 0.006755205802619457,
+   "write small (100 rows)": 0.003827248467132449,
+   "read small (100 rows)": 0.001304900972172618,
+   "list_symbols (300 symbols)": 0.00015072966925799847
+  },
+  "arcticdb": {
+   "write numeric 5Mx10": 0.6479037110693753,
+   "disk numeric 5Mx10 (MB)": 433.451008,
+   "read numeric 5Mx10 -> pandas": 0.08777823485434055,
+   "read numeric 5Mx10 -> pyarrow": 0.0372118940576911,
+   "read numeric 5Mx10 -> polars": 0.04110158095136285,
+   "read 2 of 10 columns": 0.016681581735610962,
+   "read date_range 1%": 0.0036260541528463364,
+   "read row_range 1%": 0.0036727781407535076,
+   "head(100)": 0.003983017057180405,
+   "tail(100)": 0.0038189077749848366,
+   "read_metadata": 0.00035778526216745377,
+   "append 1k rows": 0.006587374489754438,
+   "update 10k rows (middle)": 0.007776165846735239,
+   "list_versions (~40 versions)": 0.0006109476089477539,
+   "read after 30 appends": 0.0029733828268945217,
+   "write polars 5Mx10": 0.7189730601385236,
+   "read polars-written -> polars": 0.04789350833743811,
+   "write strings 1Mx3": 0.10405693622305989,
+   "read strings 1Mx3 -> pandas": 0.1076260069385171,
+   "read strings 1Mx3 -> pyarrow": 0.025142318569123745,
+   "write wide 10kx2000": 0.3054700600914657,
+   "read wide 10kx2000": 0.045077589340507984,
+   "read 10 of 2000 columns": 0.011231889016926289,
+   "write small (100 rows)": 0.00742342509329319,
+   "read small (100 rows)": 0.001662655733525753,
+   "list_symbols (300 symbols)": 0.0004850903060287237
+  }
+ }
+}
