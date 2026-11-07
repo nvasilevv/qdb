@@ -69,6 +69,14 @@ uncompressed. Each IPC batch records its own codec, so readers handle both.
 - `segments`: sorted by `row_start` then `group`. All groups of a row slice share
   `row_start`/`row_end`. `index_start`/`index_end` are the first/last index values in
   nanoseconds (null without an index).
+- `offset` (format version 2 only, optional): the entry is a window into its segment file,
+  covering `row_end - row_start` rows starting at row `offset` of the file. Absent means the
+  entry covers the whole file. `update` uses windows to keep the untouched rows of a segment
+  without rewriting them; windows smaller than a quarter of `rows_per_segment` are rewritten
+  instead. An index object containing any window has `format_version: 2`, so older readers
+  reject it rather than misread it; all other objects keep `format_version: 1`. Several
+  entries (and versions) may reference the same file; garbage collection keeps a file while
+  any retained version or snapshot references it.
 
 Variable-width types are stored widened: `utf8`/`utf8_view` as `large_utf8`, `binary`/
 `binary_view` as `large_binary`. A column stored as Arrow `null` type (no values seen yet)

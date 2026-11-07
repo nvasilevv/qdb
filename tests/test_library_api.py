@@ -172,3 +172,13 @@ def test_bad_uri():
         qdb.Arctic("nope://x")
     with pytest.raises(QdbException):
         qdb.Arctic("not a uri")
+
+
+def test_list_versions_timestamps_are_utc(small_lib):
+    small_lib.write("a", frame(1))
+    small_lib.write("a", frame(2))
+    versions = small_lib.list_versions("a")
+    assert [v.version for v in versions] == [1, 0]
+    assert all(str(v.created.tz) == "UTC" for v in versions)
+    assert versions[0].created >= versions[1].created
+    assert small_lib.list_versions("missing") == []

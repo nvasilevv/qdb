@@ -62,19 +62,24 @@ fn raw_size(batch: &RecordBatch) -> usize {
         .sum()
 }
 
-/// Estimated share of bytes compression would save, from LZ4-compressing the first 64 KB of
-/// every buffer, weighted by buffer size.
+/// Estimated share of bytes compression would save, from LZ4-compressing samples at the start,
+/// middle and end of every buffer, weighted by buffer size.
 fn predicted_saving(batch: &RecordBatch) -> f64 {
-    const SAMPLE: usize = 64 << 10;
+    const SAMPLE: usize = 16 << 10;
     fn visit(data: &ArrayData, total: &mut f64, saved: &mut f64) {
         for buffer in data.buffers() {
             let bytes = buffer.as_slice();
             if bytes.is_empty() {
                 continue;
             }
-            let sample = &bytes[..bytes.len().min(SAMPLE)];
-            let compressed = lz4_flex::block::compress(sample).len();
-            let ratio = (compressed as f64 / sample.len() as f64).min(1.0);
+            let mut sampled = 0usize;
+            let mut compressed = 0usize;
+            for start in [0, bytes.len() / 2, bytes.len().saturating_sub(SAMPLE)] {
+                let sample = &bytes[start..(start + SAMPLE).min(bytes.len())];
+                sampled += sample.len();
+                compressed += lz4_flex::block::compress(sample).len();
+            }
+            let ratio = (compressed as f64 / sampled as f64).min(1.0);
             *total += bytes.len() as f64;
             *saved += bytes.len() as f64 * (1.0 - ratio);
         }
@@ -112,6 +117,7 @@ pub fn encode_batch(batch: &RecordBatch, compression: Compression) -> Result<Byt
 /// they did not shrink) as views into `bytes`. With `owned`, such columns are copied so the
 /// result does not keep `bytes` alive, which matters when `bytes` pins storage resources
 /// (an LMDB read transaction).
+#[cfg(test)]
 pub fn decode_batch(
     key: &str,
     bytes: Bytes,
@@ -119,21 +125,43 @@ pub fn decode_batch(
     owned: bool,
     window: Option<(usize, usize)>,
 ) -> Result<RecordBatch> {
-    let input = bytes.as_ptr() as usize..bytes.as_ptr() as usize + bytes.len();
-    let mut batch = decode_inner(key, bytes, projection)?;
-    if let Some((first, rows)) = window {
-        if first
-            .checked_add(rows)
-            .is_none_or(|end| end > batch.num_rows())
-        {
-            return Err(QdbError::corrupt(key, "row window outside the segment"));
-        }
-        batch = batch.slice(first, rows);
-    }
+    let (batch, input) = decode_view(key, bytes, projection)?;
+    let batch = apply_window(key, &batch, window)?;
     if owned {
         copy_aliased(batch, &input)
     } else {
         Ok(batch)
+    }
+}
+
+/// Decode a segment whose columns may view `bytes`; also returns the address range of
+/// `bytes`, for [`copy_aliased`].
+pub fn decode_view(
+    key: &str,
+    bytes: Bytes,
+    projection: Option<Vec<usize>>,
+) -> Result<(RecordBatch, std::ops::Range<usize>)> {
+    let input = bytes.as_ptr() as usize..bytes.as_ptr() as usize + bytes.len();
+    Ok((decode_inner(key, bytes, projection)?, input))
+}
+
+/// Rows `first..first + rows` of a decoded segment (all of it for `None`).
+pub fn apply_window(
+    key: &str,
+    batch: &RecordBatch,
+    window: Option<(usize, usize)>,
+) -> Result<RecordBatch> {
+    match window {
+        None => Ok(batch.clone()),
+        Some((first, rows)) => {
+            if first
+                .checked_add(rows)
+                .is_none_or(|end| end > batch.num_rows())
+            {
+                return Err(QdbError::corrupt(key, "row window outside the segment"));
+            }
+            Ok(batch.slice(first, rows))
+        }
     }
 }
 
@@ -205,7 +233,49 @@ fn aliases(data: &ArrayData, input: &std::ops::Range<usize>) -> bool {
         || data.child_data().iter().any(|c| aliases(c, input))
 }
 
-fn copy_aliased(batch: RecordBatch, input: &std::ops::Range<usize>) -> Result<RecordBatch> {
+/// Copy the columns of `batch` that view memory in any of `ranges` (sorted by start).
+pub fn copy_aliased_any(
+    batch: RecordBatch,
+    ranges: &[std::ops::Range<usize>],
+) -> Result<RecordBatch> {
+    fn inside(ranges: &[std::ops::Range<usize>], ptr: usize) -> bool {
+        let i = ranges.partition_point(|r| r.start <= ptr);
+        i > 0 && ranges[i - 1].contains(&ptr)
+    }
+    fn aliases_any(data: &ArrayData, ranges: &[std::ops::Range<usize>]) -> bool {
+        data.buffers()
+            .iter()
+            .any(|b| inside(ranges, b.as_ptr() as usize))
+            || data
+                .nulls()
+                .is_some_and(|n| inside(ranges, n.buffer().as_ptr() as usize))
+            || data.child_data().iter().any(|c| aliases_any(c, ranges))
+    }
+    if ranges.is_empty() {
+        return Ok(batch);
+    }
+    let columns = batch
+        .columns()
+        .iter()
+        .map(|column| {
+            let data = column.to_data();
+            if !aliases_any(&data, ranges) {
+                return Ok(column.clone());
+            }
+            let mut copy = MutableArrayData::new(vec![&data], false, data.len());
+            copy.try_extend(0, 0, data.len())?;
+            Ok(make_array(copy.freeze()))
+        })
+        .collect::<Result<Vec<ArrayRef>>>()?;
+    Ok(RecordBatch::try_new_with_options(
+        batch.schema(),
+        columns,
+        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )?)
+}
+
+/// Copy the columns of `batch` that still view memory in `input`.
+pub fn copy_aliased(batch: RecordBatch, input: &std::ops::Range<usize>) -> Result<RecordBatch> {
     let columns = batch
         .columns()
         .iter()

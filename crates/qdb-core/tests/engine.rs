@@ -1325,3 +1325,128 @@ fn engine_futures_are_send() {
     assert_send(lib.delete_snapshot("x"));
     assert_send(arctic.delete_library("lib"));
 }
+
+/// Many small updates must not fragment a symbol without bound or make reads decode the same
+/// file once per window.
+#[tokio::test(flavor = "multi_thread")]
+async fn repeated_small_updates_keep_fragmentation_bounded() {
+    let arctic = Arctic::open("mem://").unwrap();
+    let lib = library(
+        &arctic,
+        LibraryOptions {
+            rows_per_segment: 1_000,
+            columns_per_segment: 127,
+            compression: Compression::Lz4,
+        },
+    )
+    .await;
+    lib.write("sym", ts_frame(0, 1_000, 0), ts_options())
+        .await
+        .unwrap();
+    let mut seed: u64 = 7;
+    for i in 0..200 {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let day = ((seed >> 33) % 1_000) as i64;
+        lib.update(
+            "sym",
+            ts_frame(day, 1, 10_000 + i),
+            UpdateOptions {
+                prune_previous_versions: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let desc = lib.get_description("sym", &AsOf::Latest).await.unwrap();
+    assert_eq!(desc.num_rows, 1_000);
+    // Every kept window is at least a quarter segment; new rows join small neighbours.
+    assert!(
+        desc.num_row_slices <= 1_000 / 250 * 2 + 200 / 2,
+        "{} slices",
+        desc.num_row_slices
+    );
+    let r = read_all(&lib, "sym").await;
+    assert_eq!(
+        column_ts(&r.batches),
+        (0..1_000).map(|d| d * DAY).collect::<Vec<_>>()
+    );
+}
+
+/// Garbage collection must not delete anything when a retained index cannot be read (for
+/// example one written by a newer QDB): data would otherwise be orphaned.
+#[tokio::test(flavor = "multi_thread")]
+async fn gc_aborts_cleanly_on_unreadable_retained_index() {
+    let arctic = Arctic::open("mem://").unwrap();
+    let lib = library(&arctic, LibraryOptions::default()).await;
+    lib.write("sym", ts_frame(0, 3, 0), ts_options())
+        .await
+        .unwrap();
+    let v1 = lib
+        .write("sym", ts_frame(0, 3, 10), ts_options())
+        .await
+        .unwrap();
+    let storage = arctic.storage();
+    let raw = storage.get(&v1.index_key).await.unwrap().unwrap();
+    let mut json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    json["format_version"] = 99.into();
+    storage
+        .put(
+            &v1.index_key,
+            bytes::Bytes::from(serde_json::to_vec(&json).unwrap()),
+            qdb_core::storage::PutMode::Overwrite,
+        )
+        .await
+        .unwrap();
+    let before = storage.list("lib/").await.unwrap();
+    let err = lib.delete_versions("sym", &[0]).await.unwrap_err();
+    assert!(matches!(err, QdbError::UnsupportedFormat(99)), "{err}");
+    assert_eq!(
+        storage.list("lib/").await.unwrap(),
+        before,
+        "nothing may be deleted"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn view_reads_report_their_ranges_and_into_owned_releases_storage() {
+    let dir = tempfile::tempdir().unwrap();
+    let arctic = Arctic::open(&format!("lmdb://{}?map_size=1MB", dir.path().display())).unwrap();
+    let lib = arctic
+        .create_library(
+            "lib",
+            LibraryOptions {
+                compression: Compression::None,
+                ..LibraryOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    lib.write("small", ts_frame(0, 5_000, 0), ts_options())
+        .await
+        .unwrap();
+    let viewed = lib
+        .read(
+            "small",
+            ReadOptions {
+                allow_views: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!viewed.view_ranges.is_empty());
+    let owned = viewed.into_owned().unwrap();
+    assert!(owned.view_ranges.is_empty());
+    let start = std::time::Instant::now();
+    lib.write("big", ts_frame(0, 100_000, 0), ts_options())
+        .await
+        .unwrap();
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
+    assert_eq!(
+        column_i64(&owned.batches, "a"),
+        (0..5_000).collect::<Vec<_>>()
+    );
+}

@@ -1694,6 +1694,7 @@ dependencies = [
  "pyo3",
  "pyo3-arrow",
  "qdb-core",
+ "serde_json",
  "tokio",
 ]
 

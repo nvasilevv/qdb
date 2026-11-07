@@ -206,6 +206,12 @@ impl LmdbStorage {
     }
 
     fn list_sync(&self, prefix: &str) -> Result<Vec<String>> {
+        // Hold off map resizes while iterating over the memory map.
+        let _guard = self
+            .inner
+            .resize_lock
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let rtxn = self.inner.env.read_txn().map_err(StorageError::backend)?;
         let iter = self
             .inner

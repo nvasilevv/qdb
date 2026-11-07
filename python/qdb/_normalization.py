@@ -289,9 +289,14 @@ def _table_to_pandas(table: pa.Table) -> pd.DataFrame:
         return table.to_pandas()
     pandas_meta = table.schema.pandas_metadata or {}
     index_columns = {c for c in pandas_meta.get("index_columns", []) if isinstance(c, str)}
+    # Only columns pandas would rebuild as plain object strings: extension dtypes such as
+    # pd.StringDtype must go through pyarrow so their dtype is restored.
+    numpy_types = {c.get("field_name"): c.get("numpy_type") for c in pandas_meta.get("columns", [])}
     special = {}
     for field in table.schema:
         if field.name in index_columns or field.name in special:
+            continue
+        if numpy_types.get(field.name, "object") != "object":
             continue
         if pa.types.is_large_string(field.type) or pa.types.is_string(field.type):
             column = table.column(field.name)
@@ -332,6 +337,40 @@ def _to_pandas(
         series.name = norm.get("name")
         return series
     return df
+
+
+def block_to_pandas(
+    result: Any, normalization: str | None, index_column: str | None, first_row: int
+) -> pd.DataFrame:
+    """Build a DataFrame from a read result in pandas-block form, without copying.
+
+    The block is Python-owned, writable memory filled by the engine in the layout pandas
+    uses for a 2-D block, so the DataFrame wraps it as is.
+    """
+    norm = _parse(normalization)
+    data, index_values = result.take_block()
+    names = result.block_columns
+    rows = result.block_rows
+    block = np.frombuffer(data, dtype=np.dtype(result.block_dtype), count=len(names) * rows)
+    block = block.reshape(len(names), rows)
+    meta = json.loads(result.pandas_metadata) if result.pandas_metadata else {}
+    labels = {c["field_name"]: c["name"] for c in meta.get("columns", [])}
+    column_index = (meta.get("column_indexes") or [{}])[0]
+    columns = pd.Index([labels.get(n, n) for n in names], name=column_index.get("name"))
+    if index_values is not None:
+        values = np.frombuffer(index_values, dtype=f"datetime64[{result.index_unit}]")
+        name = labels.get(index_column, index_column) if meta else index_column
+        index = pd.DatetimeIndex(values, name=name, copy=False)
+        if result.index_tz:
+            index = index.tz_localize("UTC").tz_convert(result.index_tz)
+    elif norm.get("kind") == "pandas_df" and (norm.get("index") or {}).get("type") == "range":
+        info = norm["index"]
+        step = info.get("step", 1)
+        start = info.get("start", 0) + step * first_row
+        index = pd.RangeIndex(start, start + step * rows, step, name=info.get("name"))
+    else:
+        index = pd.RangeIndex(first_row, first_row + rows)
+    return pd.DataFrame(block.T, index=index, columns=columns, copy=False)
 
 
 def denormalize(

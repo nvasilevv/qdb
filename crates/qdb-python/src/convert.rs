@@ -179,6 +179,7 @@ pub fn strings_from_objects(
     offsets.push(0);
     let mut values: Vec<u8> = Vec::with_capacity(n * 8);
     let mut nulls = NullBufferBuilder::new(n);
+    let mut saw_string = false;
     for i in 0..n {
         // SAFETY: the buffer holds `n` valid object pointers and keeps the array alive; the
         // GIL is held throughout, so the objects cannot change or be freed.
@@ -197,6 +198,7 @@ pub fn strings_from_objects(
                     size as usize,
                 ));
                 nulls.append_non_null();
+                saw_string = true;
             } else if ffi::PyFloat_Check(obj) != 0 && ffi::PyFloat_AsDouble(obj).is_nan() {
                 nulls.append_null();
             } else {
@@ -206,6 +208,11 @@ pub fn strings_from_objects(
         offsets.push(values.len() as i64);
     }
     drop(buffer);
+    if !saw_string {
+        // No strings at all: let pyarrow infer the type (all-missing becomes `null`, which
+        // later appends can promote to any type).
+        return Ok(None);
+    }
     let array = LargeStringArray::try_new(
         OffsetBuffer::new(ScalarBuffer::from(offsets)),
         values.into(),

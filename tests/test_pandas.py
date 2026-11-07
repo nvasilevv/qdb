@@ -331,3 +331,107 @@ def test_mixed_object_column_is_rejected(small_lib):
     with pytest.raises(Exception, match=r"(?i)str|int|convert|type"):
         small_lib.write("mixed", pd.DataFrame({"m": ["a", 1, "c"]}))
     assert not small_lib.has_symbol("mixed")
+
+
+def test_all_missing_object_column_accepts_later_types(small_lib):
+    small_lib.write("n", pd.DataFrame({"c": pd.Series([None, None], dtype=object)}))
+    small_lib.append("n", pd.DataFrame({"c": [1, 2]}))
+    assert small_lib.read("n").data["c"].tolist()[2:] == [1, 2]
+
+
+def test_string_dtype_round_trips_at_any_cardinality(small_lib):
+    low = pd.DataFrame({"s": pd.array(["a", "b"] * 2_000, dtype="string")})
+    high = pd.DataFrame({"s": pd.array([f"v{i}" for i in range(4_000)], dtype="string")})
+    for name, df in (("low", low), ("high", high)):
+        small_lib.write(name, df)
+        assert_frame_equal(small_lib.read(name).data, df)
+
+
+def _uses_block(lib, symbol, **kwargs):
+    return lib._inner.read(symbol, pandas_block=True, **kwargs).has_block
+
+
+@pytest.mark.parametrize("dtype", ["f8", "f4", "i8", "i2", "u1"])
+def test_numeric_frames_read_through_the_block_path(small_lib, dtype):
+    rng = np.random.default_rng(5)
+    df = pd.DataFrame(
+        (rng.normal(size=(1_000, 3)) * 50).astype(dtype),
+        columns=["a", "b", "c"],
+        index=pd.date_range("2024-01-01", periods=1_000, freq="min", name="ts"),
+    )
+    small_lib.write("n", df)
+    assert _uses_block(small_lib, "n")
+    out = small_lib.read("n").data
+    assert_frame_equal(out, df)
+    out.iloc[0, 0] = 1  # the result must be writable
+    assert out.iloc[0, 0] == 1
+    assert_frame_equal(small_lib.read("n", columns=["c"]).data, df[["c"]])
+    assert_frame_equal(small_lib.read("n", row_range=(10, 20)).data, df.iloc[10:20])
+
+
+def test_block_path_index_variants(small_lib):
+    tz = timeseries(6, tz="Asia/Tokyo")[["i", "f"]]
+    small_lib.write("tz", tz)
+    assert _uses_block(small_lib, "tz") is False  # mixed int/float dtypes use the table path
+    assert_frame_equal(small_lib.read("tz").data, tz)
+
+    floats = pd.DataFrame(
+        {"x": np.arange(6.0), "y": np.arange(6.0) * 2},
+        index=pd.date_range("2024", periods=6, tz="Europe/London", name="when"),
+    )
+    small_lib.write("ftz", floats)
+    assert _uses_block(small_lib, "ftz")
+    assert_frame_equal(small_lib.read("ftz").data, floats)
+
+    unnamed = floats.tz_localize(None)
+    unnamed.index.name = None
+    small_lib.write("unnamed", unnamed)
+    assert_frame_equal(small_lib.read("unnamed").data, unnamed)
+
+    micro = pd.DataFrame(
+        {"x": [1.0, 2.0]},
+        index=pd.DatetimeIndex(np.array(["2024-01-01", "2024-01-02"], dtype="datetime64[us]")),
+    )
+    small_lib.write("micro", micro)
+    assert_frame_equal(small_lib.read("micro").data, micro)
+
+    ranged = pd.DataFrame({"x": np.arange(9.0)}, index=pd.RangeIndex(5, 23, 2, name="r"))
+    small_lib.write("ranged", ranged)
+    assert _uses_block(small_lib, "ranged")
+    assert_frame_equal(small_lib.read("ranged", row_range=(3, 7)).data, ranged.iloc[3:7])
+    assert_frame_equal(small_lib.tail("ranged", 2).data, ranged.tail(2))
+
+
+def test_block_path_for_arrow_written_data(small_lib):
+    import pyarrow as pa
+
+    table = pa.table(
+        {
+            "ts": pa.array(pd.date_range("2024", periods=4).values),
+            "v": pa.array([1.0, 2.0, 3.0, 4.0]),
+        }
+    )
+    small_lib.write("arrow", table, index_column="ts")
+    assert _uses_block(small_lib, "arrow")
+    out = small_lib.read("arrow").data
+    assert out.index.name == "ts" and out["v"].tolist() == [1.0, 2.0, 3.0, 4.0]
+    small_lib.write("plain", pa.table({"v": [1, 2, 3]}))
+    out = small_lib.read("plain", row_range=(1, None)).data
+    assert out.index.tolist() == [1, 2] and out["v"].tolist() == [2, 3]
+
+
+def test_block_path_falls_back_when_it_does_not_apply(small_lib):
+    nullable = pd.DataFrame({"a": pd.array([1, None, 3], dtype="Int64")})
+    small_lib.write("nullable", nullable)
+    assert not _uses_block(small_lib, "nullable")
+    assert_frame_equal(small_lib.read("nullable").data, nullable)
+
+    series = pd.Series([1.0, 2.0], name="s")
+    small_lib.write("series", series)
+    assert not _uses_block(small_lib, "series")
+    assert_series_equal(small_lib.read("series").data, series)
+
+    keyed = pd.DataFrame({"v": [1.0, 2.0]}, index=pd.Index([10, 20], name="key"))
+    small_lib.write("keyed", keyed)
+    assert not _uses_block(small_lib, "keyed")
+    assert_frame_equal(small_lib.read("keyed").data, keyed)
