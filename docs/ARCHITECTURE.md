@@ -88,3 +88,15 @@ a snapshot runs the same reachability check. Objects are never shared across sym
 The engine is async. Python calls release the GIL and block on a process-wide multi-threaded
 tokio runtime. Segment uploads, downloads and decoding run in parallel (up to 16 in flight).
 LMDB calls and Arrow decoding run on the blocking pool.
+
+## Memory
+
+- Reads from LMDB are zero-copy: values point into the memory map while a read transaction is
+  pinned, and the engine copies out (once) only the columns a result keeps. Map growth waits
+  for pinned reads, so storage values are never held across writes.
+- pandas reads of single-dtype numeric frames are written straight into the layout of a pandas
+  block, in a buffer from pyarrow's memory pool (jemalloc or mimalloc); the write-side transpose
+  for frames built from 2-D arrays uses the same pool. The pool reuses freed memory, which
+  avoids a page fault per 4 KB of every large result. As a consequence, memory freed by a large
+  DataFrame stays resident in the pool for a while (RSS does not drop at once) and
+  `pyarrow.total_allocated_bytes()` includes those DataFrames.

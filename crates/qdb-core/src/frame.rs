@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
-use arrow_array::{Array, RecordBatch, RecordBatchOptions};
+use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions};
 use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef, TimeUnit};
 
 use crate::error::{QdbError, Result};
@@ -346,4 +346,25 @@ pub(crate) fn column_groups(
         return vec![vec![]];
     }
     positions.chunks(per_group).map(<[usize]>::to_vec).collect()
+}
+
+/// The type a column is written with inside one segment. Variable-width columns whose data
+/// fits 32-bit offsets (always, in practice, for one segment) are stored with them: half the
+/// offset bytes to compress, write and read. Readers cast back to the schema's type.
+pub(crate) fn physical(field: &FieldRef, array: &ArrayRef) -> Result<(FieldRef, ArrayRef)> {
+    let narrow = match array.data_type() {
+        DataType::LargeUtf8 => DataType::Utf8,
+        DataType::LargeBinary => DataType::Binary,
+        _ => return Ok((field.clone(), array.clone())),
+    };
+    let data = array.to_data();
+    let values = data.buffers().get(1).map_or(0, |b| b.len());
+    if values >= i32::MAX as usize {
+        return Ok((field.clone(), array.clone()));
+    }
+    let cast = arrow_cast::cast(array, &narrow)?;
+    Ok((
+        Arc::new(field.as_ref().clone().with_data_type(narrow)),
+        cast,
+    ))
 }

@@ -685,7 +685,6 @@ fn _qdb(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("FORMAT_VERSION", qdb_core::FORMAT_VERSION)?;
     m.add_function(wrap_pyfunction!(convert::split_columns_into, m)?)?;
     m.add_function(wrap_pyfunction!(convert::strings_from_objects, m)?)?;
-    m.add_function(wrap_pyfunction!(convert::strings_to_objects, m)?)?;
     m.add_class::<PyArctic>()?;
     m.add_class::<PyLibrary>()?;
     m.add_class::<PyVersionInfo>()?;

@@ -45,6 +45,7 @@ SMALL_ROWS = 100
 SMALL_SYMBOLS = 300
 APPENDS = 30
 APPEND_ROWS = 1_000
+SETTLE_SECONDS = 5
 
 
 # --------------------------------------------------------------------------- data
@@ -401,6 +402,10 @@ def main() -> None:
                     [sys.executable, __file__, "--child", engine, "--out", str(out)], check=True
                 )
                 rounds[engine].append(json.loads(out.read_text()))
+                # Let the previous engine's file deletions and writeback finish so they do not
+                # slow down whichever engine runs next.
+                os.sync()
+                time.sleep(SETTLE_SECONDS)
         summary = {}
         for engine, runs in rounds.items():
             summary[engine] = {}

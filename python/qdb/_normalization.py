@@ -282,10 +282,10 @@ def _is_low_cardinality(column: pa.ChunkedArray) -> bool:
 def _table_to_pandas(table: pa.Table) -> pd.DataFrame:
     """``table.to_pandas()``, faster for string columns before pandas 3.
 
-    Before pandas 3, strings become Python objects. Low-cardinality columns are built in Rust,
-    one object per distinct value shared by its rows; the rest skip pyarrow's slow object
-    de-duplication. pandas 3 keeps strings in Arrow memory, so the default conversion is
-    already fast there.
+    Before pandas 3, strings become Python objects. Low-cardinality columns share one object per
+    distinct value (pyarrow's de-duplication); the rest skip that de-duplication, which is
+    slow when most values are distinct. pandas 3 keeps strings in Arrow memory, so the
+    default conversion is already fast there.
     """
     if _PANDAS_MAJOR >= 3:
         return table.to_pandas()
@@ -304,9 +304,7 @@ def _table_to_pandas(table: pa.Table) -> pd.DataFrame:
             column = table.column(field.name)
             if _is_low_cardinality(column):
                 # One Python object per distinct value, shared by its rows.
-                objects = np.empty(len(column), dtype=object)
-                _qdb.strings_to_objects(column, objects, True)
-                special[field.name] = objects
+                special[field.name] = column.to_pandas(deduplicate_objects=True).to_numpy()
     if not special or len(set(table.column_names)) != len(table.column_names):
         return table.to_pandas(deduplicate_objects=False)
     df = table.drop_columns(list(special)).to_pandas(deduplicate_objects=False)
@@ -363,13 +361,17 @@ def block_to_pandas(
     column_index = (meta.get("column_indexes") or [{}])[0]
     columns = pd.Index([labels.get(n, n) for n in names], name=column_index.get("name"))
     if index_values is not None:
-        values = np.frombuffer(index_values, dtype=f"datetime64[{result.index_unit}]")
         name = labels.get(index_column, index_column) if meta else index_column
-        index = pd.DatetimeIndex(values, name=name, copy=False)
         if result.index_tz:
-            # pyarrow's own conversion, so the tzinfo matches the table path exactly (fixed
-            # offsets become pytz.FixedOffset there, for example).
-            index = index.tz_localize("UTC").tz_convert(pa.lib.string_to_tzinfo(result.index_tz))
+            # Converted by pyarrow itself so the tzinfo object matches the table path exactly
+            # (pytz or zoneinfo depending on the pandas/pyarrow versions).
+            stamps = pa.Array.from_buffers(
+                pa.timestamp(result.index_unit, tz=result.index_tz), rows, [None, index_values]
+            )
+            index = pd.DatetimeIndex(stamps.to_pandas().array, name=name)
+        else:
+            values = np.frombuffer(index_values, dtype=f"datetime64[{result.index_unit}]")
+            index = pd.DatetimeIndex(values, name=name, copy=False)
     elif norm.get("kind") == "pandas_df" and (norm.get("index") or {}).get("type") == "range":
         info = norm["index"]
         step = info.get("step", 1)

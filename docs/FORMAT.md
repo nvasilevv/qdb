@@ -78,8 +78,9 @@ uncompressed. Each IPC batch records its own codec, so readers handle both.
   entries (and versions) may reference the same file; garbage collection keeps a file while
   any retained version or snapshot references it.
 
-Variable-width types are stored widened: `utf8`/`utf8_view` as `large_utf8`, `binary`/
-`binary_view` as `large_binary`. A column stored as Arrow `null` type (no values seen yet)
+Variable-width types are widened in the schema: `utf8`/`utf8_view` as `large_utf8`, `binary`/
+`binary_view` as `large_binary`. Inside a segment such a column may be stored with 32-bit
+offsets (`utf8`/`binary`) when its data fits; readers cast segment columns to the schema type. A column stored as Arrow `null` type (no values seen yet)
 takes the type of the first non-null data appended to it; older segments are cast on read.
 Timestamps appended with a different unit but the same time zone are converted to the stored
 unit when that is exact, and rejected otherwise.

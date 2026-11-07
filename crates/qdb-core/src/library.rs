@@ -488,10 +488,16 @@ impl Library {
                     cols.push(0);
                 }
                 cols.extend(positions);
-                let segment_schema = frame::bare_schema(cols.iter().map(|&i| fields[i].clone()));
+                let mut segment_fields = Vec::with_capacity(cols.len());
+                let mut arrays = Vec::with_capacity(cols.len());
+                for &i in &cols {
+                    let (field, array) = frame::physical(&fields[i], chunk.column(i))?;
+                    segment_fields.push(field);
+                    arrays.push(array);
+                }
                 let batch = RecordBatch::try_new_with_options(
-                    segment_schema,
-                    cols.iter().map(|&i| chunk.column(i).clone()).collect(),
+                    frame::bare_schema(segment_fields),
+                    arrays,
                     &RecordBatchOptions::new().with_row_count(Some(chunk.num_rows())),
                 )?;
                 let entry = SegmentEntry {
