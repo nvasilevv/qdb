@@ -57,9 +57,10 @@ recorded in a per-version "normalization" JSON document; pyarrow's own pandas me
 - A version points at an **index object** listing its **segments**. A segment is one row
   slice (default 100,000 rows) × one column group (default 127 columns), stored as an Arrow
   IPC file. A timeseries index column is repeated in every segment of a row slice.
-- Versions share segments: `append` adds segments and reuses the old ones, `update` rewrites
-  only the row slices that overlap the updated range, and `write_metadata` reuses the
-  whole index.
+- Versions share segments: `append` adds segments and reuses the old ones, `update` keeps
+  the untouched rows of overlapping segments as windows into the existing files (rewriting
+  only leftovers smaller than an eighth of a segment) and writes only the new rows, and
+  `write_metadata` reuses the whole index.
 - **Snapshots** embed copies of version records, so pinned data stays readable after the
   live versions are deleted.
 
@@ -79,15 +80,27 @@ immutable once written.
 
 ## Deletion and garbage collection
 
-Deleting versions removes their version records first, then deletes index and data objects
-that are no longer reachable from any remaining version or snapshot of that symbol. Deleting
-a snapshot runs the same reachability check. Objects are never shared across symbols.
+Deleting versions first works out which index and data objects will no longer be reachable
+from any remaining version or snapshot of that symbol, then deletes the version records and
+then those objects. If a retained index cannot be read (for example one written by a newer
+QDB) nothing is deleted. Deleting a snapshot runs the same reachability check. Objects are
+never shared across symbols.
 
 ## Threading
 
 The engine is async. Python calls release the GIL and block on a process-wide multi-threaded
 tokio runtime. Segment uploads, downloads and decoding run in parallel (up to 16 in flight).
-LMDB calls and Arrow decoding run on the blocking pool.
+
+- **LMDB reads run inline on the async worker.** They are zero-copy lookups in the memory
+  map (no data is copied), and a hop to the blocking pool cost more than the lookup itself:
+  running them inline halved per-call operations such as `read_metadata` and `list_symbols`.
+  They only `try_read` the map-resize lock; when a resize holds it they retry on the blocking
+  pool, so an async worker never waits on the lock (a waiting resize can therefore never
+  stall the runtime). On a cold page cache an inline lookup can take a page fault on the
+  worker; that is the accepted trade-off.
+- **LMDB writes run on the blocking pool**, since they sync to disk.
+- **Arrow decoding** of segments of 256 KB or more runs on the blocking pool; smaller
+  segments are decoded on the calling task, where the hop would cost more than the work.
 
 ## Memory
 

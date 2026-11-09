@@ -1450,3 +1450,116 @@ async fn view_reads_report_their_ranges_and_into_owned_releases_storage() {
         (0..5_000).collect::<Vec<_>>()
     );
 }
+
+/// Storage wrapper counting `get_many` calls (each is one LMDB read transaction).
+#[derive(Debug)]
+struct CountingStorage {
+    inner: Arc<dyn qdb_core::storage::Storage>,
+    get_many_calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl qdb_core::storage::Storage for CountingStorage {
+    async fn get(&self, key: &str) -> qdb_core::storage::Result<Option<bytes::Bytes>> {
+        self.inner.get(key).await
+    }
+    async fn get_many(
+        &self,
+        keys: &[String],
+    ) -> qdb_core::storage::Result<Vec<Option<bytes::Bytes>>> {
+        self.get_many_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.get_many(keys).await
+    }
+    async fn put(
+        &self,
+        key: &str,
+        value: bytes::Bytes,
+        mode: qdb_core::storage::PutMode,
+    ) -> qdb_core::storage::Result<()> {
+        self.inner.put(key, value, mode).await
+    }
+    async fn put_many(
+        &self,
+        items: Vec<(String, bytes::Bytes, qdb_core::storage::PutMode)>,
+    ) -> qdb_core::storage::Result<()> {
+        self.inner.put_many(items).await
+    }
+    async fn delete(&self, key: &str) -> qdb_core::storage::Result<()> {
+        self.inner.delete(key).await
+    }
+    async fn list(&self, prefix: &str) -> qdb_core::storage::Result<Vec<String>> {
+        self.inner.list(prefix).await
+    }
+    fn values_pin_storage(&self) -> bool {
+        self.inner.values_pin_storage()
+    }
+    fn prefers_batched_writes(&self) -> bool {
+        self.inner.prefers_batched_writes()
+    }
+    fn describe(&self) -> String {
+        self.inner.describe()
+    }
+}
+
+/// A view-mode read keeps every fetched value pinned until it returns. Pinning values in a
+/// second transaction while the first is held can deadlock against a map resize (which waits
+/// for the first transaction, while the second waits for the resize), so view-mode reads
+/// must fetch everything in one transaction, however many files they touch.
+#[tokio::test(flavor = "multi_thread")]
+async fn view_reads_use_a_single_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(CountingStorage {
+        inner: qdb_core::storage::open(&format!("lmdb://{}", dir.path().display())).unwrap(),
+        get_many_calls: Default::default(),
+    });
+    let arctic = Arctic::with_storage(storage.clone());
+    let lib = arctic
+        .create_library(
+            "lib",
+            LibraryOptions {
+                rows_per_segment: 10,
+                columns_per_segment: 127,
+                compression: Compression::None,
+            },
+        )
+        .await
+        .unwrap();
+    lib.write("sym", ts_frame(0, 1_000, 0), ts_options())
+        .await
+        .unwrap(); // 100 segment files
+    let reads = |allow_views: bool| {
+        let lib = lib.clone();
+        let storage = storage.clone();
+        async move {
+            let before = storage
+                .get_many_calls
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let result = lib
+                .read(
+                    "sym",
+                    ReadOptions {
+                        allow_views,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.num_rows(), 1_000);
+            storage
+                .get_many_calls
+                .load(std::sync::atomic::Ordering::SeqCst)
+                - before
+        }
+    };
+    // Version and index lookups use plain `get`; segment fetches use `get_many`.
+    assert_eq!(
+        reads(true).await,
+        1,
+        "view-mode reads must pin a single transaction"
+    );
+    assert!(
+        reads(false).await >= 2,
+        "copying reads may batch (and release) as they go"
+    );
+}

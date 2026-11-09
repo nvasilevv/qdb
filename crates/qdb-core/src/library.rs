@@ -1125,7 +1125,13 @@ impl Library {
         // Other stores: independent fetches, a bounded number in flight.
         let pinned = self.storage.values_pin_storage();
         let (copy, keep_range) = (pinned && !views, pinned && views);
-        let (batch_size, in_flight) = if pinned {
+        // View-mode results keep every fetched value pinned until the read returns. A second
+        // transaction opened while one is held can wait behind a map resize, while that
+        // resize waits for the held one, so view-mode reads fetch everything in a single
+        // transaction.
+        let (batch_size, in_flight) = if pinned && views {
+            (files.len().max(1), 1)
+        } else if pinned {
             (FETCH_BATCH, 2)
         } else {
             (1, IO_CONCURRENCY)

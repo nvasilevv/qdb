@@ -77,6 +77,16 @@ fn transpose(src: usize, rows: usize, cols: usize, item: usize, out: &[usize]) {
     });
 }
 
+/// Whether a buffer-protocol format string describes native byte order (no prefix, `@`, `=`,
+/// or the explicit marker of the platform's endianness).
+fn native_byte_order(format: &[u8]) -> bool {
+    match format.first() {
+        Some(b'<') => cfg!(target_endian = "little"),
+        Some(b'>') | Some(b'!') => cfg!(target_endian = "big"),
+        _ => true,
+    }
+}
+
 /// Transpose a C-contiguous 2-D NumPy array (rows x columns) of one numeric dtype into
 /// `dest`, a mutable buffer (from pyarrow's memory pool) of `rows * columns * itemsize` bytes,
 /// column after column.
@@ -96,6 +106,12 @@ pub fn split_columns_into(
     if buffer.dimensions() != 2 || !buffer.is_c_contiguous() || buffer.item_size() != item {
         return Err(InvalidInput::new_err(
             "split_columns_into needs a C-contiguous 2-D array of the given dtype",
+        ));
+    }
+    // The bytes are copied as they are, so they must already be in native byte order.
+    if !native_byte_order(buffer.format().to_bytes()) {
+        return Err(InvalidInput::new_err(
+            "split_columns_into needs an array in native byte order",
         ));
     }
     let (rows, cols) = (buffer.shape()[0], buffer.shape()[1]);

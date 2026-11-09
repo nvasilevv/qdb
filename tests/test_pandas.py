@@ -1,10 +1,13 @@
 import functools
+import sys
 
 import numpy as np
 import pandas as pd
 import pandas.testing
+import pyarrow as pa
 import pytest
 
+from qdb import _qdb
 from qdb.exceptions import (
     InvalidInput,
     SchemaMismatch,
@@ -351,7 +354,7 @@ def _uses_block(lib, symbol, **kwargs):
     return lib._inner.read(symbol, pandas_block=True, **kwargs).has_block
 
 
-@pytest.mark.parametrize("dtype", ["f8", "f4", "i8", "i2", "u1"])
+@pytest.mark.parametrize("dtype", ["f8", "f4", "i8", "i4", "i2", "i1", "u8", "u4", "u2", "u1"])
 def test_numeric_frames_read_through_the_block_path(small_lib, dtype):
     rng = np.random.default_rng(5)
     df = pd.DataFrame(
@@ -367,6 +370,8 @@ def test_numeric_frames_read_through_the_block_path(small_lib, dtype):
     assert out.iloc[0, 0] == 1
     assert_frame_equal(small_lib.read("n", columns=["c"]).data, df[["c"]])
     assert_frame_equal(small_lib.read("n", row_range=(10, 20)).data, df.iloc[10:20])
+    empty = small_lib.read("n", date_range=("2030-01-01", "2030-01-02")).data
+    assert_frame_equal(empty, df.iloc[:0])
 
 
 def test_block_path_index_variants(small_lib):
@@ -403,8 +408,6 @@ def test_block_path_index_variants(small_lib):
 
 
 def test_block_path_for_arrow_written_data(small_lib):
-    import pyarrow as pa
-
     table = pa.table(
         {
             "ts": pa.array(pd.date_range("2024", periods=4).values),
@@ -454,8 +457,6 @@ def test_fixed_offset_timezone_matches_between_read_paths(small_lib):
     int(pd.__version__.split(".")[0]) >= 3, reason="pandas 3 keeps strings in Arrow"
 )
 def test_low_cardinality_strings_share_objects_with_correct_refcounts(small_lib):
-    import sys
-
     values = ["alpha", "beta", None, "alpha", "gamma", "alpha"] * 500
     small_lib.write("s", pd.DataFrame({"s": values}))
     out = small_lib.read("s").data["s"].to_numpy()
@@ -467,3 +468,18 @@ def test_low_cardinality_strings_share_objects_with_correct_refcounts(small_lib)
     assert sys.getrefcount(first) - 2 <= occurrences + 2
     assert out[2] is None
     del out
+
+
+@pytest.mark.parametrize("dtype", [">f8", ">i4", "<f8"])
+def test_frames_from_non_native_byte_order_matrices(mem_lib, dtype):
+    values = (np.arange(60).reshape(20, 3) * 1.5).astype(dtype)  # C-contiguous 2-D
+    df = pd.DataFrame(values, columns=["a", "b", "c"])
+    mem_lib.write("m", df)
+    out = mem_lib.read("m").data
+    np.testing.assert_array_equal(out.to_numpy(), values.astype(values.dtype.newbyteorder("=")))
+
+
+def test_transpose_rejects_non_native_byte_order():
+    matrix = np.arange(6, dtype=">f8").reshape(3, 2)
+    with pytest.raises(Exception, match="byte order"):
+        _qdb.split_columns_into(matrix, "f8", pa.allocate_buffer(48))

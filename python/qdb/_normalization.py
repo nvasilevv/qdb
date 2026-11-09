@@ -62,7 +62,7 @@ def _matrix_columns(df: pd.DataFrame) -> list[pa.Array] | None:
     if len(dtypes) != 1:
         return None
     dtype = dtypes.pop()
-    if not isinstance(dtype, np.dtype) or dtype.kind not in "iuf":
+    if not isinstance(dtype, np.dtype) or dtype.kind not in "iuf" or not dtype.isnative:
         return None
     matrix = df.to_numpy(copy=False)
     if matrix.ndim != 2 or not matrix.flags.c_contiguous:
@@ -192,8 +192,20 @@ def _check_column_names(df: pd.DataFrame) -> None:
         raise InvalidInput("MultiIndex columns are not supported")
 
 
+def _native_byte_order(df: pd.DataFrame) -> pd.DataFrame:
+    """Columns with non-native byte order (e.g. big-endian data from files or the network),
+    converted to native order; Arrow only supports native byte order."""
+    swapped = {
+        name: dtype.newbyteorder("=")
+        for name, dtype in df.dtypes.items()
+        if isinstance(dtype, np.dtype) and not dtype.isnative
+    }
+    return df.astype(swapped) if swapped else df
+
+
 def _from_pandas_frame(df: pd.DataFrame, kind: str, extra: dict[str, Any]) -> Normalized:
     _check_column_names(df)
+    df = _native_byte_order(df)
     index = df.index
     if isinstance(index, pd.RangeIndex):
         table = _table_from_pandas(df, preserve_index=False)
@@ -289,6 +301,10 @@ def _table_to_pandas(table: pa.Table) -> pd.DataFrame:
     """
     if _PANDAS_MAJOR >= 3:
         return table.to_pandas()
+    if len(set(table.column_names)) != len(table.column_names):
+        # Columns are looked up by name below; QDB never stores duplicate names, but keep
+        # such a table readable.
+        return table.to_pandas(deduplicate_objects=False)
     pandas_meta = table.schema.pandas_metadata or {}
     index_columns = {c for c in pandas_meta.get("index_columns", []) if isinstance(c, str)}
     # Only columns pandas would rebuild as plain object strings: extension dtypes such as
@@ -305,7 +321,7 @@ def _table_to_pandas(table: pa.Table) -> pd.DataFrame:
             if _is_low_cardinality(column):
                 # One Python object per distinct value, shared by its rows.
                 special[field.name] = column.to_pandas(deduplicate_objects=True).to_numpy()
-    if not special or len(set(table.column_names)) != len(table.column_names):
+    if not special:
         return table.to_pandas(deduplicate_objects=False)
     df = table.drop_columns(list(special)).to_pandas(deduplicate_objects=False)
     order = [c for c in table.column_names if c not in index_columns]

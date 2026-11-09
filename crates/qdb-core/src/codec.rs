@@ -165,6 +165,14 @@ pub fn apply_window(
     }
 }
 
+/// Length of an IPC block from the (untrusted) footer fields, or `None` if they overflow or
+/// are negative.
+fn block_length(meta: i32, body: i64) -> Option<usize> {
+    i64::from(meta)
+        .checked_add(body)
+        .and_then(|n| usize::try_from(n).ok())
+}
+
 /// Decode in place from `bytes`: only the projected columns' buffers are read, and
 /// uncompressed buffers become views of `bytes` rather than copies.
 fn decode_inner(key: &str, bytes: Bytes, projection: Option<Vec<usize>>) -> Result<RecordBatch> {
@@ -194,7 +202,7 @@ fn decode_inner(key: &str, bytes: Bytes, projection: Option<Vec<usize>>) -> Resu
     }
     let block_data = |offset: i64, meta: i32, body: i64| -> Result<Buffer> {
         let start = usize::try_from(offset).map_err(|e| corrupt(&e))?;
-        let block_len = usize::try_from(i64::from(meta) + body).map_err(|e| corrupt(&e))?;
+        let block_len = block_length(meta, body).ok_or_else(|| corrupt(&"invalid block length"))?;
         if start
             .checked_add(block_len)
             .is_none_or(|end| end > footer_start)
@@ -369,5 +377,22 @@ mod adaptive_tests {
         let raw = encode_batch(&b, Compression::None).unwrap();
         assert_eq!(adaptive.len(), raw.len());
         assert_eq!(decode_batch("k", adaptive, None, true, None).unwrap(), b);
+    }
+}
+
+#[cfg(test)]
+mod footer_tests {
+    use super::*;
+
+    #[test]
+    fn block_lengths_from_corrupt_footers_are_rejected() {
+        assert_eq!(block_length(16, 100), Some(116));
+        assert_eq!(
+            block_length(i32::MAX, i64::MAX),
+            None,
+            "overflow must not panic"
+        );
+        assert_eq!(block_length(-200, 100), None);
+        assert_eq!(block_length(0, -1), None);
     }
 }

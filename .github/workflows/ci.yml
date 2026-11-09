@@ -32,8 +32,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - uses: astral-sh/setup-uv@v6
-      - run: uvx ruff check python tests
-      - run: uvx ruff format --check python tests
+      - run: uvx ruff check python tests benchmarks ci
+      - run: uvx ruff format --check python tests benchmarks ci
 
   rust:
     name: Rust tests (${{ matrix.os }})
@@ -126,11 +126,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: python-${{ matrix.os }}
-      - run: python -m pip install "moto[server]" boto3
-      - name: Start moto S3 server
+      - run: python -m pip install "moto[server]" boto3 waitress
+      - name: Start S3 emulator
         shell: bash
+        # moto served by waitress (keep-alive); see ci/s3_emulator.py for why not moto_server.
         run: |
-          nohup moto_server -H 127.0.0.1 -p 5000 > moto.log 2>&1 &
+          nohup python ci/s3_emulator.py 5000 > moto.log 2>&1 &
           python - <<'EOF'
           import time, boto3
           s3 = boto3.client("s3", endpoint_url="http://127.0.0.1:5000", region_name="us-east-1",
@@ -147,3 +148,9 @@ jobs:
       - run: cargo test -p qdb-storage --test conformance s3_backend -- --nocapture
       - run: python -m pip install ".[test]"
       - run: python -m pytest -k s3
+      - name: Upload emulator log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: s3-emulator-log-${{ matrix.os }}
+          path: moto.log

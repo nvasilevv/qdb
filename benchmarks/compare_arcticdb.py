@@ -25,11 +25,13 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable
+from importlib.metadata import version
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import polars as pl
+import pyarrow as pa
 
 ROWS_PER_SEGMENT = 100_000
 COLUMNS_PER_SEGMENT = 127
@@ -98,6 +100,11 @@ def tail_frame(start: pd.Timestamp, rows: int, cols: list[str], seed: int) -> pd
 
 
 # --------------------------------------------------------------------------- engines
+
+
+# Engines are imported inside open_library on purpose: each benchmark child process
+# imports only the engine it measures, so the other engine's native library (its thread pools
+# and allocator) is never loaded into the process being timed.
 
 
 def open_library(engine: str, path: Path):
@@ -347,19 +354,14 @@ def child(engine: str, out: Path) -> None:
 
 
 def environment() -> dict:
-    import arcticdb
-    import pyarrow
-
-    import qdb
-
     return {
         "python": platform.python_version(),
         "platform": platform.platform(),
         "cpus": os.cpu_count(),
-        "qdb": qdb.__version__,
-        "arcticdb": arcticdb.__version__,
+        "qdb": version("qdb"),
+        "arcticdb": version("arcticdb"),
         "pandas": pd.__version__,
-        "pyarrow": pyarrow.__version__,
+        "pyarrow": pa.__version__,
         "polars": pl.__version__,
         "numpy": np.__version__,
     }
@@ -390,6 +392,7 @@ def main() -> None:
             verify(base)
             return
         rounds: dict[str, list[dict]] = {"qdb": [], "arcticdb": []}
+        orders: list[list[str]] = []
         os.sync()  # every engine, including the first, starts on a settled disk
         time.sleep(SETTLE_SECONDS)
         for r in range(args.rounds):
@@ -397,6 +400,7 @@ def main() -> None:
                 order = [e.strip() for e in args.engine_order.split(",")]
             else:
                 order = ["qdb", "arcticdb"] if r % 2 == 0 else ["arcticdb", "qdb"]
+            orders.append(order)
             for engine in order:
                 print(f"round {r + 1}/{args.rounds}: {engine}", file=sys.stderr, flush=True)
                 out = base / f"{engine}-{r}.json"
@@ -416,7 +420,14 @@ def main() -> None:
                 summary[engine][op] = statistics.median(run[op][key] for run in runs)
         args.out.write_text(
             json.dumps(
-                {"environment": environment(), "rounds": rounds, "summary": summary}, indent=1
+                {
+                    "environment": environment(),
+                    # Engine order of each round; rounds[engine][i] ran in round i.
+                    "orders": orders,
+                    "rounds": rounds,
+                    "summary": summary,
+                },
+                indent=1,
             )
         )
         print_table(summary)

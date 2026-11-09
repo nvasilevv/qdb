@@ -1,4 +1,4 @@
-# On-disk format (format version 1)
+# On-disk format (format versions 1 and 2)
 
 All objects live in one flat key space. Metadata objects are JSON; data segments are Arrow
 IPC files. Any change older readers cannot interpret must bump `FORMAT_VERSION`
