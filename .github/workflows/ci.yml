@@ -4,10 +4,18 @@ on:
   push:
     branches: [main]
   pull_request:
+    # `labeled` so that adding the `ci:full` label starts the cross-OS run.
+    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
 
+# macOS minutes bill at 10x and Windows at 2x, so pull requests test Ubuntu only. The macOS and
+# Windows jobs run on pushes to main, manual runs, and pull requests labelled `ci:full`; that
+# condition is repeated in each matrix because `strategy` cannot read `env`.
+
 concurrency:
-  group: ci-${{ github.ref }}
+  # Adding any other label still fires a `labeled` event; give that run its own group so it does not
+  # cancel the run in progress (its jobs are all skipped by the `if` below).
+  group: ci-${{ github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'ci:full' && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 permissions:
@@ -22,6 +30,7 @@ env:
 jobs:
   lint:
     name: Lint
+    if: github.event.action != 'labeled' || github.event.label.name == 'ci:full'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -37,10 +46,11 @@ jobs:
 
   rust:
     name: Rust tests (${{ matrix.os }})
+    if: github.event.action != 'labeled' || github.event.label.name == 'ci:full'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && '["ubuntu-latest", "macos-latest", "windows-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
@@ -50,11 +60,14 @@ jobs:
 
   python:
     name: Python ${{ matrix.python }} (${{ matrix.os }})
+    if: github.event.action != 'labeled' || github.event.label.name == 'ci:full'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # Every supported Python on Ubuntu; only the oldest and newest on macOS and Windows.
+        os: [ubuntu-latest]
         python: ["3.11", "3.12", "3.13", "3.14"]
+        include: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && '[{"os":"macos-latest","python":"3.11"}, {"os":"macos-latest","python":"3.14"}, {"os":"windows-latest","python":"3.11"}, {"os":"windows-latest","python":"3.14"}]' || '[]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
@@ -71,6 +84,7 @@ jobs:
 
   pandas-2:
     name: Latest pandas 2.x with current pyarrow
+    if: github.event.action != 'labeled' || github.event.label.name == 'ci:full'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -89,6 +103,7 @@ jobs:
 
   minimum-versions:
     name: Minimum supported dependencies
+    if: github.event.action != 'labeled' || github.event.label.name == 'ci:full'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -110,10 +125,11 @@ jobs:
 
   s3:
     name: S3 (moto, ${{ matrix.os }})
+    if: github.event.action != 'labeled' || github.event.label.name == 'ci:full'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     env:
       QDB_TEST_S3_URI: s3://qdb-test/ci?endpoint=http://127.0.0.1:5000&allow_http=true&region=us-east-1&access_key_id=test&secret_access_key=test
@@ -160,6 +176,7 @@ jobs:
 
   r2-live:
     name: Cloudflare R2 (live)
+    if: github.event.action != 'labeled' || github.event.label.name == 'ci:full'
     # Runs only when the repository has R2 credentials configured as secrets:
     # R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY and R2_TEST_BUCKET.
     runs-on: ubuntu-latest
