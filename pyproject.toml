@@ -31,8 +31,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-polars = ["polars>=1.0"]
-test = ["pytest>=8", "hypothesis>=6.100", "polars>=1.0"]
+# `Library.scan` is a Polars IO plugin; older Polars can drop filters it fails to pass to
+# one, and fails on one that yields no rows.
+polars = ["polars>=1.28"]
+test = ["pytest>=8", "hypothesis>=6.100", "polars>=1.28"]
 dev = ["qdb[test]", "maturin>=1.16,<2", "ruff>=0.6"]
 
 [tool.maturin]

@@ -102,6 +102,19 @@ tokio runtime. Segment uploads, downloads and decoding run in parallel (up to 16
 - **Arrow decoding** of segments of 256 KB or more runs on the blocking pool; smaller
   segments are decoded on the calling task, where the hop would cost more than the work.
 
+## Lazy queries
+
+`Library.scan` returns a Polars `LazyFrame` whose source is a Polars IO plugin
+(`python/qdb/_scan.py`). Polars optimizes and runs the query; the source receives the
+projected columns, the filter predicate and a row limit, and reads through the engine's
+streaming `Scan` (`Library::scan` in qdb-core), which yields one Arrow batch per row slice
+and keeps the next few slices in flight. The source applies the predicate to every batch, and
+derives a `date_range` from comparisons of the index column with datetime literals (read
+from Polars' JSON form of the expression) so only overlapping row slices are fetched. That
+JSON form is not a stable Polars interface (the recognized one is what Polars >= 1.39 passes):
+on other versions index filters still give correct results but read every row slice. The
+tests in `tests/test_scan.py` that check pushdown fail if a new Polars release changes it.
+
 ## Memory
 
 - Reads from LMDB are zero-copy: values point into the memory map while a read transaction is

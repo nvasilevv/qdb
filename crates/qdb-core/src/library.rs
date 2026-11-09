@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use arrow_array::{RecordBatch, RecordBatchOptions};
@@ -22,6 +22,8 @@ const MAX_COMMIT_ATTEMPTS: usize = 32;
 const BATCH_WRITE_BYTES: usize = 32 << 20;
 /// Segments fetched per `get_many` on reads.
 const FETCH_BATCH: usize = 64;
+/// Row slices a [`Scan`] fetches ahead of the one being consumed.
+const SCAN_PREFETCH: usize = 4;
 /// Segments smaller than this are decoded on the calling task rather than the blocking pool.
 const INLINE_DECODE_BYTES: usize = 256 << 10;
 
@@ -226,6 +228,103 @@ fn row_slices(index: &IndexRecord) -> Vec<&[SegmentEntry]> {
         .segments
         .chunk_by(|a, b| a.row_start == b.row_start)
         .collect()
+}
+
+/// A read resolved to a version and the row slices it touches, before any data is fetched.
+struct ReadPlan {
+    version: VersionRecord,
+    index: IndexRecord,
+    /// Full stored schema.
+    stored: SchemaRef,
+    /// Schema of the result: `fields` of `stored`, with its metadata.
+    schema: SchemaRef,
+    fields: Vec<usize>,
+    /// Selected row slices, as ranges of `index.segments`.
+    slices: Vec<std::ops::Range<usize>>,
+    /// Requested rows `[start, end)`.
+    rows: (u64, u64),
+    date_range: Option<(i64, i64)>,
+}
+
+impl ReadPlan {
+    fn slice(&self, i: usize) -> &[SegmentEntry] {
+        &self.index.segments[self.slices[i].clone()]
+    }
+
+    /// Cut fetched slice `i` down to the requested rows and dates. Returns the batch (with
+    /// `out_schema`) and the absolute position of its first row.
+    fn trim(&self, i: usize, batch: RecordBatch) -> Result<(RecordBatch, u64)> {
+        let s = &self.slice(i)[0];
+        let (row_lo, row_hi) = self.rows;
+        let lo = row_lo.max(s.row_start) - s.row_start;
+        let hi = row_hi.min(s.row_end) - s.row_start;
+        let mut batch = batch.slice(lo as usize, (hi - lo) as usize);
+        let mut first = s.row_start + lo;
+        if let Some((date_lo, date_hi)) = self.date_range
+            && batch.num_rows() > 0
+        {
+            let ns = frame::index_ns(batch.column(0).as_ref())?;
+            let a = ns.partition_point(|v| *v < date_lo);
+            let b = ns.partition_point(|v| *v <= date_hi);
+            batch = batch.slice(a, b.max(a) - a);
+            first += a as u64;
+        }
+        Ok((frame::with_schema(&batch, &self.schema)?, first))
+    }
+}
+
+/// A streaming read from [`Library::scan`]: yields the selected row slices in order.
+pub struct Scan {
+    library: Library,
+    plan: Arc<ReadPlan>,
+    /// Next slice to start fetching.
+    next: usize,
+    pending: VecDeque<tokio::task::JoinHandle<Result<RecordBatch>>>,
+}
+
+impl Scan {
+    pub fn version(&self) -> &VersionRecord {
+        &self.plan.version
+    }
+
+    /// Schema of every batch.
+    pub fn schema(&self) -> &SchemaRef {
+        &self.plan.schema
+    }
+
+    /// The next non-empty batch, or `None` once the scan is exhausted. Must be called
+    /// within a tokio runtime (prefetches run as tasks on it).
+    pub async fn next_batch(&mut self) -> Result<Option<RecordBatch>> {
+        loop {
+            while self.pending.len() < SCAN_PREFETCH && self.next < self.plan.slices.len() {
+                let (library, plan, i) = (self.library.clone(), self.plan.clone(), self.next);
+                self.pending.push_back(tokio::spawn(async move {
+                    let batch = library
+                        .fetch_slice(&plan.index, &plan.stored, plan.slice(i), &plan.fields)
+                        .await?;
+                    Ok(plan.trim(i, batch)?.0)
+                }));
+                self.next += 1;
+            }
+            let Some(task) = self.pending.pop_front() else {
+                return Ok(None);
+            };
+            let batch = task
+                .await
+                .map_err(|e| QdbError::Storage(StorageError::Backend(e.to_string())))??;
+            if batch.num_rows() > 0 {
+                return Ok(Some(batch));
+            }
+        }
+    }
+}
+
+impl Drop for Scan {
+    fn drop(&mut self) {
+        for task in &self.pending {
+            task.abort();
+        }
+    }
 }
 
 /// One segment file to fetch and decode for [`Library::fetch_slices`], and the row slices
@@ -1209,7 +1308,8 @@ impl Library {
             .map(|batches| (batches, ranges))
     }
 
-    pub async fn read(&self, symbol: &str, options: ReadOptions) -> Result<ReadResult> {
+    /// Resolve a read to its version, columns and the row slices it touches.
+    async fn plan(&self, symbol: &str, options: &ReadOptions) -> Result<ReadPlan> {
         let version = self.resolve(symbol, &options.as_of).await?;
         let (index, schema) = self.load_index(&version.index_key).await?;
         let has_index = index.index_column.is_some();
@@ -1234,26 +1334,24 @@ impl Library {
                 "date_range requires a timeseries index, but '{symbol}' has none"
             )));
         }
-        let (row_lo, row_hi) = options
+        let rows = options
             .row_range
             .map_or((0, index.num_rows), |r| r.resolve(index.num_rows));
         let (date_lo, date_hi) = options.date_range.unwrap_or((i64::MIN, i64::MAX));
 
-        let selected: Vec<&[SegmentEntry]> = row_slices(&index)
-            .into_iter()
-            .filter(|slice| {
-                let s = &slice[0];
-                s.row_end > row_lo
-                    && s.row_start < row_hi
-                    && s.index_end.is_none_or(|e| e >= date_lo)
-                    && s.index_start.is_none_or(|b| b <= date_hi)
-            })
-            .collect();
-
-        let (batches, view_ranges) = self
-            .fetch_slices(&index, &schema, &selected, &fields, options.allow_views)
-            .await?;
-
+        let mut slices = Vec::new();
+        let mut at = 0;
+        for slice in row_slices(&index) {
+            let s = &slice[0];
+            if s.row_end > rows.0
+                && s.row_start < rows.1
+                && s.index_end.is_none_or(|e| e >= date_lo)
+                && s.index_start.is_none_or(|b| b <= date_hi)
+            {
+                slices.push(at..at + slice.len());
+            }
+            at += slice.len();
+        }
         let out_schema = Arc::new(Schema::new_with_metadata(
             fields
                 .iter()
@@ -1261,32 +1359,57 @@ impl Library {
                 .collect::<Vec<_>>(),
             schema.metadata().clone(),
         ));
+        Ok(ReadPlan {
+            version,
+            index,
+            stored: schema,
+            schema: out_schema,
+            fields,
+            slices,
+            rows,
+            date_range: options.date_range,
+        })
+    }
+
+    pub async fn read(&self, symbol: &str, options: ReadOptions) -> Result<ReadResult> {
+        let plan = self.plan(symbol, &options).await?;
+        let selected: Vec<&[SegmentEntry]> =
+            (0..plan.slices.len()).map(|i| plan.slice(i)).collect();
+        let (batches, view_ranges) = self
+            .fetch_slices(
+                &plan.index,
+                &plan.stored,
+                &selected,
+                &plan.fields,
+                options.allow_views,
+            )
+            .await?;
         let mut out = Vec::with_capacity(batches.len());
         let mut first_row = None;
-        for (slice, batch) in selected.iter().zip(batches) {
-            let start = slice[0].row_start;
-            let lo = row_lo.max(start) - start;
-            let hi = row_hi.min(slice[0].row_end) - start;
-            let mut batch = batch.slice(lo as usize, (hi - lo) as usize);
-            let mut offset = lo;
-            if options.date_range.is_some() && batch.num_rows() > 0 {
-                let ns = frame::index_ns(batch.column(0).as_ref())?;
-                let a = ns.partition_point(|v| *v < date_lo);
-                let b = ns.partition_point(|v| *v <= date_hi);
-                batch = batch.slice(a, b.max(a) - a);
-                offset += a as u64;
-            }
+        for (i, batch) in batches.into_iter().enumerate() {
+            let (batch, row) = plan.trim(i, batch)?;
             if batch.num_rows() > 0 {
-                first_row.get_or_insert(start + offset);
-                out.push(frame::with_schema(&batch, &out_schema)?);
+                first_row.get_or_insert(row);
+                out.push(batch);
             }
         }
         Ok(ReadResult {
-            version,
-            schema: out_schema,
+            first_row: first_row.unwrap_or(plan.rows.0),
+            version: plan.version,
+            schema: plan.schema,
             batches: out,
-            first_row: first_row.unwrap_or(row_lo),
             view_ranges,
+        })
+    }
+
+    /// Stream a read one row slice at a time, prefetching the next few. Takes the same
+    /// options as [`Library::read`]; `allow_views` is ignored (batches are always owned).
+    pub async fn scan(&self, symbol: &str, options: ReadOptions) -> Result<Scan> {
+        Ok(Scan {
+            library: self.clone(),
+            plan: Arc::new(self.plan(symbol, &options).await?),
+            next: 0,
+            pending: VecDeque::new(),
         })
     }
 

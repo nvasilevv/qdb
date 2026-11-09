@@ -1563,3 +1563,41 @@ async fn view_reads_use_a_single_transaction() {
         "copying reads may batch (and release) as they go"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scan_streams_the_same_rows_as_read() {
+    for (name, backend) in backends() {
+        let lib = library(&backend.arctic, small_options()).await;
+        lib.write("sym", ts_frame(0, 20, 0), ts_options())
+            .await
+            .unwrap();
+        for options in [
+            ReadOptions::default(),
+            ReadOptions {
+                columns: Some(vec!["c".into()]),
+                date_range: Some((2 * DAY + 1, 14 * DAY)),
+                row_range: Some(RowRange::Head(12)),
+                ..Default::default()
+            },
+            // Selects slices but no rows: the scan skips the empty batches.
+            ReadOptions {
+                date_range: Some((DAY + 1, DAY + 2)),
+                ..Default::default()
+            },
+        ] {
+            let read = lib.read("sym", options.clone()).await.unwrap();
+            let mut scan = lib.scan("sym", options).await.unwrap();
+            assert_eq!(scan.version().version, read.version.version);
+            assert_eq!(scan.schema(), &read.schema, "{name}");
+            let mut batches = Vec::new();
+            while let Some(batch) = scan.next_batch().await.unwrap() {
+                assert!(batch.num_rows() > 0 && batch.num_rows() <= 3, "{name}");
+                assert_eq!(batch.schema(), read.schema, "{name}");
+                batches.push(batch);
+            }
+            assert_eq!(column_ts(&batches), column_ts(&read.batches), "{name}");
+            let last = read.schema.fields().last().unwrap().name();
+            assert_eq!(column_i64(&batches, last), column_i64(&read.batches, last));
+        }
+    }
+}
