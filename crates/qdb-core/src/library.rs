@@ -61,7 +61,7 @@ pub enum RowRange {
 }
 
 impl RowRange {
-    fn resolve(self, total: u64) -> (u64, u64) {
+    pub(crate) fn resolve(self, total: u64) -> (u64, u64) {
         let total_i = i64::try_from(total).unwrap_or(i64::MAX);
         let clamp = |v: i64| -> u64 {
             let v = if v < 0 { total_i.saturating_add(v) } else { v };
@@ -180,6 +180,21 @@ pub struct SnapshotInfo {
     pub created_ns: i64,
     pub metadata: Option<Vec<u8>>,
     pub symbols: Vec<(String, u64)>,
+}
+
+/// A resolved read: the version, its index, and which row slices and rows to return.
+pub(crate) struct ReadPlan {
+    pub version: VersionRecord,
+    pub index: IndexRecord,
+    pub schema: SchemaRef,
+    /// Schema positions to read; the index column first when there is one.
+    pub fields: Vec<usize>,
+    /// Positions in `row_slices(&index)` that overlap the requested rows.
+    pub selected: Vec<usize>,
+    pub row_lo: u64,
+    pub row_hi: u64,
+    pub date_range: Option<(i64, i64)>,
+    pub out_schema: SchemaRef,
 }
 
 /// A namespace of versioned symbols.
@@ -388,7 +403,7 @@ impl Library {
         Ok(None)
     }
 
-    async fn resolve(&self, symbol: &str, as_of: &AsOf) -> Result<VersionRecord> {
+    pub(crate) async fn resolve(&self, symbol: &str, as_of: &AsOf) -> Result<VersionRecord> {
         let not_found = || QdbError::VersionNotFound {
             symbol: symbol.to_string(),
             as_of: as_of.to_string(),
@@ -419,7 +434,7 @@ impl Library {
         }
     }
 
-    async fn load_index(&self, key: &str) -> Result<(IndexRecord, SchemaRef)> {
+    pub(crate) async fn load_index(&self, key: &str) -> Result<(IndexRecord, SchemaRef)> {
         let index: IndexRecord = self
             .get_json(key)
             .await?
@@ -1210,8 +1225,35 @@ impl Library {
     }
 
     pub async fn read(&self, symbol: &str, options: ReadOptions) -> Result<ReadResult> {
+        let plan = self.plan_read(symbol, &options).await?;
+        let all: Vec<usize> = (0..plan.selected.len()).collect();
+        let (batches, first_row, view_ranges) =
+            self.fetch_planned(&plan, &all, options.allow_views).await?;
+        Ok(ReadResult {
+            first_row: first_row.unwrap_or(plan.row_lo),
+            version: plan.version,
+            schema: plan.out_schema,
+            batches,
+            view_ranges,
+        })
+    }
+
+    /// Resolve the version and work out which row slices and rows a read covers.
+    pub(crate) async fn plan_read(&self, symbol: &str, options: &ReadOptions) -> Result<ReadPlan> {
         let version = self.resolve(symbol, &options.as_of).await?;
         let (index, schema) = self.load_index(&version.index_key).await?;
+        self.make_plan(symbol, version, index, schema, options)
+    }
+
+    /// [`Self::plan_read`] for a version already resolved (`options.as_of` is ignored).
+    pub(crate) fn make_plan(
+        &self,
+        symbol: &str,
+        version: VersionRecord,
+        index: IndexRecord,
+        schema: SchemaRef,
+        options: &ReadOptions,
+    ) -> Result<ReadPlan> {
         let has_index = index.index_column.is_some();
 
         let fields: Vec<usize> = match &options.columns {
@@ -1239,20 +1281,18 @@ impl Library {
             .map_or((0, index.num_rows), |r| r.resolve(index.num_rows));
         let (date_lo, date_hi) = options.date_range.unwrap_or((i64::MIN, i64::MAX));
 
-        let selected: Vec<&[SegmentEntry]> = row_slices(&index)
+        let selected: Vec<usize> = row_slices(&index)
             .into_iter()
-            .filter(|slice| {
+            .enumerate()
+            .filter(|(_, slice)| {
                 let s = &slice[0];
                 s.row_end > row_lo
                     && s.row_start < row_hi
                     && s.index_end.is_none_or(|e| e >= date_lo)
                     && s.index_start.is_none_or(|b| b <= date_hi)
             })
+            .map(|(i, _)| i)
             .collect();
-
-        let (batches, view_ranges) = self
-            .fetch_slices(&index, &schema, &selected, &fields, options.allow_views)
-            .await?;
 
         let out_schema = Arc::new(Schema::new_with_metadata(
             fields
@@ -1261,15 +1301,45 @@ impl Library {
                 .collect::<Vec<_>>(),
             schema.metadata().clone(),
         ));
+        Ok(ReadPlan {
+            version,
+            index,
+            schema,
+            fields,
+            selected,
+            row_lo,
+            row_hi,
+            date_range: options.date_range,
+            out_schema,
+        })
+    }
+
+    /// Fetch the planned row slices at positions `which` of `plan.selected`, trimmed to the
+    /// planned rows. Returns the non-empty batches, the absolute position of the first
+    /// returned row, and the storage ranges the batches may view.
+    pub(crate) async fn fetch_planned(
+        &self,
+        plan: &ReadPlan,
+        which: &[usize],
+        views: bool,
+    ) -> Result<(Vec<RecordBatch>, Option<u64>, Vec<std::ops::Range<usize>>)> {
+        let slices = row_slices(&plan.index);
+        let selected: Vec<&[SegmentEntry]> =
+            which.iter().map(|&w| slices[plan.selected[w]]).collect();
+        let (batches, view_ranges) = self
+            .fetch_slices(&plan.index, &plan.schema, &selected, &plan.fields, views)
+            .await?;
+
+        let (date_lo, date_hi) = plan.date_range.unwrap_or((i64::MIN, i64::MAX));
         let mut out = Vec::with_capacity(batches.len());
         let mut first_row = None;
         for (slice, batch) in selected.iter().zip(batches) {
             let start = slice[0].row_start;
-            let lo = row_lo.max(start) - start;
-            let hi = row_hi.min(slice[0].row_end) - start;
+            let lo = plan.row_lo.max(start) - start;
+            let hi = plan.row_hi.min(slice[0].row_end) - start;
             let mut batch = batch.slice(lo as usize, (hi - lo) as usize);
             let mut offset = lo;
-            if options.date_range.is_some() && batch.num_rows() > 0 {
+            if plan.date_range.is_some() && batch.num_rows() > 0 {
                 let ns = frame::index_ns(batch.column(0).as_ref())?;
                 let a = ns.partition_point(|v| *v < date_lo);
                 let b = ns.partition_point(|v| *v <= date_hi);
@@ -1278,16 +1348,10 @@ impl Library {
             }
             if batch.num_rows() > 0 {
                 first_row.get_or_insert(start + offset);
-                out.push(frame::with_schema(&batch, &out_schema)?);
+                out.push(frame::with_schema(&batch, &plan.out_schema)?);
             }
         }
-        Ok(ReadResult {
-            version,
-            schema: out_schema,
-            batches: out,
-            first_row: first_row.unwrap_or(row_lo),
-            view_ranges,
-        })
+        Ok((out, first_row, view_ranges))
     }
 
     pub async fn read_metadata(&self, symbol: &str, as_of: &AsOf) -> Result<VersionRecord> {

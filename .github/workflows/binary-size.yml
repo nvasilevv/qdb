@@ -1,0 +1,134 @@
+name: Binary size
+
+# Measures the release extension (wheel, .so, stripped .so), clean build time and peak
+# compiler memory for several build profiles. Used to size the query engine options
+# (docs/QUERY_ENGINE_LEAN.md). Builds run without a cache so times are comparable.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["spike/**"]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - ".github/workflows/binary-size.yml"
+
+concurrency:
+  group: binary-size-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  measure:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Baseline: the default branch, without a query engine.
+          - { name: main, ref: main, profile: thin, sql: false }
+          - { name: lean, profile: thin, sql: false }
+          - { name: lean fat-lto, profile: fat, sql: false }
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m pip install "maturin>=1.16,<2"
+
+      - name: Select build profile
+        env:
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          mkdir -p .cargo
+          case "$PROFILE" in
+            thin)
+              # The repository's release profile (thin LTO, 4 codegen units).
+              ;;
+            fat|small)
+              printf '[profile.release]\nlto = "fat"\ncodegen-units = 1\n' >> .cargo/config.toml
+              ;;
+          esac
+          if [ "$PROFILE" = small ]; then
+            # Optimise DataFusion for size, keep QDB, Arrow and the rest at opt-level 3.
+            grep -oP '^name = "\Kdatafusion[a-z0-9-]*' Cargo.lock | sort -u | while read -r pkg; do
+              printf '[profile.release.package.%s]\nopt-level = "s"\n' "$pkg" >> .cargo/config.toml
+            done
+          fi
+          cat .cargo/config.toml 2>/dev/null || true
+
+      - name: Build
+        env:
+          SQL: ${{ matrix.sql }}
+        run: |
+          features=()
+          if [ "$SQL" = true ]; then features=(--features sql); fi
+          /usr/bin/time -v -o time.txt maturin build --release --out dist "${features[@]}"
+
+      - name: Measure
+        env:
+          NAME: ${{ matrix.name }}
+        run: |
+          wheel=$(ls dist/*.whl)
+          unzip -q -o "$wheel" 'qdb/_qdb.abi3.so' -d so
+          strip -o stripped.so so/qdb/_qdb.abi3.so
+          python - "$wheel" <<'EOF'
+          import json, os, re, sys
+          time = open("time.txt").read()
+          wall = re.search(r"Elapsed \(wall clock\) time.*: (.+)", time).group(1)
+          parts = [float(p) for p in wall.split(":")]
+          seconds = sum(p * 60 ** i for i, p in enumerate(reversed(parts)))
+          rss_kb = int(re.search(r"Maximum resident set size \(kbytes\): (\d+)", time).group(1))
+          row = {
+              "name": os.environ["NAME"],
+              "wheel": os.path.getsize(sys.argv[1]),
+              "so": os.path.getsize("so/qdb/_qdb.abi3.so"),
+              "stripped": os.path.getsize("stripped.so"),
+              "seconds": round(seconds),
+              "peak_rss_mb": rss_kb // 1024,
+          }
+          print(json.dumps(row, indent=2))
+          json.dump(row, open("size.json", "w"))
+          EOF
+          echo "SLUG=$(echo "$NAME" | tr -c 'a-zA-Z0-9\n' '-')" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: size-${{ env.SLUG }}
+          path: size.json
+
+  report:
+    needs: measure
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: size-*
+      - name: Summarise
+        run: |
+          python - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import glob, json
+          rows = [json.load(open(p)) for p in sorted(glob.glob("size-*/size.json"))]
+          order = ["main", "lean", "lean fat-lto"]
+          rows.sort(key=lambda r: order.index(r["name"]) if r["name"] in order else 99)
+          mb = lambda b: f"{b / 1e6:.1f} MB"
+          print("| Build | Wheel | .so | .so stripped | Clean build | Peak rustc RSS |")
+          print("|---|---|---|---|---|---|")
+          for r in rows:
+              m, s = divmod(r["seconds"], 60)
+              print(f"| {r['name']} | {mb(r['wheel'])} | {mb(r['so'])} | {mb(r['stripped'])} "
+                    f"| {m}m {s:02d}s | {r['peak_rss_mb']} MB |")
+          EOF
+          cat "$GITHUB_STEP_SUMMARY"

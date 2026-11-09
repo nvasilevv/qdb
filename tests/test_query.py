@@ -1,0 +1,263 @@
+"""QueryBuilder results checked against the same operations in pandas."""
+
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pytest
+
+from qdb import QueryBuilder, where
+from qdb.exceptions import InvalidInput, SymbolNotFound
+
+N = 60
+
+
+@pytest.fixture
+def df():
+    rng = np.random.default_rng(7)
+    f = rng.normal(size=N)
+    f[[3, 17, 40]] = np.nan
+    s = rng.choice(["apple", "banana", "cherry", "date"], size=N).astype(object)
+    s[[5, 22]] = None
+    return pd.DataFrame(
+        {
+            "i": rng.integers(-50, 50, size=N),
+            "u": rng.integers(0, 10, size=N).astype("uint16"),
+            "f": f,
+            "s": s,
+            "b": rng.random(N) > 0.5,
+            "g": rng.choice(["x", "y", "z"], size=N),
+        },
+        index=pd.date_range("2024-01-01 00:07", periods=N, freq="7min", name="ts"),
+    )
+
+
+@pytest.fixture
+def lib(small_lib, df):
+    small_lib.write("ts", df)
+    small_lib.write("plain", df.reset_index(drop=True))
+    return small_lib
+
+
+def run(lib, q, symbol="ts", **kwargs):
+    return lib.read(symbol, query_builder=q, **kwargs).data
+
+
+FILTERS = [
+    (lambda q: q["i"] > 10, lambda d: d.i > 10),
+    (lambda q: q["f"] <= 0.25, lambda d: d.f <= 0.25),
+    (lambda q: q["f"] != 0.5, lambda d: d.f != 0.5),
+    (lambda q: q["u"] == 3, lambda d: d.u == 3),
+    (lambda q: 0 < q["i"], lambda d: 0 < d.i),  # noqa: SIM300 (reflected operator)
+    (lambda q: q["i"] > 2.5, lambda d: d.i > 2.5),
+    (lambda q: (q["i"] > 0) & (q["f"] > 0), lambda d: (d.i > 0) & (d.f > 0)),
+    (lambda q: (q["i"] > 30) | (q["s"] == "apple"), lambda d: (d.i > 30) | (d.s == "apple")),
+    (lambda q: (q["i"] > 0) ^ q["b"], lambda d: (d.i > 0) ^ d.b),
+    (lambda q: ~(q["s"] == "apple"), lambda d: ~(d.s == "apple")),
+    (lambda q: q["b"], lambda d: d.b),
+    (lambda q: q["s"].isin(["apple", "date"]), lambda d: d.s.isin(["apple", "date"])),
+    (lambda q: q["s"].isnotin("apple", "date"), lambda d: ~d.s.isin(["apple", "date"])),
+    (lambda q: q["u"].isin([1, 2, 300]), lambda d: d.u.isin([1, 2, 300])),
+    (lambda q: q["f"].isnull(), lambda d: d.f.isna()),
+    (lambda q: q["s"].notnull(), lambda d: d.s.notna()),
+    (lambda q: q["s"].regex_match("an"), lambda d: d.s.str.contains("an", na=False)),
+    (lambda q: q["i"] * 2 + q["u"] > 20, lambda d: d.i * 2 + d.u.astype(int) > 20),
+    (lambda q: abs(q["i"]) < 10, lambda d: d.i.abs() < 10),
+    (lambda q: -q["i"] > 10, lambda d: -d.i > 10),
+    (lambda q: q["i"] / 4 > 2, lambda d: d.i / 4 > 2),
+    (lambda q: q["u"] ** 2 > 40, lambda d: d.u.astype(int) ** 2 > 40),
+    (
+        lambda q: where(q["b"], q["i"] > 0, q["f"] > 0),
+        lambda d: np.where(d.b, d.i > 0, d.f > 0),
+    ),
+    (
+        lambda q: q["ts"] >= pd.Timestamp("2024-01-01 03:00"),
+        lambda d: d.index >= pd.Timestamp("2024-01-01 03:00"),
+    ),
+    (
+        lambda q: (q["ts"] > pd.Timestamp("2024-01-01 02:00")) & (q["i"] > 0),
+        lambda d: (d.index > pd.Timestamp("2024-01-01 02:00")) & (d.i > 0),
+    ),
+]
+
+
+@pytest.mark.parametrize("make_q, make_mask", FILTERS)
+def test_filters_match_pandas(lib, df, make_q, make_mask):
+    q = QueryBuilder()
+    q = q[make_q(q)]
+    expected = df[np.asarray(make_mask(df), dtype=bool)]
+    pd.testing.assert_frame_equal(run(lib, q), expected, check_freq=False)
+
+
+def test_filter_on_range_indexed_symbol(lib, df):
+    q = QueryBuilder()
+    q = q[q["i"] > 0]
+    got = run(lib, q, "plain")
+    expected = df.reset_index(drop=True)
+    expected = expected[expected.i > 0].reset_index(drop=True)
+    pd.testing.assert_frame_equal(got, expected)
+
+
+def test_apply_adds_and_replaces_columns(lib, df):
+    q = QueryBuilder()
+    q = q.apply("ratio", q["i"] / (q["u"] + 1))
+    q = q.apply("i", q["i"] * 10)
+    q = q.apply("pick", where(q["b"], q["i"], 0))
+    got = run(lib, q)
+    expected = df.assign(ratio=df.i / (df.u.astype(int) + 1), i=df.i * 10)
+    expected["pick"] = np.where(expected.b, expected.i, 0)
+    pd.testing.assert_frame_equal(got, expected, check_freq=False)
+
+
+def test_columns_limit_output(lib, df):
+    q = QueryBuilder()
+    q = q[q["f"] > 0].apply("double", q["i"] * 2)
+    got = run(lib, q, columns=["u"])
+    sub = df[df.f > 0]
+    expected = pd.DataFrame({"u": sub.u, "double": sub.i * 2}, index=sub.index)
+    pd.testing.assert_frame_equal(got, expected, check_freq=False)
+
+
+AGGS = ["sum", "mean", "min", "max", "count", "first", "last"]
+
+
+@pytest.mark.parametrize("column", ["i", "u", "f", "b"])
+def test_groupby_matches_pandas(lib, df, column):
+    aggs = {f"{column}_{fn}": (column, fn) for fn in AGGS}
+    q = QueryBuilder().groupby("g").agg(aggs)
+    got = run(lib, q)
+    expected = df.groupby("g").agg(**{k: (c, fn) for k, (c, fn) in aggs.items()})
+    pd.testing.assert_frame_equal(got, expected, check_dtype=False)
+
+
+def test_groupby_strings_and_missing_keys(lib, df):
+    q = QueryBuilder().groupby("s").agg({"n": ("i", "count"), "first": ("g", "first")})
+    got = run(lib, q)
+    expected = df.groupby("s").agg(n=("i", "count"), first=("g", "first"))
+    pd.testing.assert_frame_equal(got, expected, check_dtype=False)
+
+
+RESAMPLES = [
+    {"rule": "30min"},
+    {"rule": "1h", "closed": "right"},
+    {"rule": "1h", "closed": "right", "label": "right"},
+    {"rule": "45min", "offset": "10min"},
+    {"rule": "1h30min", "origin": "start"},
+    {"rule": "40min", "origin": "start_day"},
+    {"rule": "40min", "origin": "end"},
+    {"rule": "40min", "origin": "end_day"},
+    {"rule": "50min", "origin": pd.Timestamp("2023-12-31 23:55")},
+]
+
+
+@pytest.mark.parametrize("kwargs", RESAMPLES)
+def test_resample_matches_pandas(lib, df, kwargs):
+    aggs = {"i_sum": ("i", "sum"), "f_mean": ("f", "mean"), "f_last": ("f", "last")}
+    aggs |= {"s_first": ("s", "first"), "u_max": ("u", "max"), "n": ("f", "count")}
+    q = QueryBuilder().resample(**kwargs).agg(aggs)
+    got = run(lib, q)
+    grouper = df.resample(**kwargs)
+    expected = grouper.agg(**{k: (c, fn) for k, (c, fn) in aggs.items()})
+    expected = expected[grouper.size() > 0]  # QDB, like ArcticDB, drops empty buckets
+    pd.testing.assert_frame_equal(got, expected, check_dtype=False, check_freq=False)
+
+
+def test_clauses_chain_in_order(lib, df):
+    q = QueryBuilder()
+    q = q[q["f"].notnull()]
+    q = q.groupby("g").agg({"total": ("i", "sum"), "n": ("i", "count")})
+    q = q[q["n"] > 5]
+    q = q.apply("avg", q["total"] / q["n"])
+    got = run(lib, q)
+    expected = df[df.f.notna()].groupby("g").agg(total=("i", "sum"), n=("i", "count"))
+    expected = expected[expected.n > 5].assign(avg=lambda e: e.total / e.n)
+    pd.testing.assert_frame_equal(got, expected, check_dtype=False)
+
+
+@pytest.mark.parametrize(
+    "positional, select",
+    [
+        (lambda q: q.head(4), lambda d: d.head(4)),
+        (lambda q: q.head(-4), lambda d: d.head(-4)),
+        (lambda q: q.tail(3), lambda d: d.tail(3)),
+        (lambda q: q.tail(-50), lambda d: d.tail(-50)),
+        (lambda q: q.row_range((2, -3)), lambda d: d.iloc[2:-3]),
+    ],
+)
+def test_positional_clauses_before_and_after_filters(lib, df, positional, select):
+    first = positional(QueryBuilder())
+    pd.testing.assert_frame_equal(run(lib, first), select(df), check_freq=False)
+    q = QueryBuilder()
+    q = positional(q[q["i"] > 0])
+    pd.testing.assert_frame_equal(run(lib, q), select(df[df.i > 0]), check_freq=False)
+
+
+def test_date_range_from_read_and_from_the_query(lib, df):
+    window = (pd.Timestamp("2024-01-01 01:00"), pd.Timestamp("2024-01-01 03:00"))
+    q = QueryBuilder()
+    q = q[q["i"] > 0]
+    got = run(lib, q, date_range=window)
+    sub = df.loc[window[0] : window[1]]
+    pd.testing.assert_frame_equal(got, sub[sub.i > 0], check_freq=False)
+
+    q = QueryBuilder()
+    q = q[q["i"] > 0].date_range(window)
+    pd.testing.assert_frame_equal(run(lib, q), sub[sub.i > 0], check_freq=False)
+
+    q = QueryBuilder().date_range((window[1], window[0]))
+    assert run(lib, q).empty
+
+
+def test_empty_results_keep_their_schema(lib, df):
+    q = QueryBuilder()
+    q = q[q["i"] > 1000]
+    got = run(lib, q)
+    assert list(got.columns) == list(df.columns) and got.empty
+    q = QueryBuilder()
+    q = q[q["i"] > 1000].groupby("g").agg({"i": "sum"})
+    got = run(lib, q, output_format="pyarrow")
+    assert got.num_rows == 0 and got.column_names == ["g", "i"]
+
+
+def test_output_formats(lib, df):
+    q = QueryBuilder().groupby("g").agg({"i": "sum"})
+    table = run(lib, q, output_format="pyarrow")
+    assert isinstance(table, pa.Table) and table.column_names == ["g", "i"]
+    polars = pytest.importorskip("polars")
+    frame = run(lib, q, output_format="polars")
+    assert isinstance(frame, polars.DataFrame) and frame["g"].to_list() == ["x", "y", "z"]
+
+
+def test_versions(lib, df):
+    lib.write("ts", df.head(10))
+    q = QueryBuilder().groupby("g").agg({"n": ("i", "count")})
+    assert run(lib, q).n.sum() == 10
+    assert lib.read("ts", as_of=0, query_builder=q).data.n.sum() == N
+
+
+def test_invalid_queries(lib):
+    with pytest.raises(InvalidInput, match="right after groupby"):
+        QueryBuilder().agg({"i": "sum"})
+    with pytest.raises(InvalidInput, match="followed by agg"):
+        run(lib, QueryBuilder().groupby("g"))
+    with pytest.raises(InvalidInput, match="not supported"):
+        QueryBuilder().resample("1M")
+    with pytest.raises(InvalidInput, match="unknown aggregation"):
+        QueryBuilder().groupby("g").agg({"i": "median"})
+    with pytest.raises(InvalidInput, match="not supported for column 's'"):
+        run(lib, QueryBuilder().groupby("g").agg({"s": "sum"}))
+    q = QueryBuilder()
+    with pytest.raises(InvalidInput, match="does not exist"):
+        run(lib, q[q["nope"] > 1])
+    with pytest.raises(InvalidInput, match="cannot combine"):
+        q = QueryBuilder()
+        run(lib, q[q["s"] > 1])
+    with pytest.raises(InvalidInput, match="timeseries index"):
+        run(lib, QueryBuilder().resample("1h").agg({"i": "sum"}), "plain")
+    with pytest.raises(InvalidInput, match="cannot be combined"):
+        q = QueryBuilder().date_range((None, None)).resample("1h", origin="start")
+        run(lib, q.agg({"i": "sum"}))
+    with pytest.raises(InvalidInput, match="instead of and"):
+        q = QueryBuilder()
+        bool(q["i"] > 1)
+    with pytest.raises(SymbolNotFound):
+        run(lib, QueryBuilder(), "missing")
