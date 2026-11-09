@@ -89,6 +89,9 @@ pub struct QueryResult {
     /// True when the result has the stored columns unchanged (only rows were removed), so
     /// the stored normalization metadata still describes it.
     pub preserves_schema: bool,
+    /// Stored position of the first row when only positional clauses selected the rows, so a
+    /// RangeIndex result can keep the labels a plain read would give.
+    pub first_row: Option<u64>,
 }
 
 fn invalid(msg: impl Into<String>) -> QdbError {
@@ -371,8 +374,8 @@ fn rowwise_parallel(
     Ok(parts.into_iter().flatten().collect())
 }
 
-/// Rows `range` of the concatenation of `batches`.
-fn take_rows(batches: Vec<RecordBatch>, range: RowRange) -> Vec<RecordBatch> {
+/// Rows `range` of the concatenation of `batches`, and the position of the first one.
+fn take_rows(batches: Vec<RecordBatch>, range: RowRange) -> (Vec<RecordBatch>, u64) {
     let total: usize = batches.iter().map(RecordBatch::num_rows).sum();
     let (lo, hi) = range.resolve(total as u64);
     let (lo, hi) = (lo as usize, hi as usize);
@@ -386,13 +389,16 @@ fn take_rows(batches: Vec<RecordBatch>, range: RowRange) -> Vec<RecordBatch> {
         }
         start = end;
     }
-    out
+    (out, lo as u64)
 }
 
 /// A result in progress: its schema (known even with no rows) and its batches.
 struct Frame {
     schema: SchemaRef,
     batches: Vec<RecordBatch>,
+    /// Stored position of the first row while the rows are still a contiguous window of the
+    /// symbol (positional clauses only), so a RangeIndex keeps the labels a plain read gives.
+    first_row: Option<u64>,
 }
 
 enum Sink {
@@ -464,6 +470,7 @@ impl Sink {
                 Frame {
                     schema: batch.schema(),
                     batches: vec![batch],
+                    first_row: None,
                 }
             }
         })
@@ -553,7 +560,11 @@ fn run_clauses(
             std::mem::take(&mut frame.batches)
         };
         match clause {
-            Clause::Rows(r) => frame.batches = take_rows(input, *r),
+            Clause::Rows(r) => {
+                let (rows, lo) = take_rows(input, *r);
+                frame.batches = rows;
+                frame.first_row = frame.first_row.map(|f| f + lo);
+            }
             Clause::GroupBy(..) | Clause::Resample(..) => {
                 // An anchored resample here sees narrowed (or aggregated) rows: anchor on them.
                 let local;
@@ -575,6 +586,9 @@ fn run_clauses(
                 index = new_index;
             }
             _ => {
+                if !matches!(clause, Clause::Project(..)) {
+                    frame.first_row = None; // filters renumber, as in ArcticDB
+                }
                 let out = rowwise_parallel(std::slice::from_ref(clause), index.as_deref(), input)?;
                 frame.schema = out[0].schema();
                 frame.batches = out.into_iter().filter(|b| b.num_rows() > 0).collect();
@@ -711,6 +725,7 @@ impl Library {
                 let frame = Frame {
                     schema: plan.out_schema.clone(),
                     batches: Vec::new(),
+                    first_row: None,
                 };
                 (
                     Sink::Collect {
@@ -743,8 +758,14 @@ impl Library {
 
         let positions: Vec<usize> = (0..plan.selected.len()).collect();
         let chunks: Vec<&[usize]> = positions.chunks(CHUNK_SLICES).collect();
+        // Where the first returned row sits in the symbol (kept only while no filter runs).
+        let mut first_row = None;
         let mut pending = match chunks.first() {
-            Some(c) => Some(self.fetch_planned(&plan, c, false).await?.0),
+            Some(c) => {
+                let (batches, first, _) = self.fetch_planned(&plan, c, false).await?;
+                first_row = first;
+                Some(batches)
+            }
             None => None,
         };
         let mut step = 0;
@@ -765,7 +786,10 @@ impl Library {
             if sink.satisfied() {
                 break;
             }
-            pending = next.transpose()?.map(|(b, _, _)| b);
+            pending = next.transpose()?.map(|(b, first, _)| {
+                first_row = first_row.or(first);
+                b
+            });
             step += 1;
         }
 
@@ -781,8 +805,18 @@ impl Library {
                 _ => None,
             })
             .collect();
+        // Collected rows that no filter touched are a contiguous window of the symbol.
+        let window = matches!(sink, Sink::Collect { .. })
+            && !prefix
+                .iter()
+                .any(|c| matches!(c, Clause::Filter(_) | Clause::DateRange(..)));
+        let window_start = first_row.unwrap_or(plan.row_lo);
         let (frame, index_out) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let (mut frame, index_out) = run_clauses(&tail, index_after, sink.finish()?, &ctx)?;
+            let mut input = sink.finish()?;
+            if window {
+                input.first_row = Some(window_start);
+            }
+            let (mut frame, index_out) = run_clauses(&tail, index_after, input, &ctx)?;
             if let Some(user) = user_columns {
                 // Output: the index, the requested columns in the caller's order (as `read`),
                 // then columns made by apply.
@@ -818,6 +852,7 @@ impl Library {
             batches: frame.batches,
             index: index_out,
             preserves_schema,
+            first_row: frame.first_row,
         })
     }
 }

@@ -292,6 +292,9 @@ struct PyQueryResult {
     index: Option<String>,
     #[pyo3(get)]
     preserves_schema: bool,
+    /// Stored position of the first row when only positional clauses selected the rows.
+    #[pyo3(get)]
+    first_row: Option<u64>,
 }
 
 #[pymethods]
@@ -590,6 +593,7 @@ impl PyLibrary {
             version: Py::new(py, PyVersionInfo::from(result.version))?,
             index: result.index,
             preserves_schema: result.preserves_schema,
+            first_row: result.first_row,
             table: Some(PyTable::try_new(result.batches, result.schema)?),
         })
     }

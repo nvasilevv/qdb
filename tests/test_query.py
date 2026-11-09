@@ -289,6 +289,63 @@ def test_then_and_prepend_compose_in_order(lib, df):
     assert other._clauses == before
 
 
+@pytest.mark.parametrize("origin", ["start_day", "end_day"])
+def test_day_origins_follow_the_narrowed_rows_across_days(small_lib, origin):
+    """7h does not divide 24h, so the day the anchor falls on changes the buckets.
+
+    The data runs from Jan 1 to Jan 3; the filter keeps rows from Jan 2 only, so both the
+    first and the last row move to a different day than the symbol's.
+    """
+    idx = pd.date_range("2024-01-01 05:10", periods=96, freq="37min", name="ts")
+    small_lib.write("days", pd.DataFrame({"v": np.arange(96, dtype="int64")}, index=idx))
+    q = QueryBuilder()
+    q = q[(q["v"] > 30) & (q["v"] < 70)].resample("7h", origin=origin).agg({"v": "sum"})
+    rows = small_lib.read("days").data
+    rows = rows[(rows.v > 30) & (rows.v < 70)]
+    assert rows.index[0].day == 2 and rows.index[-1].day == 2
+    grouper = rows.resample("7h", origin=origin)
+    expected = grouper.agg({"v": "sum"})[grouper.size() > 0]
+    pd.testing.assert_frame_equal(run(small_lib, q, "days"), expected, check_freq=False)
+
+
+@pytest.mark.parametrize(
+    "bounds, positional",
+    [
+        ({"row_range": (5, None)}, lambda q: q),
+        ({}, lambda q: q.tail(7)),
+        ({}, lambda q: q.row_range((10, 20))),
+        ({"row_range": (5, 40)}, lambda q: q.head(-3)),
+    ],
+)
+def test_positional_queries_keep_range_index_labels(lib, df, bounds, positional):
+    """Positional selections on a RangeIndex symbol label rows like a plain read."""
+    plain = df.reset_index(drop=True)
+    rows = plain.iloc[slice(*bounds.get("row_range", (None, None)))]
+    expected = positional_reference(positional, rows)
+    got = lib.read("plain", query_builder=positional(QueryBuilder()), **bounds).data
+    pd.testing.assert_frame_equal(got, expected)
+
+
+def positional_reference(positional, rows):
+    """Apply the same positional clause to a pandas frame."""
+    q = positional(QueryBuilder())
+    for clause in q._clauses:
+        if clause["type"] == "tail":
+            rows = rows.tail(clause["n"])
+        elif clause["type"] == "head":
+            rows = rows.head(clause["n"])
+        elif clause["type"] == "row_range":
+            rows = rows.iloc[clause["start"] : clause["end"]]
+    return rows
+
+
+def test_filtered_range_index_is_renumbered(lib, df):
+    """Filters renumber a RangeIndex from the start, as ArcticDB does."""
+    q = QueryBuilder()
+    got = lib.read("plain", query_builder=q[q["i"] > 0]).data
+    assert list(got.index) == list(range(len(got)))
+
+
 def test_columns_keep_the_requested_order(lib, df):
     """As a plain read, `columns` come back in the order asked for."""
     q = QueryBuilder()

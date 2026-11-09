@@ -354,8 +354,11 @@ class Library:
         info = result.version
         table = pa.table(result.take_table())
         if result.preserves_schema:
-            # Only rows were dropped: the stored normalization still applies.
-            data = denormalize(table, info.normalization, info.index_column, 0, fmt)
+            # Only rows were dropped: the stored normalization still applies. A RangeIndex keeps
+            # the labels of a plain read for positional selections; filters renumber from the
+            # start, as ArcticDB does.
+            first_row = result.first_row or 0
+            data = denormalize(table, info.normalization, info.index_column, first_row, fmt)
         else:
             data = _query_output(table, result.index, fmt)
         return self._item(info, data)
