@@ -208,6 +208,53 @@ def test_calendar_days_in_a_time_zone(small_lib):
     pd.testing.assert_frame_equal(run(small_lib, q, "utc"), expected, check_freq=False)
 
 
+NARROWING = [
+    ("filter", lambda q: q[q["i"] > -45]),
+    ("row_range", lambda q: q.row_range((7, -5))),
+    ("date_range", lambda q: q.date_range(("2024-01-01 00:40", "2024-01-01 05:00"))),
+]
+
+
+@pytest.mark.parametrize("origin", ["start", "end", "start_day", "end_day"])
+@pytest.mark.parametrize("narrow", [n for _, n in NARROWING], ids=[k for k, _ in NARROWING])
+def test_anchored_resample_anchors_on_the_rows_it_receives(lib, df, origin, narrow):
+    """start/end origins follow the narrowed rows, as in pandas and ArcticDB."""
+    q = narrow(QueryBuilder()).resample("40min", origin=origin).agg({"i": "sum", "f": "max"})
+    got = run(lib, q)
+    rows = run(lib, narrow(QueryBuilder()))
+    grouper = rows.resample("40min", origin=origin)
+    expected = grouper.agg({"i": "sum", "f": "max"})[grouper.size() > 0]
+    pd.testing.assert_frame_equal(got, expected, check_dtype=False, check_freq=False)
+
+
+def test_local_day_origins_after_narrowing_are_rejected(small_lib):
+    """Local midnights of rows only the engine sees cannot be computed up front."""
+    idx = pd.date_range("2024-03-09 18:20", periods=60, freq="37min", tz="Asia/Kolkata", name="ts")
+    small_lib.write("tz", pd.DataFrame({"v": np.arange(60, dtype="int64")}, index=idx))
+    q = QueryBuilder()
+    q = q[q["v"] > 3].resample("3h", origin="start_day").agg({"v": "sum"})
+    with pytest.raises(InvalidInput, match="start_day"):
+        run(small_lib, q, "tz")
+    # 'start' is an instant, so the engine anchors it on the filtered rows itself.
+    q = QueryBuilder()
+    q = q[q["v"] > 3].resample("3h", origin="start").agg({"v": "sum"})
+    df = small_lib.read("tz").data
+    df = df[df.v > 3]
+    grouper = df.resample("3h", origin="start")
+    expected = grouper.agg({"v": "sum"})[grouper.size() > 0]
+    pd.testing.assert_frame_equal(run(small_lib, q, "tz"), expected, check_freq=False)
+
+
+def test_columns_keep_the_requested_order(lib, df):
+    """As a plain read, `columns` come back in the order asked for."""
+    q = QueryBuilder()
+    q = q[q["i"] > 0]
+    got = lib.read("ts", columns=["u", "i"], query_builder=q).data
+    assert list(got.columns) == ["u", "i"]
+    plain = lib.read("ts", columns=["u", "i"]).data
+    pd.testing.assert_frame_equal(got, plain[plain.i > 0], check_freq=False)
+
+
 def test_read_bounds_apply_in_the_same_order_as_read(lib, df):
     bounds = {
         "date_range": (pd.Timestamp("2024-01-01 01:00"), None),
@@ -313,9 +360,6 @@ def test_invalid_queries(lib):
         run(lib, q[q["s"] > 1])
     with pytest.raises(InvalidInput, match="timeseries index"):
         run(lib, QueryBuilder().resample("1h").agg({"i": "sum"}), "plain")
-    with pytest.raises(InvalidInput, match="cannot be combined"):
-        q = QueryBuilder().date_range((None, None)).resample("1h", origin="start")
-        run(lib, q.agg({"i": "sum"}))
     with pytest.raises(InvalidInput, match="instead of and"):
         q = QueryBuilder()
         bool(q["i"] > 1)

@@ -472,8 +472,32 @@ impl Sink {
 
 /// Context the clauses need beyond the data.
 struct Ctx {
-    /// The symbol's first and last index values, for resample origins.
+    /// The symbol's first and last index values: the resample anchors for `start`, `end`,
+    /// `start_day` and `end_day` when the whole symbol reaches the resample.
     span: Option<(i64, i64)>,
+}
+
+impl Resample {
+    /// Whether the buckets depend on the input's first or last index value.
+    fn anchored(&self) -> bool {
+        matches!(
+            self.origin,
+            Origin::Start | Origin::End | Origin::StartDay | Origin::EndDay
+        )
+    }
+}
+
+/// First and last index values (ns) of in-order batches, the anchors pandas and ArcticDB use
+/// for the rows that actually reach a resample.
+fn data_span(batches: &[RecordBatch], index: &str) -> Result<Option<(i64, i64)>> {
+    let mut rows = batches.iter().filter(|b| b.num_rows() > 0);
+    let (Some(first), Some(last)) = (rows.next(), batches.iter().rfind(|b| b.num_rows() > 0))
+    else {
+        return Ok(None);
+    };
+    let head = frame::index_ns(column(first, index)?.slice(0, 1).as_ref())?;
+    let tail = frame::index_ns(column(last, index)?.slice(last.num_rows() - 1, 1).as_ref())?;
+    Ok(Some((head[0], tail[0])))
 }
 
 /// The aggregator for a group-by or resample clause, and the output's index column.
@@ -531,6 +555,17 @@ fn run_clauses(
         match clause {
             Clause::Rows(r) => frame.batches = take_rows(input, *r),
             Clause::GroupBy(..) | Clause::Resample(..) => {
+                // An anchored resample here sees narrowed (or aggregated) rows: anchor on them.
+                let local;
+                let ctx = match (clause, index.as_deref()) {
+                    (Clause::Resample(r, _), Some(ix)) if r.anchored() => {
+                        local = Ctx {
+                            span: data_span(&input, ix)?,
+                        };
+                        &local
+                    }
+                    _ => ctx,
+                };
                 let (a, new_index) = aggregator(clause, index.as_deref(), ctx)?;
                 let mut sink = Sink::Agg(a, None);
                 // Seed with an empty batch so an empty input still yields the right schema.
@@ -580,15 +615,20 @@ impl Library {
                 "column '{bad}' does not exist in '{symbol}'"
             )));
         }
-        let has_date = clauses.iter().any(|c| matches!(c, Clause::DateRange(..)));
-        let anchored = clauses.iter().any(|c| {
-            matches!(c, Clause::Resample(r, _) if !matches!(r.origin, Origin::Epoch | Origin::At(_)))
+        // A resample anchored on the first/last row needs those rows: if anything before it can
+        // drop rows, it runs on the collected input instead of streaming (see `run_clauses`).
+        let first_agg_at = clauses
+            .iter()
+            .position(|c| matches!(c, Clause::GroupBy(..) | Clause::Resample(..)));
+        let anchor_on_data = first_agg_at.is_some_and(|i| {
+            matches!(&clauses[i], Clause::Resample(r, _) if r.anchored())
+                && clauses[..i].iter().any(|c| {
+                    matches!(
+                        c,
+                        Clause::Filter(_) | Clause::Rows(_) | Clause::DateRange(..)
+                    )
+                })
         });
-        if has_date && anchored {
-            return Err(invalid(
-                "resample origins start, end, start_day and end_day cannot be combined with date_range",
-            ));
-        }
 
         // Push leading clauses into the read.
         let mut remaining: Vec<Clause> = Vec::with_capacity(clauses.len());
@@ -659,7 +699,7 @@ impl Library {
         let prefix: Arc<Vec<Clause>> = Arc::new(remaining[..n_prefix].to_vec());
         let after = &remaining[n_prefix..];
         let (sink, tail) = match after.first() {
-            Some(c @ (Clause::GroupBy(..) | Clause::Resample(..))) => {
+            Some(c @ (Clause::GroupBy(..) | Clause::Resample(..))) if !anchor_on_data => {
                 let (a, new_index) = aggregator(c, index.as_deref(), &ctx)?;
                 (Sink::Agg(a, new_index), &after[1..])
             }
@@ -744,18 +784,16 @@ impl Library {
         let (frame, index_out) = tokio::task::spawn_blocking(move || -> Result<_> {
             let (mut frame, index_out) = run_clauses(&tail, index_after, sink.finish()?, &ctx)?;
             if let Some(user) = user_columns {
-                // Output: the index, the requested columns, then columns made by apply.
-                let keep: Vec<usize> = frame
-                    .schema
-                    .fields()
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, f)| {
-                        let n = f.name();
-                        Some(n) == index_out.as_ref() || user.contains(n) || created.contains(n)
-                    })
-                    .map(|(i, _)| i)
-                    .collect();
+                // Output: the index, the requested columns in the caller's order (as `read`),
+                // then columns made by apply.
+                let mut keep: Vec<usize> = Vec::new();
+                for name in index_out.iter().chain(&user).chain(&created) {
+                    if let Ok(i) = frame.schema.index_of(name)
+                        && !keep.contains(&i)
+                    {
+                        keep.push(i);
+                    }
+                }
                 frame.schema = Arc::new(frame.schema.project(&keep)?);
                 frame.batches = frame
                     .batches

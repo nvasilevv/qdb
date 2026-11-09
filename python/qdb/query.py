@@ -27,7 +27,7 @@ _AGGREGATIONS = ("sum", "mean", "min", "max", "count", "first", "last")
 _ORIGINS = ("epoch", "start", "end", "start_day", "end_day")
 _DAY_NS = 86_400_000_000_000
 _UTC_NAMES = {"UTC", "Etc/UTC", "utc", "Z", "+00:00"}
-_ANCHORED = "resample origins start, end, start_day and end_day cannot be combined with date_range"
+_NARROWING = ("filter", "head", "tail", "row_range", "date_range")
 
 
 def _ns(value: Any) -> int:
@@ -412,14 +412,15 @@ def _anchor_resamples(
     pandas anchors them in the index's local time: ``origin="epoch"`` is local 1970-01-01
     00:00 and ``start_day``/``end_day`` are local midnights. The engine buckets UTC
     nanoseconds, so those origins are rewritten as the UTC instants pandas uses (``span`` is
-    the symbol's first and last index value). Calendar days follow DST, which fixed-length
-    buckets cannot, so they are rejected outside UTC.
+    the symbol's first and last index value). ``start_day``/``end_day`` after a clause that can
+    drop rows would need the local midnight of rows only the engine sees, so they are
+    rejected; calendar days follow DST, which fixed-length buckets cannot, so they are
+    rejected outside UTC.
     """
     if tz is None or str(tz) in _UTC_NAMES:
         return clauses
-    has_date = any(c["type"] == "date_range" for c in clauses)
     out = []
-    for clause in clauses:
+    for position, clause in enumerate(clauses):
         if clause["type"] != "resample":
             out.append(clause)
             continue
@@ -433,8 +434,11 @@ def _anchor_resamples(
         if origin == "epoch":
             clause["origin"] = {"ts": _ns(pd.Timestamp("1970-01-01", tz=tz))}
         elif origin in ("start_day", "end_day"):
-            if has_date:
-                raise InvalidInput(_ANCHORED)
+            if any(c["type"] in _NARROWING for c in clauses[:position]):
+                raise InvalidInput(
+                    f"origin {origin!r} after a filter, row or date range is not supported on an "
+                    f"index in time zone {tz}; use 'start'/'end' or a timestamp origin"
+                )
             if span is not None:
                 first, last = span
                 local = first.normalize() if origin == "start_day" else last.ceil("D")

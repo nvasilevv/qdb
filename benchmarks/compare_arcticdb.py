@@ -298,11 +298,12 @@ RESAMPLE_AGGREGATIONS = (*GROUPBY_AGGREGATIONS, "first", "last")
 
 
 def sql_aggregate(fn: str, column: str) -> str:
-    """DuckDB spelling of a QueryBuilder aggregation; first/last follow index order."""
+    """DuckDB spelling of a QueryBuilder aggregation; first/last follow index order and skip
+    missing values, as QDB's and ArcticDB's do (DuckDB's own first/last keep NULLs)."""
     if fn == "mean":
         return f"avg({column})"
     if fn in ("first", "last"):
-        return f"{fn}({column} ORDER BY ts)"
+        return f"{fn}({column} ORDER BY ts) FILTER (WHERE {column} IS NOT NULL)"
     return f"{fn}({column})"
 
 

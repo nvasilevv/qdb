@@ -431,12 +431,16 @@ impl Acc {
             Acc::F(a) => a.update(gids, cast(col, &DataType::Float64)?.as_primitive(), groups),
             Acc::Str { first, vals } => {
                 vals.resize(groups, None);
-                let strings = cast(col, &DataType::LargeUtf8)?;
-                for (&g, s) in gids.iter().zip(strings.as_string::<i64>().iter()) {
+                // Read the strings in place; `last` reuses the slot's buffer.
+                for (&g, s) in gids.iter().zip(super::expr::strings(col.as_ref())?) {
                     if let (true, Some(s)) = (g != NO_GROUP, s) {
-                        let slot = &mut vals[g as usize];
-                        if !*first || slot.is_none() {
-                            *slot = Some(s.to_string());
+                        match &mut vals[g as usize] {
+                            Some(v) if !*first => {
+                                v.clear();
+                                v.push_str(s);
+                            }
+                            slot @ None => *slot = Some(s.to_string()),
+                            Some(_) => {}
                         }
                     }
                 }
