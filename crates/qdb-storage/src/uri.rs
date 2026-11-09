@@ -6,11 +6,15 @@
 //! | `lmdb://<path>[?map_size=10GB]` | LMDB environment in a local directory |
 //! | `file://<path>` | one file per object in a local directory |
 //! | `s3://<bucket>[/<prefix>][?region=..&endpoint=..&access_key_id=..&secret_access_key=..&allow_http=true]` | Amazon S3 or compatible |
+//! | `r2://<bucket>[/<prefix>][?account_id=..&access_key_id=..&secret_access_key=..&jurisdiction=eu]` | Cloudflare R2 |
 //! | `azure://<container>[/<prefix>][?account=..&access_key=..]` | Azure Blob Storage |
 //! | `gs://<bucket>[/<prefix>][?service_account=<path>]` | Google Cloud Storage |
 //!
 //! Cloud backends also read the standard environment variables of each provider
-//! (`AWS_*`, `AZURE_*`, `GOOGLE_*`), so credentials can stay out of the URI.
+//! (`AWS_*`, `AZURE_*`, `GOOGLE_*`), so credentials can stay out of the URI. R2 reads
+//! `R2_ACCOUNT_ID` (or `CLOUDFLARE_ACCOUNT_ID`), `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY`
+//! (falling back to `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`), `R2_JURISDICTION` and
+//! `R2_ENDPOINT`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -63,6 +67,10 @@ impl ParsedUri {
         self.params.get(key).map(String::as_str)
     }
 
+    #[cfg_attr(
+        not(any(feature = "s3", feature = "azure", feature = "gcp")),
+        allow(dead_code)
+    )]
     fn bool_param(&self, key: &str) -> Result<Option<bool>> {
         self.param(key)
             .map(|v| match v.to_ascii_lowercase().as_str() {
@@ -76,6 +84,10 @@ impl ParsedUri {
             .transpose()
     }
 
+    #[cfg_attr(
+        not(any(feature = "s3", feature = "azure", feature = "gcp")),
+        allow(dead_code)
+    )]
     /// Split `bucket/prefix/parts` into `("bucket", Some("prefix/parts"))`.
     fn bucket_and_prefix(&self) -> Result<(String, Option<String>)> {
         let trimmed = self.location.trim_matches('/');
@@ -183,6 +195,17 @@ pub fn open_uri(uri: &ParsedUri) -> Result<Arc<dyn Storage>> {
             let store = builder.build().map_err(StorageError::backend)?;
             Ok(cloud(store, prefix, format!("s3://{bucket}")))
         }
+        #[cfg(feature = "s3")]
+        "r2" => {
+            let (bucket, prefix) = uri.bucket_and_prefix()?;
+            let env = |key: &str| std::env::var(key).ok().filter(|v| !v.is_empty());
+            let settings = R2Settings::resolve(uri, &env)?;
+            let store = settings
+                .builder(&bucket)
+                .build()
+                .map_err(StorageError::backend)?;
+            Ok(cloud(store, prefix, format!("r2://{bucket}")))
+        }
         #[cfg(feature = "azure")]
         "azure" | "az" => {
             use object_store::azure::MicrosoftAzureBuilder;
@@ -212,6 +235,102 @@ pub fn open_uri(uri: &ParsedUri) -> Result<Arc<dyn Storage>> {
             Ok(cloud(store, prefix, format!("gs://{bucket}")))
         }
         other => Err(StorageError::UnsupportedScheme(other.to_string())),
+    }
+}
+
+/// The S3-compatible endpoint of a Cloudflare account's R2 storage, optionally in a
+/// jurisdiction (`eu`, `fedramp`).
+#[cfg(feature = "s3")]
+pub(crate) fn r2_endpoint(account_id: &str, jurisdiction: Option<&str>) -> Result<String, String> {
+    let account = account_id.trim().to_ascii_lowercase();
+    if account.len() != 32 || !account.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "'{account_id}' is not a Cloudflare account id (32 hexadecimal characters)"
+        ));
+    }
+    match jurisdiction.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("") | Some("default") => {
+            Ok(format!("https://{account}.r2.cloudflarestorage.com"))
+        }
+        Some(j @ ("eu" | "fedramp")) => {
+            Ok(format!("https://{account}.{j}.r2.cloudflarestorage.com"))
+        }
+        Some(other) => Err(format!(
+            "unknown R2 jurisdiction '{other}' (expected default, eu or fedramp)"
+        )),
+    }
+}
+
+/// Connection settings for Cloudflare R2, from the URI first and the environment second.
+#[cfg(feature = "s3")]
+#[derive(Debug)]
+pub(crate) struct R2Settings {
+    pub endpoint: String,
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub session_token: Option<String>,
+    pub allow_http: bool,
+}
+
+#[cfg(feature = "s3")]
+impl R2Settings {
+    pub(crate) fn resolve(uri: &ParsedUri, env: &dyn Fn(&str) -> Option<String>) -> Result<Self> {
+        let invalid = |reason: String| StorageError::invalid_uri(&uri.raw, reason);
+        let param = |key: &str| uri.param(key).map(str::to_string);
+        let first =
+            |key: &str, vars: &[&str]| param(key).or_else(|| vars.iter().find_map(|v| env(v)));
+        let endpoint = match first("endpoint", &["R2_ENDPOINT"]) {
+            Some(endpoint) => endpoint,
+            None => {
+                let account = first("account_id", &["R2_ACCOUNT_ID", "CLOUDFLARE_ACCOUNT_ID"])
+                    .ok_or_else(|| {
+                        invalid(
+                            "R2 needs the Cloudflare account id: add ?account_id=... or set \
+                             R2_ACCOUNT_ID"
+                                .into(),
+                        )
+                    })?;
+                let jurisdiction = first("jurisdiction", &["R2_JURISDICTION"]);
+                r2_endpoint(&account, jurisdiction.as_deref()).map_err(invalid)?
+            }
+        };
+        let access_key_id = first("access_key_id", &["R2_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID"]);
+        let secret_access_key = first(
+            "secret_access_key",
+            &["R2_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY"],
+        );
+        let (Some(access_key_id), Some(secret_access_key)) = (access_key_id, secret_access_key)
+        else {
+            return Err(invalid(
+                "R2 needs an API token's access key: add ?access_key_id=...&secret_access_key=... \
+                 or set R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY"
+                    .into(),
+            ));
+        };
+        Ok(Self {
+            endpoint,
+            access_key_id,
+            secret_access_key,
+            session_token: first("session_token", &["R2_SESSION_TOKEN"]),
+            allow_http: uri.bool_param("allow_http")?.unwrap_or(false),
+        })
+    }
+
+    /// An S3 client configured for R2. Starts from an empty builder on purpose: AWS region or
+    /// endpoint settings meant for S3 must not leak into R2.
+    pub(crate) fn builder(&self, bucket: &str) -> object_store::aws::AmazonS3Builder {
+        let mut builder = object_store::aws::AmazonS3Builder::new()
+            .with_bucket_name(bucket)
+            .with_region("auto")
+            .with_endpoint(&self.endpoint)
+            .with_virtual_hosted_style_request(false)
+            .with_access_key_id(&self.access_key_id)
+            .with_secret_access_key(&self.secret_access_key)
+            .with_allow_http(self.allow_http);
+        if let Some(token) = &self.session_token {
+            builder = builder.with_token(token);
+        }
+        builder
     }
 }
 
@@ -260,5 +379,114 @@ mod tests {
             Err(StorageError::UnsupportedScheme(_))
         ));
         assert!(open("s3://?region=x").is_err());
+    }
+
+    #[cfg(feature = "s3")]
+    mod r2 {
+        use super::super::*;
+
+        const ACCOUNT: &str = "0123456789abcdef0123456789abcdef";
+
+        fn no_env(_: &str) -> Option<String> {
+            None
+        }
+
+        #[test]
+        fn endpoint_for_each_jurisdiction() {
+            assert_eq!(
+                r2_endpoint(ACCOUNT, None).unwrap(),
+                format!("https://{ACCOUNT}.r2.cloudflarestorage.com")
+            );
+            assert_eq!(
+                r2_endpoint(&ACCOUNT.to_uppercase(), Some("eu")).unwrap(),
+                format!("https://{ACCOUNT}.eu.r2.cloudflarestorage.com")
+            );
+            assert_eq!(
+                r2_endpoint(ACCOUNT, Some("fedramp")).unwrap(),
+                format!("https://{ACCOUNT}.fedramp.r2.cloudflarestorage.com")
+            );
+            assert_eq!(
+                r2_endpoint(ACCOUNT, Some("default")).unwrap(),
+                format!("https://{ACCOUNT}.r2.cloudflarestorage.com")
+            );
+            assert!(r2_endpoint(ACCOUNT, Some("mars")).is_err());
+            assert!(r2_endpoint("not-an-account", None).is_err());
+            assert!(r2_endpoint(&ACCOUNT[..31], None).is_err());
+        }
+
+        #[test]
+        fn settings_come_from_the_uri_then_the_environment() {
+            let uri = ParsedUri::parse(&format!(
+                "r2://bucket/pre?account_id={ACCOUNT}&access_key_id=AK&secret_access_key=SK&jurisdiction=eu"
+            ))
+            .unwrap();
+            let r2 = R2Settings::resolve(&uri, &no_env).unwrap();
+            assert_eq!(
+                r2.endpoint,
+                format!("https://{ACCOUNT}.eu.r2.cloudflarestorage.com")
+            );
+            assert_eq!(
+                (r2.access_key_id.as_str(), r2.secret_access_key.as_str()),
+                ("AK", "SK")
+            );
+
+            let env = |k: &str| match k {
+                "R2_ACCOUNT_ID" => Some(ACCOUNT.to_string()),
+                "R2_ACCESS_KEY_ID" => Some("EAK".to_string()),
+                "R2_SECRET_ACCESS_KEY" => Some("ESK".to_string()),
+                _ => None,
+            };
+            let r2 = R2Settings::resolve(&ParsedUri::parse("r2://bucket").unwrap(), &env).unwrap();
+            assert_eq!(
+                r2.endpoint,
+                format!("https://{ACCOUNT}.r2.cloudflarestorage.com")
+            );
+            assert_eq!(r2.access_key_id, "EAK");
+
+            // Cloudflare's own variable name and the AWS credential names also work.
+            let env = |k: &str| match k {
+                "CLOUDFLARE_ACCOUNT_ID" => Some(ACCOUNT.to_string()),
+                "AWS_ACCESS_KEY_ID" => Some("A".to_string()),
+                "AWS_SECRET_ACCESS_KEY" => Some("S".to_string()),
+                _ => None,
+            };
+            let r2 = R2Settings::resolve(&ParsedUri::parse("r2://bucket").unwrap(), &env).unwrap();
+            assert_eq!(r2.access_key_id, "A");
+
+            // An explicit endpoint (an emulator, a custom domain) needs no account id.
+            let uri = ParsedUri::parse(
+                "r2://b?endpoint=http://127.0.0.1:9000&allow_http=true&access_key_id=a&secret_access_key=s",
+            )
+            .unwrap();
+            let r2 = R2Settings::resolve(&uri, &no_env).unwrap();
+            assert_eq!(r2.endpoint, "http://127.0.0.1:9000");
+            assert!(r2.allow_http);
+        }
+
+        #[test]
+        fn missing_account_or_credentials_are_clear_errors() {
+            let err = R2Settings::resolve(
+                &ParsedUri::parse("r2://b?access_key_id=a&secret_access_key=s").unwrap(),
+                &no_env,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("R2_ACCOUNT_ID"), "{err}");
+            let err = R2Settings::resolve(
+                &ParsedUri::parse(&format!("r2://b?account_id={ACCOUNT}")).unwrap(),
+                &no_env,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("R2_ACCESS_KEY_ID"), "{err}");
+            assert!(open("r2://?account_id=x").is_err());
+        }
+
+        #[test]
+        fn opens_without_network_access() {
+            let storage = open(&format!(
+                "r2://bucket/some/prefix?account_id={ACCOUNT}&access_key_id=a&secret_access_key=s"
+            ))
+            .unwrap();
+            assert_eq!(storage.describe(), "r2://bucket/some/prefix");
+        }
     }
 }

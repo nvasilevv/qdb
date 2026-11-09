@@ -2,7 +2,7 @@
 
 ## Done in 0.1
 
-- Storage: memory, LMDB, local files, S3 (and compatible), Azure Blob, GCS.
+- Storage: memory, LMDB, local files, S3 (and compatible), Cloudflare R2, Azure Blob, GCS.
 - Versioned symbols: write, append, update, metadata, time travel (version, timestamp,
   snapshot), version deletion and pruning with garbage collection, snapshots.
 - Row slicing and column grouping; column projection, `row_range`, `head`/`tail` and

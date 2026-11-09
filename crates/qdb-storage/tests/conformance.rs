@@ -259,3 +259,32 @@ async fn lmdb_reads_during_growth_do_not_block_the_runtime() {
     writer.await.unwrap().unwrap();
     assert!(start.elapsed() < std::time::Duration::from_secs(10));
 }
+
+/// Runs against Cloudflare R2 (or an S3-compatible emulator through `endpoint=`) when
+/// `QDB_TEST_R2_URI` is set, e.g.
+/// `r2://qdb-test/run1?account_id=<id>&access_key_id=..&secret_access_key=..` or
+/// `r2://qdb-test/run1?endpoint=http://127.0.0.1:5000&allow_http=true&access_key_id=test&secret_access_key=test`.
+#[cfg(feature = "s3")]
+#[tokio::test]
+async fn r2_backend() {
+    let Ok(uri) = std::env::var("QDB_TEST_R2_URI") else {
+        eprintln!("QDB_TEST_R2_URI not set; skipping");
+        return;
+    };
+    let (location, query) = uri.split_once('?').unwrap_or((&uri, ""));
+    let unique = format!(
+        "{}/conformance-{}-{}",
+        location.trim_end_matches('/'),
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let query = if query.is_empty() {
+        String::new()
+    } else {
+        format!("?{query}")
+    };
+    check_backend(qdb_storage::open(&format!("{unique}{query}")).unwrap()).await;
+}
