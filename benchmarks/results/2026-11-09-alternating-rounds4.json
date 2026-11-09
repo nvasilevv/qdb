@@ -8,8 +8,38 @@
   "pandas": "2.3.3",
   "pyarrow": "26.0.1",
   "polars": "2.1.0",
-  "numpy": "2.5.4"
+  "numpy": "2.5.4",
+  "cpu": "AMD EPYC-Rome Processor"
  },
+ "provenance_note": "Added after the run; this file predates the harness recording provenance itself. Timing samples and extension hashes were not recorded for this run (only per-operation median and min).",
+ "command": [
+  "systemd-run",
+  "--scope",
+  "-q",
+  "-p",
+  "MemoryMax=2800M",
+  "-p",
+  "MemorySwapMax=0",
+  "python",
+  "benchmarks/compare_arcticdb.py",
+  "--rounds",
+  "4",
+  "--workdir",
+  "<scratch>",
+  "--out",
+  "alt-rounds4.json"
+ ],
+ "source": {
+  "revision": "62ef8a1315a077943efab80c4f80773df526aeb9",
+  "dirty": true,
+  "note": "run from the uncommitted working tree that was then committed as this revision; engine code is identical, benchmarks/compare_arcticdb.py differed only in how environment() reads versions"
+ },
+ "builds": {
+  "qdb": "maturin develop --profile release (abi3, CPython 3.12)",
+  "arcticdb": "arcticdb 6.28.3 wheel from PyPI"
+ },
+ "verified": false,
+ "verified_note": "Data equality (--verify) was not run in this invocation; it passes on this revision with: compare_arcticdb.py --verify --rounds 0",
  "orders": [
   [
    "qdb",

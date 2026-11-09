@@ -5,8 +5,11 @@
 Four harness rounds with the engine order alternated (QDB first in rounds 1 and 3, ArcticDB
 first in rounds 2 and 4), each engine in its own process under a 2.8 GB memory cap. Values
 are medians over the four rounds in ms; ratio = ArcticDB time ÷ QDB time (above 1 means QDB
-is faster). Raw data, with per-round numbers and the order of each round:
-`results/2026-11-09-alternating-rounds4.json`.
+is faster). Raw data, with per-round numbers, the order of each round and the run's
+provenance: `results/2026-11-09-alternating-rounds4.json`. This run predates the harness
+recording individual timing samples and extension hashes, and data equality was checked
+separately (`--verify --rounds 0`) rather than in the same invocation; later runs record
+all of these.
 
 | Group | Operation | ArcticDB | QDB | Ratio |
 |---|---|---:|---:|---:|

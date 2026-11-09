@@ -8,13 +8,18 @@ median across rounds is kept.
 
 Usage:
     python benchmarks/compare_arcticdb.py --rounds 3 --out results.json
-    python benchmarks/compare_arcticdb.py --verify      # check both engines return equal data
+    python benchmarks/compare_arcticdb.py --verify --rounds 3 --out results.json
+    python benchmarks/compare_arcticdb.py --verify --rounds 0   # only check data equality
+
+The output JSON records every timing sample, the command, the git revision, the CPU, a hash
+of each engine's native extension and whether the data equality check ran.
 """
 
 from __future__ import annotations
 
 import argparse
 import gc
+import hashlib
 import json
 import os
 import platform
@@ -154,7 +159,7 @@ def timeit(fn: Callable[[], object], reps: int, warmup: int = 1) -> dict:
         t0 = time.perf_counter()
         fn()
         times.append(time.perf_counter() - t0)
-    return {"median": statistics.median(times), "min": min(times), "reps": reps}
+    return {"median": statistics.median(times), "min": min(times), "reps": reps, "samples": times}
 
 
 def run_suite(engine: str, workdir: Path) -> dict:
@@ -345,18 +350,56 @@ def verify(workdir: Path) -> None:
 # --------------------------------------------------------------------------- main
 
 
+EXTENSION_MODULES = {"qdb": "qdb._qdb", "arcticdb": "arcticdb_ext"}
+
+
+def extension_identity(engine: str) -> dict:
+    """Path and SHA-256 of the engine's native extension, which the child has already loaded."""
+    path = Path(sys.modules[EXTENSION_MODULES[engine]].__file__)
+    return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+
+
 def child(engine: str, out: Path) -> None:
     workdir = Path(tempfile.mkdtemp(prefix=f"bench-{engine}-", dir=out.parent))
     try:
-        out.write_text(json.dumps(run_suite(engine, workdir)))
+        if engine == "verify":
+            verify(workdir)
+            return
+        results = run_suite(engine, workdir)
+        out.write_text(json.dumps({"build": extension_identity(engine), "results": results}))
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
+
+
+def git_revision() -> dict:
+    repo = Path(__file__).resolve().parent
+    try:
+        rev = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True
+        ).stdout.strip()
+        status = subprocess.run(
+            ["git", "status", "--porcelain"], cwd=repo, capture_output=True, text=True, check=True
+        ).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return {"revision": None, "dirty": None}
+    return {"revision": rev, "dirty": bool(status.strip())}
+
+
+def cpu_model() -> str:
+    try:
+        for line in Path("/proc/cpuinfo").read_text().splitlines():
+            if line.startswith("model name"):
+                return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return platform.processor() or platform.machine()
 
 
 def environment() -> dict:
     return {
         "python": platform.python_version(),
         "platform": platform.platform(),
+        "cpu": cpu_model(),
         "cpus": os.cpu_count(),
         "qdb": version("qdb"),
         "arcticdb": version("arcticdb"),
@@ -369,7 +412,7 @@ def environment() -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--child", choices=["qdb", "arcticdb"])
+    parser.add_argument("--child", choices=["qdb", "arcticdb", "verify"])
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--out", type=Path, default=Path("results.json"))
     parser.add_argument("--verify", action="store_true")
@@ -389,9 +432,15 @@ def main() -> None:
     base = Path(tempfile.mkdtemp(prefix="qdb-bench-", dir=args.workdir))
     try:
         if args.verify:
-            verify(base)
+            # In its own process, so the timed runs share the memory cap with nothing else.
+            subprocess.run(
+                [sys.executable, __file__, "--child", "verify", "--out", str(base / "verify")],
+                check=True,
+            )
+        if args.rounds == 0:
             return
         rounds: dict[str, list[dict]] = {"qdb": [], "arcticdb": []}
+        builds: dict[str, list[dict]] = {"qdb": [], "arcticdb": []}
         orders: list[list[str]] = []
         os.sync()  # every engine, including the first, starts on a settled disk
         time.sleep(SETTLE_SECONDS)
@@ -407,7 +456,9 @@ def main() -> None:
                 subprocess.run(
                     [sys.executable, __file__, "--child", engine, "--out", str(out)], check=True
                 )
-                rounds[engine].append(json.loads(out.read_text()))
+                data = json.loads(out.read_text())
+                rounds[engine].append(data["results"])
+                builds[engine].append(data["build"])
                 # Let the previous engine's file deletions and writeback finish so they do not
                 # slow down whichever engine runs next.
                 os.sync()
@@ -422,6 +473,10 @@ def main() -> None:
             json.dumps(
                 {
                     "environment": environment(),
+                    "command": [Path(sys.executable).name, *sys.argv],
+                    "source": git_revision(),
+                    "builds": builds,
+                    "verified": args.verify,
                     # Engine order of each round; rounds[engine][i] ran in round i.
                     "orders": orders,
                     "rounds": rounds,

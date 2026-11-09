@@ -89,7 +89,7 @@ cargo clippy --workspace --all-targets -- -D warnings && cargo fmt --all --check
 ruff check python tests && ruff format --check python tests
 ```
 
-Set `QDB_TEST_S3_URI` (e.g. against a local `moto_server`) to run the S3 tests too; see
+Set `QDB_TEST_S3_URI` (e.g. against a local emulator, `python ci/s3_emulator.py`) to run the S3 tests too; see
 `.github/workflows/ci.yml`.
 
 Docs: [architecture](docs/ARCHITECTURE.md), [on-disk format](docs/FORMAT.md),

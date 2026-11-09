@@ -473,10 +473,14 @@ def test_low_cardinality_strings_share_objects_with_correct_refcounts(small_lib)
 @pytest.mark.parametrize("dtype", [">f8", ">i4", "<f8"])
 def test_frames_from_non_native_byte_order_matrices(mem_lib, dtype):
     values = (np.arange(60).reshape(20, 3) * 1.5).astype(dtype)  # C-contiguous 2-D
+    if values.dtype.kind == "f":
+        values[4, 1] = np.nan
     df = pd.DataFrame(values, columns=["a", "b", "c"])
     mem_lib.write("m", df)
     out = mem_lib.read("m").data
     np.testing.assert_array_equal(out.to_numpy(), values.astype(values.dtype.newbyteorder("=")))
+    table = mem_lib.read("m", output_format="pyarrow").data
+    assert table.column("b").null_count == 0
 
 
 def test_transpose_rejects_non_native_byte_order():
