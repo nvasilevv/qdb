@@ -339,6 +339,26 @@ def positional_reference(positional, rows):
     return rows
 
 
+def test_apply_keeps_range_index_labels(small_lib, df):
+    """apply adds a column without moving rows, so RangeIndex labels match a plain read."""
+    plain = df.reset_index(drop=True)
+    plain.index = pd.RangeIndex(100, 100 + len(plain))  # a stored RangeIndex not at 0
+    small_lib.write("ri", plain)
+
+    def doubled():
+        q = QueryBuilder()
+        return q.apply("x", q["i"] * 2)
+
+    got = small_lib.read("ri", query_builder=doubled()).data
+    pd.testing.assert_frame_equal(got, plain.assign(x=plain.i * 2))
+    got = small_lib.read("ri", row_range=(5, None), query_builder=doubled()).data
+    rows = plain.iloc[5:]
+    pd.testing.assert_frame_equal(got, rows.assign(x=rows.i * 2))
+    q = doubled()
+    got = small_lib.read("ri", query_builder=q[q["i"] > 0]).data
+    assert list(got.index) == list(range(len(got)))  # a filter still renumbers
+
+
 def test_filtered_range_index_is_renumbered(lib, df):
     """Filters renumber a RangeIndex from the start, as ArcticDB does."""
     q = QueryBuilder()

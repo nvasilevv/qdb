@@ -359,6 +359,10 @@ class Library:
             # start, as ArcticDB does.
             first_row = result.first_row or 0
             data = denormalize(table, info.normalization, info.index_column, first_row, fmt)
+        elif result.index is None and result.first_row is not None:
+            # apply on a symbol without a timeseries index: the rows are still a contiguous
+            # window of it, so it keeps the stored RangeIndex labels, like a plain read.
+            data = denormalize(table, info.normalization, None, result.first_row, fmt)
         else:
             data = _query_output(table, result.index, fmt)
         return self._item(info, data)
