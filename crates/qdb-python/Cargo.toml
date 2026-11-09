@@ -9,8 +9,13 @@ publish.workspace = true
 name = "_qdb"
 crate-type = ["cdylib"]
 
+[features]
+# Expose SQL queries (adds sqlparser to the extension).
+sql = ["qdb-query/sql"]
+
 [dependencies]
 qdb-core.workspace = true
+qdb-query.workspace = true
 arrow-array.workspace = true
 arrow-buffer.workspace = true
 arrow-data.workspace = true

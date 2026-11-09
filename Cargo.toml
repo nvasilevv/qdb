@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/qdb-storage", "crates/qdb-core", "crates/qdb-python"]
-default-members = ["crates/qdb-storage", "crates/qdb-core"]
+members = ["crates/qdb-storage", "crates/qdb-core", "crates/qdb-query", "crates/qdb-python"]
+default-members = ["crates/qdb-storage", "crates/qdb-core", "crates/qdb-query"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,6 +12,7 @@ repository = "https://github.com/nvasilevv/qdb"
 [workspace.dependencies]
 qdb-storage = { path = "crates/qdb-storage" }
 qdb-core = { path = "crates/qdb-core" }
+qdb-query = { path = "crates/qdb-query" }
 
 arrow-array = "60.1"
 arrow-buffer = "60.1"
@@ -23,6 +24,13 @@ arrow-select = "60.1"
 async-trait = "0.1.92"
 base64 = "0.22"
 bytes = "1.12"
+# DataFusion main (57.0.0-dev): the first line built on arrow 60. Pin a release once 57 ships.
+datafusion = { git = "https://github.com/apache/datafusion", rev = "d3ae55ecc42567e10d6ab746e7f06e12eadfe3d4", default-features = false, features = [
+    "datetime_expressions",
+    "recursive_protection",
+    "regex_expressions",
+    "string_expressions",
+] }
 futures = "0.3.34"
 heed = "0.23.1"
 lz4_flex = { version = "0.14", default-features = false }

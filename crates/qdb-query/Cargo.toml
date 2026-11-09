@@ -1,0 +1,23 @@
+[package]
+name = "qdb-query"
+description = "QDB query engine: DataFusion over versioned QDB symbols"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+# SQL front end (pulls in sqlparser). The expression front end needs none of it.
+sql = ["datafusion/sql"]
+
+[dependencies]
+qdb-core = { workspace = true, default-features = false }
+arrow-array.workspace = true
+arrow-schema.workspace = true
+async-trait.workspace = true
+datafusion.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+qdb-core.workspace = true
+tokio.workspace = true

@@ -282,6 +282,33 @@ impl PyReadResult {
     }
 }
 
+/// Result of a query: an Arrow table plus the version it ran against.
+#[pyclass(module = "qdb._qdb", name = "QueryResult")]
+struct PyQueryResult {
+    table: Option<PyTable>,
+    #[pyo3(get)]
+    version: Py<PyVersionInfo>,
+}
+
+impl PyQueryResult {
+    fn new(py: Python<'_>, result: qdb_query::QueryResult) -> PyResult<Self> {
+        Ok(Self {
+            version: Py::new(py, PyVersionInfo::from(result.version))?,
+            table: Some(PyTable::try_new(result.batches, result.schema)?),
+        })
+    }
+}
+
+#[pymethods]
+impl PyQueryResult {
+    /// Take the Arrow table (an object implementing `__arrow_c_stream__`). Can be called once.
+    fn take_table(&mut self) -> PyResult<PyTable> {
+        self.table
+            .take()
+            .ok_or_else(|| InvalidInput::new_err("the table was already taken"))
+    }
+}
+
 #[pyclass(module = "qdb._qdb", frozen, name = "Arctic")]
 struct PyArctic {
     inner: Arctic,
@@ -544,6 +571,53 @@ impl PyLibrary {
         })
     }
 
+    /// Filter and project one symbol version in the engine (query engine spike).
+    ///
+    /// `filter` is a JSON expression tree, see `qdb_query::expr`.
+    #[pyo3(signature = (symbol, filter=None, columns=None, version=None, snapshot=None, timestamp_ns=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn query(
+        &self,
+        py: Python<'_>,
+        symbol: String,
+        filter: Option<String>,
+        columns: Option<Vec<String>>,
+        version: Option<u64>,
+        snapshot: Option<String>,
+        timestamp_ns: Option<i64>,
+    ) -> PyResult<PyQueryResult> {
+        let as_of = as_of(version, snapshot, timestamp_ns)?;
+        let filter = filter
+            .map(|f| serde_json::from_str::<serde_json::Value>(&f))
+            .transpose()
+            .map_err(|e| InvalidInput::new_err(format!("filter is not valid JSON: {e}")))?;
+        let lib = self.inner.clone();
+        let result = run(py, async move {
+            qdb_query::query(&lib, &symbol, &as_of, filter.as_ref(), columns.as_deref()).await
+        })?;
+        PyQueryResult::new(py, result)
+    }
+
+    /// Run SQL against one symbol version, registered as a table named after the symbol.
+    #[cfg(feature = "sql")]
+    #[pyo3(signature = (symbol, sql, version=None, snapshot=None, timestamp_ns=None))]
+    fn sql(
+        &self,
+        py: Python<'_>,
+        symbol: String,
+        sql: String,
+        version: Option<u64>,
+        snapshot: Option<String>,
+        timestamp_ns: Option<i64>,
+    ) -> PyResult<PyQueryResult> {
+        let as_of = as_of(version, snapshot, timestamp_ns)?;
+        let lib = self.inner.clone();
+        let result = run(py, async move {
+            qdb_query::sql(&lib, &symbol, &as_of, &sql).await
+        })?;
+        PyQueryResult::new(py, result)
+    }
+
     #[pyo3(signature = (symbol, version=None, snapshot=None, timestamp_ns=None))]
     fn read_metadata(
         &self,
@@ -691,6 +765,7 @@ fn _qdb(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDescription>()?;
     m.add_class::<PySnapshotInfo>()?;
     m.add_class::<PyReadResult>()?;
+    m.add_class::<PyQueryResult>()?;
     m.add("QdbException", py.get_type::<QdbException>())?;
     m.add("LibraryNotFound", py.get_type::<LibraryNotFound>())?;
     m.add("LibraryExists", py.get_type::<LibraryExists>())?;
