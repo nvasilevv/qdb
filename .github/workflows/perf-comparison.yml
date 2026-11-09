@@ -1,0 +1,117 @@
+name: Performance comparison
+
+# Benchmarks QDB (this checkout, release build) against the latest ArcticDB and DuckDB
+# releases from PyPI and posts the results as a PR comment.
+on:
+  pull_request:
+    types: [opened, reopened]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "PR number to benchmark and comment on (default: the open PR for the selected branch)"
+        required: false
+        default: ""
+      rounds:
+        description: "Benchmark rounds (engine order rotates between rounds)"
+        required: false
+        default: "3"
+      arcticdb_version:
+        description: "ArcticDB version to compare against (default: latest release)"
+        required: false
+        default: ""
+
+concurrency:
+  group: perf-comparison-${{ github.event.pull_request.number || inputs.pr || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  compare:
+    name: QDB vs ArcticDB vs DuckDB
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ROUNDS: ${{ inputs.rounds || '3' }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha || (inputs.pr && format('refs/pull/{0}/head', inputs.pr)) || github.ref }}
+
+      - name: Find the PR to comment on
+        id: pr
+        shell: bash
+        env:
+          EVENT_PR: ${{ github.event.pull_request.number || inputs.pr }}
+        run: |
+          pr="$EVENT_PR"
+          if [ -z "$pr" ]; then
+            pr=$(gh pr list -R "$GITHUB_REPOSITORY" --head "$GITHUB_REF_NAME" --state open \
+              --json number --jq '.[0].number // empty')
+          fi
+          if [[ ! "$pr" =~ ^[0-9]*$ ]]; then
+            echo "::error::PR must be a number, got '$pr'"
+            exit 1
+          fi
+          echo "number=$pr" >> "$GITHUB_OUTPUT"
+          echo "PR: ${pr:-none (results go to the job summary only)}"
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: perf-release
+
+      - name: Install QDB (release build), ArcticDB and DuckDB
+        shell: bash
+        env:
+          ARCTICDB_VERSION: ${{ inputs.arcticdb_version }}
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install . polars duckdb "arcticdb${ARCTICDB_VERSION:+==$ARCTICDB_VERSION}"
+          python -m pip list
+
+      - name: Run benchmarks
+        run: >-
+          python benchmarks/compare_arcticdb.py
+          --verify
+          --rounds "$ROUNDS"
+          --engines qdb,arcticdb,duckdb
+          --workdir "$RUNNER_TEMP"
+          --out results.json
+
+      - name: Render report
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python benchmarks/render_comparison.py results.json --run-url "$RUN_URL" > report.md
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: perf-comparison
+          path: |
+            results.json
+            report.md
+          if-no-files-found: ignore
+
+      - name: Comment on the PR
+        if: steps.pr.outputs.number != ''
+        env:
+          PR: ${{ steps.pr.outputs.number }}
+        run: gh pr comment "$PR" -R "$GITHUB_REPOSITORY" --body-file report.md
+
+      - name: Report failure on the PR
+        if: failure() && steps.pr.outputs.number != ''
+        env:
+          PR: ${{ steps.pr.outputs.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh pr comment "$PR" -R "$GITHUB_REPOSITORY" \
+            --body "<!-- qdb-perf-comparison --> ⚠️ Performance comparison failed (a data equality check or a benchmark errored): $RUN_URL"
