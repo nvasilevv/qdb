@@ -18,6 +18,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 from pandas.tseries.frequencies import to_offset
 from pandas.tseries.offsets import Day, Tick
 
@@ -403,6 +404,10 @@ def _wire(clauses: list[dict[str, Any]]) -> str:
     return json.dumps({"clauses": public}, allow_nan=False)
 
 
+# Aggregations whose output has the input column's type (the engine casts back).
+_SAME_TYPE_AGGREGATIONS = ("first", "last", "min", "max", "mean")
+
+
 def _anchor_resamples(
     clauses: list[dict[str, Any]],
     schema: Any,
@@ -415,54 +420,70 @@ def _anchor_resamples(
     00:00 and ``start_day``/``end_day`` are local midnights. The engine buckets UTC
     nanoseconds, so those origins are rewritten as the UTC instants pandas uses.
 
-    Each resample is checked against its *current* index: the stored index (``index``, typed
-    in ``schema``, spanning ``span``), or the key of a preceding group-by. Calendar days follow
+    Each resample is checked against the type of its *current* index, tracked through the
+    clauses: stored columns have their stored types (``schema``), ``apply`` outputs are
+    unknown (rejected as a resample index), and after a group-by or resample the key keeps
+    its type while first/last/min/max/mean outputs take their input's. Calendar days follow
     DST, which fixed-length buckets cannot, so they are rejected outside UTC;
     ``start_day``/``end_day`` after a clause that changes the rows would need local midnights
-    of rows only the engine sees, so they are rejected too.
+    of rows only the engine sees (``span`` is the stored index's), so they are rejected too.
     """
+    types: dict[str, Any] = {field.name: field.type for field in schema}
     current = index
-    created: set[str] = set()
     out = []
     for position, clause in enumerate(clauses):
         kind = clause["type"]
         if kind == "apply":
-            created.add(clause["name"])
-        if kind == "groupby":
-            current = clause["column"]
-        if kind != "resample" or current is None:
-            out.append(clause)  # without an index the engine rejects the resample
-            continue
-        if current in created or current not in schema.names:
-            raise InvalidInput(
-                f"cannot resample on '{current}': it is made by apply, so its time zone is "
-                "not known before the query runs"
-            )
-        tz = getattr(schema.field(current).type, "tz", None)
-        if tz is None or str(tz) in _UTC_NAMES:
-            out.append(clause)
-            continue
-        if clause.get("_calendar_day"):
-            raise InvalidInput(
-                f"resampling by calendar days on an index in time zone {tz} is not supported "
-                "(days there are not always 24 hours); use '24h' for fixed-length days"
-            )
-        clause = dict(clause)
-        origin = clause["origin"]
-        if origin == "epoch":
-            clause["origin"] = {"ts": _ns(pd.Timestamp("1970-01-01", tz=tz))}
-        elif origin in ("start_day", "end_day"):
-            if any(c["type"] in _NARROWING for c in clauses[:position]):
-                raise InvalidInput(
-                    f"origin {origin!r} after a filter, row or date range or aggregation is not "
-                    f"supported on an index in time zone {tz}; use 'start'/'end' or a timestamp"
-                )
-            if span is not None:
-                first, last = span
-                local = first.normalize() if origin == "start_day" else last.ceil("D")
-                clause["origin"] = {"ts": _ns(local)}
+            types[clause["name"]] = None  # unknown until the engine evaluates it
+        if kind in ("groupby", "resample"):
+            key = clause["column"] if kind == "groupby" else current
+            if kind == "resample" and key is not None:
+                clause = _anchor_one(clause, key, types, clauses[:position], span)
+            outputs = {key: types.get(key)} if key is not None else {}
+            for name, column, fn in clause.get("aggs", []):
+                same = fn in _SAME_TYPE_AGGREGATIONS
+                outputs[name] = types.get(column) if same else pa.float64()
+            types, current = outputs, key
         out.append(clause)
     return out
+
+
+def _anchor_one(
+    clause: dict[str, Any],
+    key: str,
+    types: dict[str, Any],
+    earlier: list[dict[str, Any]],
+    span: tuple[pd.Timestamp, pd.Timestamp] | None,
+) -> dict[str, Any]:
+    """One resample on index ``key`` (see ``_anchor_resamples``)."""
+    if key in types and types[key] is None:
+        raise InvalidInput(
+            f"cannot resample on '{key}': it is made by apply, so its time zone is not known "
+            "before the query runs"
+        )
+    tz = getattr(types.get(key), "tz", None)
+    if tz is None or str(tz) in _UTC_NAMES:
+        return clause  # naive or UTC (or not a timestamp, which the engine rejects)
+    if clause.get("_calendar_day"):
+        raise InvalidInput(
+            f"resampling by calendar days on an index in time zone {tz} is not supported "
+            "(days there are not always 24 hours); use '24h' for fixed-length days"
+        )
+    clause = dict(clause)
+    origin = clause["origin"]
+    if origin == "epoch":
+        clause["origin"] = {"ts": _ns(pd.Timestamp("1970-01-01", tz=tz))}
+    elif origin in ("start_day", "end_day"):
+        if any(c["type"] in _NARROWING for c in earlier):
+            raise InvalidInput(
+                f"origin {origin!r} after a filter, row or date range or aggregation is not "
+                f"supported on an index in time zone {tz}; use 'start'/'end' or a timestamp"
+            )
+        if span is not None:
+            first, last = span
+            local = first.normalize() if origin == "start_day" else last.ceil("D")
+            clause["origin"] = {"ts": _ns(local)}
+    return clause
 
 
 def _date_clause(date_range: tuple[Any, Any] | None) -> list[dict[str, Any]]:

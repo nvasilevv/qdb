@@ -346,6 +346,35 @@ def test_filtered_range_index_is_renumbered(lib, df):
     assert list(got.index) == list(range(len(got)))
 
 
+def test_resample_index_type_follows_aggregation_outputs(small_lib):
+    """An aggregation output named like a stored column has the type of its input column."""
+    stored = pd.date_range("2024-03-09", periods=48, freq="h", tz="UTC", name="ts")
+    ny = pd.date_range("2024-03-09 20:00", periods=12, freq="2h", tz="America/New_York")
+    df = pd.DataFrame(
+        {
+            "g": np.repeat([f"k{i:02d}" for i in range(12)], 4),
+            "utc_time": stored,
+            "ny_time": np.repeat(ny, 4),
+            "v": np.arange(48, dtype="int64"),
+        },
+        index=stored,
+    )
+    small_lib.write("agg", df)
+
+    def build():
+        q = QueryBuilder().groupby("g").agg({"utc_time": ("ny_time", "first"), "v": "sum"})
+        return q.groupby("utc_time").agg({"v": "sum"})
+
+    with pytest.raises(InvalidInput, match="calendar days"):
+        run(small_lib, build().resample("1D").agg({"v": "sum"}), "agg")
+    got = run(small_lib, build().resample("5h").agg({"v": "sum"}), "agg")
+    by_g = df.groupby("g").agg(utc_time=("ny_time", "first"), v=("v", "sum"))
+    by_time = by_g.groupby("utc_time").agg({"v": "sum"})
+    grouper = by_time.resample("5h", origin="epoch")
+    expected = grouper.agg({"v": "sum"})[grouper.size() > 0]
+    pd.testing.assert_frame_equal(got, expected, check_freq=False)
+
+
 def test_columns_keep_the_requested_order(lib, df):
     """As a plain read, `columns` come back in the order asked for."""
     q = QueryBuilder()
