@@ -1371,6 +1371,7 @@ impl Library {
         })
     }
 
+    /// Read a symbol: the selected rows and columns of one version, fetched in parallel.
     pub async fn read(&self, symbol: &str, options: ReadOptions) -> Result<ReadResult> {
         let plan = self.plan(symbol, &options).await?;
         let selected: Vec<&[SegmentEntry]> =

@@ -109,6 +109,7 @@ def index_bounds(predicate: pl.Expr, index: str) -> tuple[int, int] | None:
 
 
 def scan(inner: _qdb.Library, symbol: str, as_of: dict[str, Any]) -> pl.LazyFrame:
+    """A LazyFrame over the version of ``symbol`` that ``as_of`` resolves to now."""
     # Older Polars can silently drop filters it fails to hand to an IO plugin.
     if pl is None or tuple(int(p) for p in pl.__version__.split(".")[:2]) < (1, 28):
         raise ImportError("Library.scan requires polars>=1.28: pip install -U polars")
@@ -126,6 +127,7 @@ def scan(inner: _qdb.Library, symbol: str, as_of: dict[str, Any]) -> pl.LazyFram
         n_rows: int | None,
         _batch_size: int | None,
     ) -> Iterator[pl.DataFrame]:
+        """The IO plugin: stream row slices, applying what Polars pushed down."""
         options: dict[str, Any] = dict(pinned)
         if with_columns is not None:
             options["columns"] = with_columns

@@ -113,6 +113,7 @@ fn as_of(
     }
 }
 
+/// Engine read options from the Python keyword arguments (at most one row selection).
 fn read_options(
     as_of: AsOf,
     columns: Option<Vec<String>>,
@@ -591,6 +592,7 @@ impl PyLibrary {
         })
     }
 
+    /// Start a streaming read; takes the same options as `read`.
     #[pyo3(signature = (symbol, version=None, snapshot=None, timestamp_ns=None, columns=None, date_range=None, row_range=None, head=None, tail=None))]
     #[allow(clippy::too_many_arguments)]
     fn scan(
