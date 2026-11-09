@@ -117,6 +117,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       QDB_TEST_S3_URI: s3://qdb-test/ci?endpoint=http://127.0.0.1:5000&allow_http=true&region=us-east-1&access_key_id=test&secret_access_key=test
+      # The r2:// scheme's code path, pointed at the same emulator.
+      QDB_TEST_R2_URI: r2://qdb-test/ci-r2?endpoint=http://127.0.0.1:5000&allow_http=true&access_key_id=test&secret_access_key=test
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -146,11 +148,51 @@ jobs:
               raise SystemExit("moto did not start")
           EOF
       - run: cargo test -p qdb-storage --test conformance s3_backend -- --nocapture
+      - run: cargo test -p qdb-storage --test conformance r2_backend -- --nocapture
       - run: python -m pip install ".[test]"
-      - run: python -m pytest -k s3
+      - run: python -m pytest -k "s3 or r2"
       - name: Upload emulator log
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: s3-emulator-log-${{ matrix.os }}
           path: moto.log
+
+  r2-live:
+    name: Cloudflare R2 (live)
+    # Runs only when the repository has R2 credentials configured as secrets:
+    # R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY and R2_TEST_BUCKET.
+    runs-on: ubuntu-latest
+    env:
+      R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      R2_TEST_BUCKET: ${{ secrets.R2_TEST_BUCKET }}
+    steps:
+      - name: Check for R2 credentials
+        id: creds
+        run: |
+          if [ -n "$R2_ACCOUNT_ID" ] && [ -n "$R2_ACCESS_KEY_ID" ] && [ -n "$R2_SECRET_ACCESS_KEY" ] && [ -n "$R2_TEST_BUCKET" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+            echo "QDB_TEST_R2_URI=r2://$R2_TEST_BUCKET/ci/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
+          else
+            echo "R2 secrets not configured; skipping the live R2 tests."
+          fi
+      - uses: actions/checkout@v5
+        if: steps.creds.outputs.present == 'true'
+      - uses: actions/setup-python@v6
+        if: steps.creds.outputs.present == 'true'
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.creds.outputs.present == 'true'
+      - uses: Swatinem/rust-cache@v2
+        if: steps.creds.outputs.present == 'true'
+        with:
+          shared-key: python-ubuntu-latest
+      - run: cargo test -p qdb-storage --test conformance r2_backend -- --nocapture
+        if: steps.creds.outputs.present == 'true'
+      - run: python -m pip install ".[test]"
+        if: steps.creds.outputs.present == 'true'
+      - run: python -m pytest -k r2
+        if: steps.creds.outputs.present == 'true'

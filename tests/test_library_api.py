@@ -182,3 +182,37 @@ def test_list_versions_timestamps_are_utc(small_lib):
     assert all(str(v.created.tz) == "UTC" for v in versions)
     assert versions[0].created >= versions[1].created
     assert small_lib.list_versions("missing") == []
+
+
+R2_ENV = (
+    "R2_ACCOUNT_ID",
+    "CLOUDFLARE_ACCOUNT_ID",
+    "R2_ACCESS_KEY_ID",
+    "R2_SECRET_ACCESS_KEY",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "R2_ENDPOINT",
+    "R2_JURISDICTION",
+)
+
+
+def test_r2_uris_explain_missing_settings(monkeypatch):
+    for name in R2_ENV:
+        monkeypatch.delenv(name, raising=False)
+    account = "0123456789abcdef0123456789abcdef"
+    with pytest.raises(QdbException, match="R2_ACCOUNT_ID"):
+        qdb.Arctic("r2://bucket?access_key_id=a&secret_access_key=s")
+    with pytest.raises(QdbException, match="R2_ACCESS_KEY_ID"):
+        qdb.Arctic(f"r2://bucket?account_id={account}")
+    with pytest.raises(QdbException, match="account id"):
+        qdb.Arctic("r2://bucket?account_id=nope&access_key_id=a&secret_access_key=s")
+    with pytest.raises(QdbException, match="jurisdiction"):
+        qdb.Arctic(
+            f"r2://bucket?account_id={account}&jurisdiction=mars&access_key_id=a&secret_access_key=s"
+        )
+    # Fully specified: opening does not touch the network.
+    qdb.Arctic(f"r2://bucket/prefix?account_id={account}&access_key_id=a&secret_access_key=s")
+    monkeypatch.setenv("R2_ACCOUNT_ID", account)
+    monkeypatch.setenv("R2_ACCESS_KEY_ID", "a")
+    monkeypatch.setenv("R2_SECRET_ACCESS_KEY", "s")
+    qdb.Arctic("r2://bucket")

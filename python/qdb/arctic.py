@@ -14,11 +14,15 @@ class Arctic:
     * ``file:///path/to/dir`` - one file per object in a local directory
     * ``mem://`` - in-memory, per ``Arctic`` instance (tests, scratch work)
     * ``s3://bucket/prefix?region=...&endpoint=...`` - S3 or S3-compatible
+    * ``r2://bucket/prefix?account_id=...`` - Cloudflare R2 (``jurisdiction=eu``/``fedramp``
+      optional); credentials from ``access_key_id``/``secret_access_key`` or the
+      ``R2_ACCESS_KEY_ID``/``R2_SECRET_ACCESS_KEY`` environment variables
     * ``azure://container/prefix?account=...`` - Azure Blob Storage
     * ``gs://bucket/prefix`` - Google Cloud Storage
 
     Cloud credentials can come from the URI or the provider's standard environment
-    variables (``AWS_*``, ``AZURE_*``, ``GOOGLE_*``).
+    variables (``AWS_*``, ``AZURE_*``, ``GOOGLE_*``; for R2 ``R2_ACCOUNT_ID``,
+    ``R2_ACCESS_KEY_ID``, ``R2_SECRET_ACCESS_KEY``, ``R2_JURISDICTION``).
     """
 
     def __init__(self, uri: str, output_format: OutputFormat | str = OutputFormat.PANDAS):

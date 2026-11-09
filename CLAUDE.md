@@ -7,11 +7,11 @@ bindings. Read `docs/ARCHITECTURE.md` and `docs/FORMAT.md` before changing the e
 
 | Path | What |
 |---|---|
-| `crates/qdb-storage` | `Storage` trait and backends (memory, LMDB, object_store: file/S3/Azure/GCS), URI parsing |
+| `crates/qdb-storage` | `Storage` trait and backends (memory, LMDB, object_store: file/S3/R2/Azure/GCS), URI parsing |
 | `crates/qdb-core` | Engine: versions, segments, read/write/append/update, snapshots, GC |
 | `crates/qdb-python` | PyO3 bindings (`qdb._qdb`), abi3 for Python >= 3.11 |
 | `python/qdb` | Public Python API and pandas/Polars/Arrow normalization |
-| `tests/` | pytest suite (runs over mem, lmdb, file; s3 when `QDB_TEST_S3_URI` is set) |
+| `tests/` | pytest suite (runs over mem, lmdb, file; s3/r2 when `QDB_TEST_S3_URI`/`QDB_TEST_R2_URI` are set) |
 
 ## Commands
 

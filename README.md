@@ -4,8 +4,8 @@ A serverless, versioned DataFrame database for Python research workflows, with a
 and Arrow-native storage.
 
 - **Serverless**: the Python client reads and writes storage directly. Point it at a local
-  directory (LMDB or plain files), S3 (or anything S3-compatible), Azure Blob Storage or
-  Google Cloud Storage.
+  directory (LMDB or plain files), S3 (or anything S3-compatible), Cloudflare R2, Azure Blob
+  Storage or Google Cloud Storage.
 - **Versioned**: every write creates an immutable version. Read any past version by number,
   by timestamp or through a named snapshot.
 - **Arrow-native**: data is stored as Arrow IPC segments. Write and read **pandas**,
@@ -70,10 +70,18 @@ Storage URIs:
 | `file:///path` | One file per object in a local directory |
 | `mem://` | In-memory (tests) |
 | `s3://bucket[/prefix]?region=..&endpoint=..&access_key_id=..&secret_access_key=..&allow_http=true` | S3 / S3-compatible |
+| `r2://bucket[/prefix]?account_id=..&access_key_id=..&secret_access_key=..[&jurisdiction=eu]` | Cloudflare R2 |
 | `azure://container[/prefix]?account=..&access_key=..` | Azure Blob Storage |
 | `gs://bucket[/prefix]` | Google Cloud Storage |
 
-Cloud credentials may also come from each provider's standard environment variables.
+Cloud credentials may also come from each provider's standard environment variables. For R2,
+create an R2 API token in the Cloudflare dashboard and either pass its access key in the URI or
+set `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` (`R2_JURISDICTION` for EU or
+FedRAMP buckets):
+
+```python
+ac = qdb.Arctic("r2://research-data/qdb")  # account and keys from R2_* environment variables
+```
 
 ## Development
 
