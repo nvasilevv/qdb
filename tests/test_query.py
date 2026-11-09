@@ -375,6 +375,28 @@ def test_resample_index_type_follows_aggregation_outputs(small_lib):
     pd.testing.assert_frame_equal(got, expected, check_freq=False)
 
 
+def test_aggregation_outputs_must_not_clash_with_the_key(small_lib):
+    """An output named like the key would make the result's index ambiguous."""
+    stored = pd.date_range("2024-03-09", periods=48, freq="h", tz="UTC", name="ts")
+    ny = pd.date_range("2024-03-09 20:00", periods=12, freq="2h", tz="America/New_York")
+    df = pd.DataFrame(
+        {"ny_time": np.repeat(ny, 4), "utc_time": stored, "v": np.arange(48, dtype="int64")},
+        index=stored,
+    )
+    small_lib.write("clash", df)
+    # The reported bypass: the index is the New York key, so D is rejected either way (by
+    # the time-zone check, which sees the key's type, or by the clash check in the engine).
+    q = QueryBuilder().groupby("ny_time").agg({"ny_time": ("utc_time", "first"), "v": "sum"})
+    with pytest.raises(InvalidInput, match=r"calendar days|clashes with the key"):
+        run(small_lib, q.resample("1D").agg({"v": "sum"}), "clash")
+    q = QueryBuilder().groupby("ny_time").agg({"ny_time": ("utc_time", "first")})
+    with pytest.raises(InvalidInput, match="clashes with the key"):
+        run(small_lib, q, "clash")
+    q = QueryBuilder().resample("1h").agg({"ts": ("v", "sum")})
+    with pytest.raises(InvalidInput, match="clashes with the key"):
+        run(small_lib, q, "clash")
+
+
 def test_columns_keep_the_requested_order(lib, df):
     """As a plain read, `columns` come back in the order asked for."""
     q = QueryBuilder()

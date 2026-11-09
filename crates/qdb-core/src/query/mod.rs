@@ -513,6 +513,23 @@ fn aggregator(
     index: Option<&str>,
     ctx: &Ctx,
 ) -> Result<(Aggregator, Option<String>)> {
+    // The output is the key column then one column per aggregation: names must be distinct,
+    // or the result (and which column is its index) would be ambiguous.
+    let (key, aggs) = match clause {
+        Clause::GroupBy(column, aggs) => (Some(column.as_str()), aggs),
+        Clause::Resample(_, aggs) => (index, aggs),
+        _ => unreachable!("not an aggregation clause"),
+    };
+    let mut seen: Vec<&str> = key.into_iter().collect();
+    for spec in aggs {
+        if seen.contains(&spec.out.as_str()) {
+            return Err(invalid(format!(
+                "aggregation output '{}' clashes with the key or another output; rename it",
+                spec.out
+            )));
+        }
+        seen.push(&spec.out);
+    }
     Ok(match clause {
         Clause::GroupBy(column, aggs) => (
             Aggregator::new(Keying::Column(column.clone()), aggs.clone()),

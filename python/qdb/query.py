@@ -439,10 +439,12 @@ def _anchor_resamples(
             key = clause["column"] if kind == "groupby" else current
             if kind == "resample" and key is not None:
                 clause = _anchor_one(clause, key, types, clauses[:position], span)
-            outputs = {key: types.get(key)} if key is not None else {}
+            outputs = {}
             for name, column, fn in clause.get("aggs", []):
                 same = fn in _SAME_TYPE_AGGREGATIONS
                 outputs[name] = types.get(column) if same else pa.float64()
+            if key is not None:
+                outputs[key] = types.get(key)  # the key stays the index (outputs may not clash)
             types, current = outputs, key
         out.append(clause)
     return out
