@@ -11,9 +11,12 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 
+from qdb import _qdb
 from qdb.exceptions import InvalidInput, UnsortedIndex
 from qdb.options import OutputFormat
 
@@ -23,6 +26,152 @@ except ImportError:  # polars is an optional dependency
     pl = None
 
 SERIES_COLUMN = "__qdb_series__"
+
+_PANDAS_MAJOR = int(pd.__version__.split(".")[0])
+_ARROW_TIME_UNITS = ("s", "ms", "us", "ns")
+# A string column is decoded through a dictionary when a sample has at most this share of
+# distinct values: every distinct string becomes one Python object, shared by all its rows.
+_LOW_CARDINALITY = 0.25
+_CARDINALITY_SAMPLE = 10_000
+
+
+def _fast_array(values: pd.Series | pd.Index) -> pa.Array | None:
+    """Zero-copy Arrow array for contiguous numeric, boolean and naive datetime data.
+
+    Floats keep NaN as NaN (they are not turned into nulls). Returns None for anything
+    else, which then goes through pyarrow's general pandas conversion.
+    """
+    dtype = values.dtype
+    if not isinstance(dtype, np.dtype) or dtype.kind not in "biufmM":
+        return None
+    if dtype.kind in "mM" and np.datetime_data(dtype)[0] not in _ARROW_TIME_UNITS:
+        return None
+    array = values.to_numpy(copy=False)
+    if not array.flags.c_contiguous:
+        return None
+    return pa.array(array)
+
+
+def _matrix_columns(df: pd.DataFrame) -> list[pa.Array] | None:
+    """Columns of a frame backed by one row-major 2-D numeric array (e.g. built from a NumPy
+    matrix), split into contiguous Arrow arrays in Rust. None if the frame is not like that.
+    """
+    if df.shape[1] < 2 or len(df) == 0:
+        return None
+    dtypes = set(df.dtypes)
+    if len(dtypes) != 1:
+        return None
+    dtype = dtypes.pop()
+    if not isinstance(dtype, np.dtype) or dtype.kind not in "iuf" or not dtype.isnative:
+        return None
+    matrix = df.to_numpy(copy=False)
+    if matrix.ndim != 2 or not matrix.flags.c_contiguous:
+        return None
+    rows, cols = matrix.shape
+    column_bytes = rows * dtype.itemsize
+    # One buffer from pyarrow's memory pool (reused across writes, so no page fault per 4 KB on
+    # fresh memory), filled column by column in Rust; each column is a zero-copy slice of it.
+    buffer = pa.allocate_buffer(column_bytes * cols)
+    _qdb.split_columns_into(matrix, f"{dtype.kind}{dtype.itemsize}", buffer)
+    arrow_type = pa.from_numpy_dtype(dtype)
+    return [
+        pa.Array.from_buffers(
+            arrow_type, rows, [None, buffer.slice(i * column_bytes, column_bytes)]
+        )
+        for i in range(cols)
+    ]
+
+
+_COLUMN_METADATA: dict[np.dtype, dict[str, Any]] = {}
+
+
+def _column_metadata(dtype: np.dtype) -> dict[str, Any]:
+    """pyarrow's pandas-metadata entry for a column of `dtype` (cached; entries differ only by
+    name)."""
+    entry = _COLUMN_METADATA.get(dtype)
+    if entry is None:
+        empty = pd.DataFrame({"x": np.empty(0, dtype=dtype)})
+        entry = pa.Table.from_pandas(empty, preserve_index=False).schema.pandas_metadata["columns"][
+            0
+        ]
+        _COLUMN_METADATA[dtype] = entry
+    return entry
+
+
+def _pandas_schema_metadata(
+    df: pd.DataFrame, preserve_index: bool
+) -> tuple[list[str], dict[bytes, bytes]]:
+    """Field names and pandas schema metadata, as ``pa.Table.from_pandas`` would produce.
+
+    pyarrow builds this at ~0.1 ms per column, which dominates for wide frames. For plain
+    NumPy dtypes with unique string column names it is assembled from cached per-dtype
+    entries instead.
+    """
+    simple = (
+        isinstance(df.columns, pd.Index)
+        and not isinstance(df.columns, pd.MultiIndex)
+        and df.columns.is_unique
+        and all(isinstance(d, np.dtype) and d.kind in "biufmM" for d in df.dtypes.unique())
+    )
+    if not simple:
+        schema = pa.Table.from_pandas(df.iloc[:0], preserve_index=preserve_index).schema
+        return schema.names, dict(schema.metadata)
+    # Index layout and column-index description from a frame with no data columns.
+    index_schema = pa.Table.from_pandas(df.iloc[:0, :0], preserve_index=preserve_index).schema
+    meta = index_schema.pandas_metadata
+    data_entries = [
+        {**_column_metadata(dtype), "name": name, "field_name": name}
+        for name, dtype in zip(df.columns, df.dtypes, strict=True)
+    ]
+    meta["columns"] = data_entries + meta["columns"]
+    names = [str(c) for c in df.columns] + index_schema.names
+    return names, {b"pandas": json.dumps(meta).encode()}
+
+
+def _object_strings(values: pd.Series | pd.Index) -> pa.Array | None:
+    """Arrow strings for an object column of Python str/None, converted natively."""
+    if values.dtype != object:
+        return None
+    array = values.to_numpy(copy=False)
+    if array.ndim != 1:
+        return None
+    if not array.flags.c_contiguous:
+        array = np.ascontiguousarray(array)
+    converted = _qdb.strings_from_objects(array)
+    return None if converted is None else pa.array(converted)
+
+
+def _table_from_pandas(df: pd.DataFrame, preserve_index: bool) -> pa.Table:
+    """``pa.Table.from_pandas`` without its per-value and per-column overheads where possible.
+
+    Equivalent output, except float NaN stays NaN instead of becoming null.
+    """
+    names, metadata = _pandas_schema_metadata(df, preserve_index)
+    index_levels = (
+        [df.index.get_level_values(i) for i in range(df.index.nlevels)] if preserve_index else []
+    )
+    if len(names) != df.shape[1] + len(index_levels):
+        return pa.Table.from_pandas(df, preserve_index=preserve_index)
+    data_arrays = _matrix_columns(df)
+    if data_arrays is None:
+        data_arrays = []
+        for _, values in df.items():
+            array = _fast_array(values)
+            if array is None:
+                array = _object_strings(values)
+            if array is None:
+                array = pa.array(values, from_pandas=True)
+            data_arrays.append(array)
+    arrays = list(data_arrays)
+    for values in index_levels:
+        array = _fast_array(values)
+        if array is None:
+            array = _object_strings(values)
+        if array is None:
+            array = pa.array(values, from_pandas=True)
+        arrays.append(array)
+    fields = [pa.field(name, array.type) for name, array in zip(names, arrays, strict=True)]
+    return pa.Table.from_arrays(arrays, schema=pa.schema(fields, metadata=metadata))
 
 
 @dataclass
@@ -43,11 +192,23 @@ def _check_column_names(df: pd.DataFrame) -> None:
         raise InvalidInput("MultiIndex columns are not supported")
 
 
+def _native_byte_order(df: pd.DataFrame) -> pd.DataFrame:
+    """Columns with non-native byte order (e.g. big-endian data from files or the network),
+    converted to native order; Arrow only supports native byte order."""
+    swapped = {
+        name: dtype.newbyteorder("=")
+        for name, dtype in df.dtypes.items()
+        if isinstance(dtype, np.dtype) and not dtype.isnative
+    }
+    return df.astype(swapped) if swapped else df
+
+
 def _from_pandas_frame(df: pd.DataFrame, kind: str, extra: dict[str, Any]) -> Normalized:
     _check_column_names(df)
+    df = _native_byte_order(df)
     index = df.index
     if isinstance(index, pd.RangeIndex):
-        table = pa.Table.from_pandas(df, preserve_index=False)
+        table = _table_from_pandas(df, preserve_index=False)
         norm = {
             "kind": kind,
             "index": {
@@ -60,7 +221,7 @@ def _from_pandas_frame(df: pd.DataFrame, kind: str, extra: dict[str, Any]) -> No
         }
         return Normalized(table, None, norm)
 
-    table = pa.Table.from_pandas(df, preserve_index=True)
+    table = _table_from_pandas(df, preserve_index=True)
     if isinstance(index, pd.DatetimeIndex):
         if index.hasnans:
             raise InvalidInput("DatetimeIndex must not contain NaT")
@@ -122,11 +283,59 @@ def _parse(normalization: str | None) -> dict[str, Any]:
         return {"kind": "arrow"}
 
 
+def _is_low_cardinality(column: pa.ChunkedArray) -> bool:
+    """Whether at most ``_LOW_CARDINALITY`` of a sample of the column's values are distinct."""
+    sample = column.slice(0, _CARDINALITY_SAMPLE)
+    if len(sample) == 0:
+        return False
+    return pc.count_distinct(sample).as_py() <= len(sample) * _LOW_CARDINALITY
+
+
+def _table_to_pandas(table: pa.Table) -> pd.DataFrame:
+    """``table.to_pandas()``, faster for string columns before pandas 3.
+
+    Before pandas 3, strings become Python objects. Low-cardinality columns share one object per
+    distinct value (pyarrow's de-duplication); the rest skip that de-duplication, which is
+    slow when most values are distinct. pandas 3 keeps strings in Arrow memory, so the
+    default conversion is already fast there.
+    """
+    if _PANDAS_MAJOR >= 3:
+        return table.to_pandas()
+    if len(set(table.column_names)) != len(table.column_names):
+        # Columns are looked up by name below; QDB never stores duplicate names, but keep
+        # such a table readable.
+        return table.to_pandas(deduplicate_objects=False)
+    pandas_meta = table.schema.pandas_metadata or {}
+    index_columns = {c for c in pandas_meta.get("index_columns", []) if isinstance(c, str)}
+    # Only columns pandas would rebuild as plain object strings: extension dtypes such as
+    # pd.StringDtype must go through pyarrow so their dtype is restored.
+    numpy_types = {c.get("field_name"): c.get("numpy_type") for c in pandas_meta.get("columns", [])}
+    special = {}
+    for field in table.schema:
+        if field.name in index_columns or field.name in special:
+            continue
+        if numpy_types.get(field.name, "object") != "object":
+            continue
+        if pa.types.is_large_string(field.type) or pa.types.is_string(field.type):
+            column = table.column(field.name)
+            if _is_low_cardinality(column):
+                # One Python object per distinct value, shared by its rows.
+                special[field.name] = column.to_pandas(deduplicate_objects=True).to_numpy()
+    if not special:
+        return table.to_pandas(deduplicate_objects=False)
+    df = table.drop_columns(list(special)).to_pandas(deduplicate_objects=False)
+    order = [c for c in table.column_names if c not in index_columns]
+    for loc, name in enumerate(order):
+        if name in special:
+            df.insert(loc, name, special[name])
+    return df
+
+
 def _to_pandas(
     table: pa.Table, norm: dict[str, Any], index_column: str | None, first_row: int
 ) -> pd.DataFrame | pd.Series:
     kind = norm.get("kind", "arrow")
-    df = table.to_pandas()
+    df = _table_to_pandas(table)
     index_info = norm.get("index") or {}
 
     if kind.startswith("pandas"):
@@ -147,6 +356,46 @@ def _to_pandas(
         series.name = norm.get("name")
         return series
     return df
+
+
+def block_to_pandas(
+    result: Any, normalization: str | None, index_column: str | None, first_row: int
+) -> pd.DataFrame:
+    """Build a DataFrame from a read result in pandas-block form, without copying.
+
+    The block is Python-owned, writable memory filled by the engine in the layout pandas
+    uses for a 2-D block, so the DataFrame wraps it as is.
+    """
+    norm = _parse(normalization)
+    data, index_values = result.take_block()
+    names = result.block_columns
+    rows = result.block_rows
+    block = np.frombuffer(data, dtype=np.dtype(result.block_dtype), count=len(names) * rows)
+    block = block.reshape(len(names), rows)
+    meta = json.loads(result.pandas_metadata) if result.pandas_metadata else {}
+    labels = {c["field_name"]: c["name"] for c in meta.get("columns", [])}
+    column_index = (meta.get("column_indexes") or [{}])[0]
+    columns = pd.Index([labels.get(n, n) for n in names], name=column_index.get("name"))
+    if index_values is not None:
+        name = labels.get(index_column, index_column) if meta else index_column
+        if result.index_tz:
+            # Converted by pyarrow itself so the tzinfo object matches the table path exactly
+            # (pytz or zoneinfo depending on the pandas/pyarrow versions).
+            stamps = pa.Array.from_buffers(
+                pa.timestamp(result.index_unit, tz=result.index_tz), rows, [None, index_values]
+            )
+            index = pd.DatetimeIndex(stamps.to_pandas().array, name=name)
+        else:
+            values = np.frombuffer(index_values, dtype=f"datetime64[{result.index_unit}]")
+            index = pd.DatetimeIndex(values, name=name, copy=False)
+    elif norm.get("kind") == "pandas_df" and (norm.get("index") or {}).get("type") == "range":
+        info = norm["index"]
+        step = info.get("step", 1)
+        start = info.get("start", 0) + step * first_row
+        index = pd.RangeIndex(start, start + step * rows, step, name=info.get("name"))
+    else:
+        index = pd.RangeIndex(first_row, first_row + rows)
+    return pd.DataFrame(block.T, index=index, columns=columns, copy=False)
 
 
 def denormalize(

@@ -1087,3 +1087,479 @@ async fn timestamp_units_are_reconciled_losslessly() {
         .unwrap_err();
     assert!(matches!(err, QdbError::SchemaMismatch(_)), "{err}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lmdb_reads_do_not_pin_the_database() {
+    // Uncompressed segments decode as views of the stored bytes; with zero-copy LMDB reads
+    // the engine must copy them out, or holding a result would block map growth.
+    let dir = tempfile::tempdir().unwrap();
+    let arctic = Arctic::open(&format!("lmdb://{}?map_size=1MB", dir.path().display())).unwrap();
+    let lib = arctic
+        .create_library(
+            "lib",
+            LibraryOptions {
+                compression: Compression::None,
+                ..LibraryOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    // Large enough for LMDB overflow pages, whose data is aligned well enough for Arrow to
+    // decode in place (small values in leaf pages are realigned, i.e. copied, by Arrow).
+    lib.write("small", ts_frame(0, 5_000, 0), ts_options())
+        .await
+        .unwrap();
+    let held = read_all(&lib, "small").await;
+    let start = std::time::Instant::now();
+    lib.write("big", ts_frame(0, 100_000, 0), ts_options())
+        .await
+        .unwrap();
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(10),
+        "map growth waited for a pinned read"
+    );
+    assert_eq!(
+        column_i64(&held.batches, "a"),
+        (0..5_000).collect::<Vec<_>>()
+    );
+    assert_eq!(read_all(&lib, "big").await.num_rows(), 100_000);
+}
+
+/// Model-based test: random updates, appends and version deletions on tiny segments must
+/// always read back exactly like a plain sorted map from timestamp to value.
+#[tokio::test(flavor = "multi_thread")]
+async fn random_updates_match_a_reference_model() {
+    use std::collections::BTreeMap;
+    let arctic = Arctic::open("mem://").unwrap();
+    let lib = library(
+        &arctic,
+        LibraryOptions {
+            rows_per_segment: 7,
+            columns_per_segment: 2,
+            compression: Compression::None,
+        },
+    )
+    .await;
+    let mut seed: u64 = 0x5eed;
+    let mut rand = |n: u64| {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) % n
+    };
+    // Reference: day -> value of column "a" (other columns derive from it, see ts_frame).
+    let mut model: BTreeMap<i64, i64> = (0..60).map(|d| (d, d)).collect();
+    lib.write("sym", ts_frame(0, 60, 0), ts_options())
+        .await
+        .unwrap();
+    let mut next_value = 1_000;
+    for step in 0..150 {
+        match rand(10) {
+            0..=5 => {
+                let first = rand(80) as i64 - 10;
+                let len = rand(12) as usize;
+                let span = rand(5) as i64;
+                let (lo, hi) = (first, first + len.max(1) as i64 - 1 + span);
+                lib.update(
+                    "sym",
+                    ts_frame(first, len, next_value),
+                    UpdateOptions {
+                        date_range: Some((lo * DAY, hi * DAY)),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+                model.retain(|d, _| *d < lo || *d > hi);
+                for i in 0..len as i64 {
+                    model.insert(first + i, next_value + i);
+                }
+                next_value += 1_000;
+            }
+            6 | 7 => {
+                let start = model.keys().next_back().map_or(0, |d| d + 1);
+                let len = rand(9) as usize + 1;
+                lib.append("sym", ts_frame(start, len, next_value), ts_options())
+                    .await
+                    .unwrap();
+                for i in 0..len as i64 {
+                    model.insert(start + i, next_value + i);
+                }
+                next_value += 1_000;
+            }
+            8 => {
+                let versions = lib.list_versions(Some("sym")).await.unwrap();
+                if versions.len() > 2 {
+                    let victim = versions[1 + rand(versions.len() as u64 - 1) as usize].version;
+                    lib.delete_versions("sym", &[victim]).await.unwrap();
+                }
+            }
+            _ => lib.prune_previous_versions("sym").await.unwrap(),
+        }
+
+        let r = read_all(&lib, "sym").await;
+        let expected_a: Vec<i64> = model.values().copied().collect();
+        let expected_ts: Vec<i64> = model.keys().map(|d| d * DAY).collect();
+        assert_eq!(column_i64(&r.batches, "a"), expected_a, "step {step}");
+        assert_eq!(column_ts(&r.batches), expected_ts, "step {step}");
+        assert_eq!(
+            column_i64(&r.batches, "c"),
+            expected_a.iter().map(|v| v * 10).collect::<Vec<_>>(),
+            "step {step}"
+        );
+        assert_eq!(r.version.num_rows as usize, model.len(), "step {step}");
+
+        let n = model.len() as i64;
+        let (a, b) = (rand(n as u64 + 1) as i64, rand(n as u64 + 1) as i64);
+        let (a, b) = (a.min(b), a.max(b));
+        let part = lib
+            .read(
+                "sym",
+                ReadOptions {
+                    row_range: Some(RowRange::Range {
+                        start: Some(a),
+                        end: Some(b),
+                    }),
+                    columns: Some(vec!["c".into()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            column_i64(&part.batches, "c"),
+            expected_a[a as usize..b as usize]
+                .iter()
+                .map(|v| v * 10)
+                .collect::<Vec<_>>(),
+            "step {step} rows {a}..{b}"
+        );
+        let (d0, d1) = (rand(90) as i64 - 15, rand(90) as i64 - 15);
+        let (d0, d1) = (d0.min(d1), d0.max(d1));
+        let ranged = lib
+            .read(
+                "sym",
+                ReadOptions {
+                    date_range: Some((d0 * DAY, d1 * DAY)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let expected: Vec<i64> = model.range(d0..=d1).map(|(_, v)| *v).collect();
+        assert_eq!(
+            column_i64(&ranged.batches, "a"),
+            expected,
+            "step {step} days {d0}..={d1}"
+        );
+    }
+    // Every stored object is still referenced (no leaks) and every reference resolves.
+    lib.prune_previous_versions("sym").await.unwrap();
+    let desc = lib.get_description("sym", &AsOf::Latest).await.unwrap();
+    assert_eq!(desc.num_rows as usize, model.len());
+    lib.delete("sym").await.unwrap();
+    assert!(arctic.storage().list("lib/data/").await.unwrap().is_empty());
+    assert!(
+        arctic
+            .storage()
+            .list("lib/index/")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn windowed_indexes_use_format_version_two_only() {
+    let arctic = Arctic::open("mem://").unwrap();
+    let lib = library(&arctic, small_options()).await;
+    lib.write("sym", ts_frame(0, 10, 0), ts_options())
+        .await
+        .unwrap();
+    let index_versions = |arctic: Arctic| async move {
+        let mut out = Vec::new();
+        for key in arctic.storage().list("lib/index/").await.unwrap() {
+            let bytes = arctic.storage().get(&key).await.unwrap().unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            out.push(v["format_version"].as_u64().unwrap());
+        }
+        out
+    };
+    assert_eq!(index_versions(arctic.clone()).await, vec![1]);
+    lib.update("sym", ts_frame(4, 1, 100), UpdateOptions::default())
+        .await
+        .unwrap();
+    let mut versions = index_versions(arctic.clone()).await;
+    versions.sort_unstable();
+    assert_eq!(versions, vec![1, 2]);
+    let r = read_all(&lib, "sym").await;
+    assert_eq!(
+        column_i64(&r.batches, "a"),
+        vec![0, 1, 2, 3, 100, 5, 6, 7, 8, 9]
+    );
+}
+
+/// Bindings run engine futures on a multi-threaded runtime, so they must be `Send`.
+#[test]
+fn engine_futures_are_send() {
+    fn assert_send<T: Send>(_: T) {}
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let arctic = Arctic::open("mem://").unwrap();
+    let lib = rt
+        .block_on(arctic.create_library("lib", LibraryOptions::default()))
+        .unwrap();
+    assert_send(lib.write("s", ts_frame(0, 1, 0), ts_options()));
+    assert_send(lib.append("s", ts_frame(0, 1, 0), ts_options()));
+    assert_send(lib.update("s", ts_frame(0, 1, 0), UpdateOptions::default()));
+    assert_send(lib.read("s", ReadOptions::default()));
+    assert_send(lib.read_metadata("s", &AsOf::Latest));
+    assert_send(lib.get_description("s", &AsOf::Latest));
+    assert_send(lib.write_metadata("s", None));
+    assert_send(lib.list_versions(None));
+    assert_send(lib.delete("s"));
+    assert_send(lib.delete_versions("s", &[0]));
+    assert_send(lib.prune_previous_versions("s"));
+    assert_send(lib.snapshot("x", SnapshotOptions::default()));
+    assert_send(lib.delete_snapshot("x"));
+    assert_send(arctic.delete_library("lib"));
+}
+
+/// Many small updates must not fragment a symbol without bound or make reads decode the same
+/// file once per window.
+#[tokio::test(flavor = "multi_thread")]
+async fn repeated_small_updates_keep_fragmentation_bounded() {
+    let arctic = Arctic::open("mem://").unwrap();
+    let lib = library(
+        &arctic,
+        LibraryOptions {
+            rows_per_segment: 1_000,
+            columns_per_segment: 127,
+            compression: Compression::Lz4,
+        },
+    )
+    .await;
+    lib.write("sym", ts_frame(0, 1_000, 0), ts_options())
+        .await
+        .unwrap();
+    let mut seed: u64 = 7;
+    for i in 0..200 {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let day = ((seed >> 33) % 1_000) as i64;
+        lib.update(
+            "sym",
+            ts_frame(day, 1, 10_000 + i),
+            UpdateOptions {
+                prune_previous_versions: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let desc = lib.get_description("sym", &AsOf::Latest).await.unwrap();
+    assert_eq!(desc.num_rows, 1_000);
+    // Every kept window is at least an eighth of a segment; new rows join small neighbours.
+    assert!(
+        desc.num_row_slices <= 1_000 / 125 * 2 + 200 / 2,
+        "{} slices",
+        desc.num_row_slices
+    );
+    let r = read_all(&lib, "sym").await;
+    assert_eq!(
+        column_ts(&r.batches),
+        (0..1_000).map(|d| d * DAY).collect::<Vec<_>>()
+    );
+}
+
+/// Garbage collection must not delete anything when a retained index cannot be read (for
+/// example one written by a newer QDB): data would otherwise be orphaned.
+#[tokio::test(flavor = "multi_thread")]
+async fn gc_aborts_cleanly_on_unreadable_retained_index() {
+    let arctic = Arctic::open("mem://").unwrap();
+    let lib = library(&arctic, LibraryOptions::default()).await;
+    lib.write("sym", ts_frame(0, 3, 0), ts_options())
+        .await
+        .unwrap();
+    let v1 = lib
+        .write("sym", ts_frame(0, 3, 10), ts_options())
+        .await
+        .unwrap();
+    let storage = arctic.storage();
+    let raw = storage.get(&v1.index_key).await.unwrap().unwrap();
+    let mut json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    json["format_version"] = 99.into();
+    storage
+        .put(
+            &v1.index_key,
+            bytes::Bytes::from(serde_json::to_vec(&json).unwrap()),
+            qdb_core::storage::PutMode::Overwrite,
+        )
+        .await
+        .unwrap();
+    let before = storage.list("lib/").await.unwrap();
+    let err = lib.delete_versions("sym", &[0]).await.unwrap_err();
+    assert!(matches!(err, QdbError::UnsupportedFormat(99)), "{err}");
+    assert_eq!(
+        storage.list("lib/").await.unwrap(),
+        before,
+        "nothing may be deleted"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn view_reads_report_their_ranges_and_into_owned_releases_storage() {
+    let dir = tempfile::tempdir().unwrap();
+    let arctic = Arctic::open(&format!("lmdb://{}?map_size=1MB", dir.path().display())).unwrap();
+    let lib = arctic
+        .create_library(
+            "lib",
+            LibraryOptions {
+                compression: Compression::None,
+                ..LibraryOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    lib.write("small", ts_frame(0, 5_000, 0), ts_options())
+        .await
+        .unwrap();
+    let viewed = lib
+        .read(
+            "small",
+            ReadOptions {
+                allow_views: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!viewed.view_ranges.is_empty());
+    let owned = viewed.into_owned().unwrap();
+    assert!(owned.view_ranges.is_empty());
+    let start = std::time::Instant::now();
+    lib.write("big", ts_frame(0, 100_000, 0), ts_options())
+        .await
+        .unwrap();
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
+    assert_eq!(
+        column_i64(&owned.batches, "a"),
+        (0..5_000).collect::<Vec<_>>()
+    );
+}
+
+/// Storage wrapper counting `get_many` calls (each is one LMDB read transaction).
+#[derive(Debug)]
+struct CountingStorage {
+    inner: Arc<dyn qdb_core::storage::Storage>,
+    get_many_calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl qdb_core::storage::Storage for CountingStorage {
+    async fn get(&self, key: &str) -> qdb_core::storage::Result<Option<bytes::Bytes>> {
+        self.inner.get(key).await
+    }
+    async fn get_many(
+        &self,
+        keys: &[String],
+    ) -> qdb_core::storage::Result<Vec<Option<bytes::Bytes>>> {
+        self.get_many_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.get_many(keys).await
+    }
+    async fn put(
+        &self,
+        key: &str,
+        value: bytes::Bytes,
+        mode: qdb_core::storage::PutMode,
+    ) -> qdb_core::storage::Result<()> {
+        self.inner.put(key, value, mode).await
+    }
+    async fn put_many(
+        &self,
+        items: Vec<(String, bytes::Bytes, qdb_core::storage::PutMode)>,
+    ) -> qdb_core::storage::Result<()> {
+        self.inner.put_many(items).await
+    }
+    async fn delete(&self, key: &str) -> qdb_core::storage::Result<()> {
+        self.inner.delete(key).await
+    }
+    async fn list(&self, prefix: &str) -> qdb_core::storage::Result<Vec<String>> {
+        self.inner.list(prefix).await
+    }
+    fn values_pin_storage(&self) -> bool {
+        self.inner.values_pin_storage()
+    }
+    fn prefers_batched_writes(&self) -> bool {
+        self.inner.prefers_batched_writes()
+    }
+    fn describe(&self) -> String {
+        self.inner.describe()
+    }
+}
+
+/// A view-mode read keeps every fetched value pinned until it returns. Pinning values in a
+/// second transaction while the first is held can deadlock against a map resize (which waits
+/// for the first transaction, while the second waits for the resize), so view-mode reads
+/// must fetch everything in one transaction, however many files they touch.
+#[tokio::test(flavor = "multi_thread")]
+async fn view_reads_use_a_single_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(CountingStorage {
+        inner: qdb_core::storage::open(&format!("lmdb://{}", dir.path().display())).unwrap(),
+        get_many_calls: Default::default(),
+    });
+    let arctic = Arctic::with_storage(storage.clone());
+    let lib = arctic
+        .create_library(
+            "lib",
+            LibraryOptions {
+                rows_per_segment: 10,
+                columns_per_segment: 127,
+                compression: Compression::None,
+            },
+        )
+        .await
+        .unwrap();
+    lib.write("sym", ts_frame(0, 1_000, 0), ts_options())
+        .await
+        .unwrap(); // 100 segment files
+    let reads = |allow_views: bool| {
+        let lib = lib.clone();
+        let storage = storage.clone();
+        async move {
+            let before = storage
+                .get_many_calls
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let result = lib
+                .read(
+                    "sym",
+                    ReadOptions {
+                        allow_views,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.num_rows(), 1_000);
+            storage
+                .get_many_calls
+                .load(std::sync::atomic::Ordering::SeqCst)
+                - before
+        }
+    };
+    // Version and index lookups use plain `get`; segment fetches use `get_many`.
+    assert_eq!(
+        reads(true).await,
+        1,
+        "view-mode reads must pin a single transaction"
+    );
+    assert!(
+        reads(false).await >= 2,
+        "copying reads may batch (and release) as they go"
+    );
+}

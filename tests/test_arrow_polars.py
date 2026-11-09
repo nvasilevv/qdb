@@ -162,3 +162,11 @@ def test_any_arrow_stream_object(small_lib):
         2,
         3,
     ]
+
+
+def test_pandas_nan_reads_back_as_nan_in_polars(small_lib):
+    # NaN is a float value, not a missing marker (matches ArcticDB); None/NA are nulls.
+    small_lib.write("f", pd.DataFrame({"x": [1.0, float("nan")]}))
+    out = small_lib.read("f", output_format="polars").data
+    assert out["x"].is_nan().to_list() == [False, True]
+    assert out["x"].null_count() == 0

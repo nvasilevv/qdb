@@ -41,6 +41,23 @@ impl Storage for MemoryStorage {
         Ok(())
     }
 
+    async fn put_many(&self, items: Vec<(String, Bytes, PutMode)>) -> Result<()> {
+        let mut objects = self.write();
+        for (key, _, mode) in &items {
+            if *mode == PutMode::CreateNew && objects.contains_key(key) {
+                return Err(StorageError::AlreadyExists(key.clone()));
+            }
+        }
+        for (key, value, _) in items {
+            objects.insert(key, value);
+        }
+        Ok(())
+    }
+
+    fn prefers_batched_writes(&self) -> bool {
+        true
+    }
+
     async fn delete(&self, key: &str) -> Result<()> {
         self.write().remove(key);
         Ok(())

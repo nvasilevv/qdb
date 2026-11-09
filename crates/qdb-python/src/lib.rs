@@ -1,5 +1,8 @@
 //! Low-level Python bindings (`qdb._qdb`). The public API lives in the `qdb` Python package.
 
+mod convert;
+mod pandas_block;
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::OnceLock;
@@ -238,6 +241,20 @@ struct PyReadResult {
     version: Py<PyVersionInfo>,
     #[pyo3(get)]
     first_row: u64,
+    /// Pandas fast path: data columns as one column-major block (see `pandas_block.rs`).
+    block: Option<(Py<PyAny>, Option<Py<PyAny>>)>,
+    #[pyo3(get)]
+    block_dtype: Option<String>,
+    #[pyo3(get)]
+    block_columns: Vec<String>,
+    #[pyo3(get)]
+    block_rows: usize,
+    #[pyo3(get)]
+    index_unit: Option<String>,
+    #[pyo3(get)]
+    index_tz: Option<String>,
+    #[pyo3(get)]
+    pandas_metadata: Option<String>,
 }
 
 #[pymethods]
@@ -246,7 +263,22 @@ impl PyReadResult {
     fn take_table(&mut self) -> PyResult<PyTable> {
         self.table
             .take()
-            .ok_or_else(|| InvalidInput::new_err("table was already taken"))
+            .ok_or_else(|| InvalidInput::new_err("no Arrow table (already taken or a block)"))
+    }
+
+    /// Whether the result came back as a pandas block rather than an Arrow table.
+    #[getter]
+    fn has_block(&self) -> bool {
+        self.block.is_some()
+    }
+
+    /// Take `(data, index)`: `data` holds `len(block_columns)` columns of `block_rows` values
+    /// of `block_dtype`, column after column; `index` holds int64 timestamps (or None).
+    fn take_block(&mut self, py: Python<'_>) -> PyResult<(Py<PyAny>, Option<Py<PyAny>>)> {
+        let _ = py;
+        self.block
+            .take()
+            .ok_or_else(|| InvalidInput::new_err("no block (already taken or a table)"))
     }
 }
 
@@ -441,7 +473,7 @@ impl PyLibrary {
         run(py, async move { lib.update(&symbol, data, options).await }).map(Into::into)
     }
 
-    #[pyo3(signature = (symbol, version=None, snapshot=None, timestamp_ns=None, columns=None, date_range=None, row_range=None, head=None, tail=None))]
+    #[pyo3(signature = (symbol, version=None, snapshot=None, timestamp_ns=None, columns=None, date_range=None, row_range=None, head=None, tail=None, pandas_block=false))]
     #[allow(clippy::too_many_arguments)]
     fn read(
         &self,
@@ -455,6 +487,7 @@ impl PyLibrary {
         row_range: Option<(Option<i64>, Option<i64>)>,
         head: Option<i64>,
         tail: Option<i64>,
+        pandas_block: bool,
     ) -> PyResult<PyReadResult> {
         let row_range = match (row_range, head, tail) {
             (None, None, None) => None,
@@ -472,13 +505,42 @@ impl PyLibrary {
             columns,
             date_range,
             row_range,
+            // Views of storage memory never reach Python: the block path copies out of them,
+            // and the table path calls `into_owned` first.
+            allow_views: pandas_block,
         };
         let lib = self.inner.clone();
         let result = run(py, async move { lib.read(&symbol, options).await })?;
+        let version = Py::new(py, PyVersionInfo::from(result.version.clone()))?;
+        let first_row = result.first_row;
+        if pandas_block && let Some(layout) = pandas_block::layout(&result) {
+            let pandas_metadata = result.schema.metadata().get("pandas").cloned();
+            let (data, index, rows) = pandas_block::fill(py, result, &layout)?;
+            return Ok(PyReadResult {
+                table: None,
+                version,
+                first_row,
+                block: Some((data.unbind(), index.map(Bound::unbind))),
+                block_dtype: Some(layout.code.to_string()),
+                block_columns: layout.names,
+                block_rows: rows,
+                index_unit: layout.index.as_ref().map(|(u, _)| u.to_string()),
+                index_tz: layout.index.and_then(|(_, tz)| tz),
+                pandas_metadata,
+            });
+        }
+        let result = py.detach(|| result.into_owned()).map_err(to_py)?;
         Ok(PyReadResult {
             table: Some(PyTable::try_new(result.batches, result.schema)?),
-            version: Py::new(py, PyVersionInfo::from(result.version))?,
-            first_row: result.first_row,
+            version,
+            first_row,
+            block: None,
+            block_dtype: None,
+            block_columns: Vec::new(),
+            block_rows: 0,
+            index_unit: None,
+            index_tz: None,
+            pandas_metadata: None,
         })
     }
 
@@ -621,6 +683,8 @@ fn _qdb(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("FORMAT_VERSION", qdb_core::FORMAT_VERSION)?;
+    m.add_function(wrap_pyfunction!(convert::split_columns_into, m)?)?;
+    m.add_function(wrap_pyfunction!(convert::strings_from_objects, m)?)?;
     m.add_class::<PyArctic>()?;
     m.add_class::<PyLibrary>()?;
     m.add_class::<PyVersionInfo>()?;

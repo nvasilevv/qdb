@@ -23,7 +23,9 @@ reviews:
     - path: "crates/**/*.rs"
       instructions: |
         Check for panics reachable from user input (unwrap/expect/indexing), blocking calls
-        inside async code (LMDB and CPU-heavy decoding must use spawn_blocking), and
+        inside async code (LMDB writes and CPU-heavy decoding must use spawn_blocking; LMDB
+        reads deliberately run inline with a try_read + blocking-pool fallback, see
+        "Threading" in docs/ARCHITECTURE.md), and
         correctness of version commits under concurrent writers. Every behaviour change
         needs a test.
     - path: "crates/qdb-python/**"

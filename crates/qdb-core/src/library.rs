@@ -11,12 +11,19 @@ use crate::error::{QdbError, Result};
 use crate::frame::{self, Frame, InputTable};
 use crate::keys::{self, LibraryKeys};
 use crate::model::{
-    FORMAT_VERSION, IndexRecord, LibraryOptions, SegmentEntry, SnapshotRecord, VersionRecord,
-    check_format, from_json, to_json,
+    BASE_FORMAT_VERSION, IndexRecord, LibraryOptions, SegmentEntry, SnapshotRecord, VersionRecord,
+    WINDOWED_INDEX_FORMAT_VERSION, check_format, from_json, to_json,
 };
 
 const IO_CONCURRENCY: usize = 16;
 const MAX_COMMIT_ATTEMPTS: usize = 32;
+/// Bytes of segments per write transaction on stores with batched writes. Moderate batches
+/// keep the disk streaming while later segments encode; 8-64 MB measured within noise.
+const BATCH_WRITE_BYTES: usize = 32 << 20;
+/// Segments fetched per `get_many` on reads.
+const FETCH_BATCH: usize = 64;
+/// Segments smaller than this are decoded on the calling task rather than the blocking pool.
+const INLINE_DECODE_BYTES: usize = 256 << 10;
 
 /// Which version of a symbol to read.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -100,6 +107,10 @@ pub struct ReadOptions {
     /// Inclusive range (ns) on the timeseries index.
     pub date_range: Option<(i64, i64)>,
     pub row_range: Option<RowRange>,
+    /// Allow the result to view storage memory (LMDB) instead of copying it out. Such a
+    /// result pins storage resources: copy what you keep and drop it promptly, or call
+    /// [`ReadResult::into_owned`].
+    pub allow_views: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -109,11 +120,28 @@ pub struct ReadResult {
     pub batches: Vec<RecordBatch>,
     /// Absolute position of the first returned row within the version.
     pub first_row: u64,
+    /// Address ranges of storage memory the batches may view (only with
+    /// [`ReadOptions::allow_views`] on stores whose values pin storage), sorted by start.
+    pub view_ranges: Vec<std::ops::Range<usize>>,
 }
 
 impl ReadResult {
     pub fn num_rows(&self) -> usize {
         self.batches.iter().map(RecordBatch::num_rows).sum()
+    }
+
+    /// Copy out any columns that still view storage memory.
+    pub fn into_owned(mut self) -> Result<Self> {
+        if self.view_ranges.is_empty() {
+            return Ok(self);
+        }
+        let ranges = std::mem::take(&mut self.view_ranges);
+        self.batches = self
+            .batches
+            .into_iter()
+            .map(|b| codec::copy_aliased_any(b, &ranges))
+            .collect::<Result<_>>()?;
+        Ok(self)
     }
 }
 
@@ -163,6 +191,21 @@ pub struct Library {
     options: LibraryOptions,
 }
 
+/// Objects to create atomically with a version record. On stores with batched writes this
+/// includes the last data segments, so a small write commits in a single transaction.
+struct PendingIndex {
+    key: String,
+    bytes: bytes::Bytes,
+    unflushed: Vec<(String, bytes::Bytes, PutMode)>,
+}
+
+/// Segments written (or queued) by [`Library::write_segments`].
+struct WrittenSegments {
+    segments: Vec<SegmentEntry>,
+    /// Encoded segments not yet stored; they go into the commit transaction.
+    unflushed: Vec<(String, bytes::Bytes, PutMode)>,
+}
+
 enum Base {
     /// Plain write: take the next free version number.
     Any,
@@ -183,6 +226,89 @@ fn row_slices(index: &IndexRecord) -> Vec<&[SegmentEntry]> {
         .segments
         .chunk_by(|a, b| a.row_start == b.row_start)
         .collect()
+}
+
+/// One segment file to fetch and decode for [`Library::fetch_slices`], and the row slices
+/// (whole file or windows of it) that use it. Each file is decoded once per read.
+struct FileJob {
+    key: String,
+    cols: Vec<usize>,
+    uses: Vec<FileUse>,
+}
+
+/// `(slice, group, window)`: one row slice's use of a file.
+type FileUse = (usize, usize, Option<(usize, usize)>);
+
+type Decoded = (usize, usize, Vec<usize>, RecordBatch);
+
+/// Decode one file for all its uses. With `copy`, views of the stored bytes are copied out;
+/// with `keep_range`, the bytes' address range is returned so the caller can do it later.
+async fn decode_file(
+    item: Result<(FileJob, Option<bytes::Bytes>)>,
+    copy: bool,
+    keep_range: bool,
+) -> Result<(Vec<Decoded>, Option<std::ops::Range<usize>>)> {
+    let (job, bytes) = item?;
+    let FileJob { key, cols, uses } = job;
+    let bytes = bytes.ok_or_else(|| QdbError::corrupt(&key, "segment is missing"))?;
+    let small = bytes.len() < INLINE_DECODE_BYTES;
+    let decode = move || -> Result<(Vec<Decoded>, Option<std::ops::Range<usize>>)> {
+        let (batch, input) = codec::decode_view(&key, bytes, Some(cols.clone()))?;
+        let parts = uses
+            .into_iter()
+            .map(|(slice, group, window)| {
+                let part = codec::apply_window(&key, &batch, window)?;
+                let part = if copy {
+                    codec::copy_aliased(part, &input)?
+                } else {
+                    part
+                };
+                Ok((slice, group, cols.clone(), part))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok((parts, keep_range.then_some(input)))
+    };
+    if small {
+        decode()
+    } else {
+        tokio::task::spawn_blocking(decode)
+            .await
+            .map_err(|e| QdbError::Storage(StorageError::Backend(e.to_string())))?
+    }
+}
+
+/// Entries for rows `from..to` of one row slice (all its groups), as windows of the same
+/// segment files. `ns` holds the slice's index values.
+fn windows(slice: &[SegmentEntry], from: usize, to: usize, ns: &[i64]) -> Vec<SegmentEntry> {
+    slice
+        .iter()
+        .map(|s| SegmentEntry {
+            key: s.key.clone(),
+            row_start: 0,
+            row_end: (to - from) as u64,
+            group: s.group,
+            index_start: Some(ns[from]),
+            index_end: Some(ns[to - 1]),
+            offset: Some(s.offset.unwrap_or(0) + from as u64),
+        })
+        .collect()
+}
+
+/// Concatenate row slices, assigning consecutive row numbers.
+fn renumber(slices: impl Iterator<Item = Vec<SegmentEntry>>) -> Vec<SegmentEntry> {
+    let mut row = 0;
+    let mut out = Vec::new();
+    for slice in slices {
+        let Some(first) = slice.first() else { continue };
+        let len = first.row_end - first.row_start;
+        for mut s in slice {
+            s.row_start = row;
+            s.row_end = row + len;
+            out.push(s);
+        }
+        row += len;
+    }
+    out
 }
 
 impl Library {
@@ -236,12 +362,20 @@ impl Library {
     }
 
     async fn load_versions(&self, symbol: &str, versions: &[u64]) -> Result<Vec<VersionRecord>> {
-        let records: Vec<Option<VersionRecord>> = futures::stream::iter(versions.iter().copied())
-            .map(|v| self.load_version(symbol, v))
-            .buffered(IO_CONCURRENCY)
-            .try_collect()
-            .await?;
-        Ok(records.into_iter().flatten().collect())
+        let keys: Vec<String> = versions
+            .iter()
+            .map(|v| self.keys.version(symbol, *v))
+            .collect();
+        let values = self.storage.get_many(&keys).await?;
+        let mut records = Vec::with_capacity(values.len());
+        for (key, value) in keys.iter().zip(values) {
+            if let Some(bytes) = value {
+                let record: VersionRecord = from_json(key, &bytes)?;
+                check_format(key, record.format_version)?;
+                records.push(record);
+            }
+        }
+        Ok(records)
     }
 
     async fn latest(&self, symbol: &str) -> Result<Option<VersionRecord>> {
@@ -307,12 +441,16 @@ impl Library {
 
     async fn all_snapshots(&self) -> Result<Vec<SnapshotRecord>> {
         let keys = self.storage.list(&self.keys.snapshots_prefix()).await?;
-        let records: Vec<Option<SnapshotRecord>> = futures::stream::iter(keys)
-            .map(|k| async move { self.get_json::<SnapshotRecord>(&k).await })
-            .buffered(IO_CONCURRENCY)
-            .try_collect()
-            .await?;
-        Ok(records.into_iter().flatten().collect())
+        let values = self.storage.get_many(&keys).await?;
+        let mut records = Vec::with_capacity(values.len());
+        for (key, value) in keys.iter().zip(values) {
+            if let Some(bytes) = value {
+                let record: SnapshotRecord = from_json(key, &bytes)?;
+                check_format(key, record.format_version)?;
+                records.push(record);
+            }
+        }
+        Ok(records)
     }
 
     // ---------------------------------------------------------------- write path
@@ -324,7 +462,7 @@ impl Library {
         frame: &Frame,
         groups: &[Vec<usize>],
         row_offset: u64,
-    ) -> Result<Vec<SegmentEntry>> {
+    ) -> Result<WrittenSegments> {
         let fields: Vec<FieldRef> = frame.schema.fields().iter().cloned().collect();
         let schema = frame::bare_schema(fields.clone());
         let batches = frame
@@ -350,10 +488,16 @@ impl Library {
                     cols.push(0);
                 }
                 cols.extend(positions);
-                let segment_schema = frame::bare_schema(cols.iter().map(|&i| fields[i].clone()));
+                let mut segment_fields = Vec::with_capacity(cols.len());
+                let mut arrays = Vec::with_capacity(cols.len());
+                for &i in &cols {
+                    let (field, array) = frame::physical(&fields[i], chunk.column(i))?;
+                    segment_fields.push(field);
+                    arrays.push(array);
+                }
                 let batch = RecordBatch::try_new_with_options(
-                    segment_schema,
-                    cols.iter().map(|&i| chunk.column(i).clone()).collect(),
+                    frame::bare_schema(segment_fields),
+                    arrays,
                     &RecordBatchOptions::new().with_row_count(Some(chunk.num_rows())),
                 )?;
                 let entry = SegmentEntry {
@@ -363,6 +507,7 @@ impl Library {
                     group,
                     index_start,
                     index_end,
+                    offset: None,
                 };
                 jobs.push((entry, batch));
             }
@@ -371,24 +516,46 @@ impl Library {
 
         let compression = self.options.compression;
         let storage = self.storage.clone();
-        let written: Vec<SegmentEntry> = futures::stream::iter(jobs)
+        let batched = storage.prefers_batched_writes();
+        let mut encoded = futures::stream::iter(jobs)
             .map(|(entry, batch)| {
                 let storage = storage.clone();
                 tokio::spawn(async move {
-                    let bytes = codec::encode_batch(&batch, compression)?;
+                    let bytes = codec::encode_segment(&batch, compression)?;
+                    if batched {
+                        return Ok::<_, QdbError>((entry, Some(bytes)));
+                    }
                     storage.put(&entry.key, bytes, PutMode::CreateNew).await?;
-                    Ok::<_, QdbError>(entry)
+                    Ok((entry, None))
                 })
             })
-            .buffered(IO_CONCURRENCY)
-            .map(|joined| {
-                joined.map_err(|e| QdbError::Storage(StorageError::Backend(e.to_string())))?
-            })
-            .try_collect()
-            .await?;
-        Ok(written)
+            .buffered(IO_CONCURRENCY);
+        // Local transactional stores: segments are written in batches of ~32 MB.
+        let mut written = Vec::new();
+        let mut pending: Vec<(String, bytes::Bytes, PutMode)> = Vec::new();
+        let mut pending_bytes = 0;
+        while let Some(joined) = encoded.next().await {
+            let (entry, bytes) =
+                joined.map_err(|e| QdbError::Storage(StorageError::Backend(e.to_string())))??;
+            if let Some(bytes) = bytes {
+                pending_bytes += bytes.len();
+                pending.push((entry.key.clone(), bytes, PutMode::CreateNew));
+                if pending_bytes >= BATCH_WRITE_BYTES {
+                    self.storage.put_many(std::mem::take(&mut pending)).await?;
+                    pending_bytes = 0;
+                }
+            }
+            written.push(entry);
+        }
+        Ok(WrittenSegments {
+            segments: written,
+            unflushed: pending,
+        })
     }
 
+    /// Serialize an index object. It is written immediately on stores without batched
+    /// writes, otherwise together with the version record in [`Library::commit`].
+    #[allow(clippy::too_many_arguments)]
     async fn put_index(
         &self,
         symbol: &str,
@@ -397,29 +564,51 @@ impl Library {
         num_rows: u64,
         column_groups: Vec<Vec<usize>>,
         segments: Vec<SegmentEntry>,
-    ) -> Result<String> {
+        unflushed: Vec<(String, bytes::Bytes, PutMode)>,
+    ) -> Result<PendingIndex> {
+        let windowed = segments.iter().any(|s| s.offset.is_some());
         let record = IndexRecord {
-            format_version: FORMAT_VERSION,
+            format_version: if windowed {
+                WINDOWED_INDEX_FORMAT_VERSION
+            } else {
+                BASE_FORMAT_VERSION
+            },
             schema: codec::encode_schema(schema)?,
             index_column,
             num_rows,
             column_groups,
             segments,
         };
-        let key = self.keys.new_index(symbol);
-        self.storage
-            .put(&key, to_json(&record), PutMode::CreateNew)
-            .await?;
-        Ok(key)
+        let pending = PendingIndex {
+            key: self.keys.new_index(symbol),
+            bytes: to_json(&record),
+            unflushed,
+        };
+        if !self.storage.prefers_batched_writes() {
+            self.storage
+                .put(&pending.key, pending.bytes.clone(), PutMode::CreateNew)
+                .await?;
+        }
+        Ok(pending)
     }
 
-    /// Atomically create the next version. `make` receives the version number.
+    /// Atomically create the next version. `make` receives the version number. On stores
+    /// with batched writes the index, version record and symbol entry go in one transaction.
     async fn commit(
         &self,
         symbol: &str,
         base: Base,
+        index: Option<&PendingIndex>,
         make: impl Fn(u64) -> VersionRecord,
     ) -> Result<VersionRecord> {
+        let batched = self.storage.prefers_batched_writes();
+        let symbol_entry = || {
+            (
+                self.keys.symbol(symbol),
+                bytes::Bytes::from(symbol.to_string()),
+                PutMode::Overwrite,
+            )
+        };
         for _ in 0..MAX_COMMIT_ATTEMPTS {
             let next = match base {
                 Base::Any => self
@@ -431,21 +620,31 @@ impl Library {
             };
             let record = make(next);
             let key = self.keys.version(symbol, next);
-            match self
-                .storage
-                .put(&key, to_json(&record), PutMode::CreateNew)
-                .await
-            {
-                Ok(()) => {
-                    self.storage
-                        .put(
-                            &self.keys.symbol(symbol),
-                            bytes::Bytes::from(symbol.to_string()),
-                            PutMode::Overwrite,
-                        )
-                        .await?;
-                    return Ok(record);
+            let attempt = if batched {
+                let mut items = Vec::new();
+                if let Some(index) = index {
+                    items.extend(index.unflushed.iter().cloned());
+                    items.push((index.key.clone(), index.bytes.clone(), PutMode::CreateNew));
                 }
+                items.push((key, to_json(&record), PutMode::CreateNew));
+                items.push(symbol_entry());
+                self.storage.put_many(items).await
+            } else {
+                match self
+                    .storage
+                    .put(&key, to_json(&record), PutMode::CreateNew)
+                    .await
+                {
+                    Ok(()) => {
+                        let (k, v, mode) = symbol_entry();
+                        self.storage.put(&k, v, mode).await
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            match attempt {
+                Ok(()) => return Ok(record),
+                // Index keys are fresh UUIDs, so a conflict is always the version record.
                 Err(StorageError::AlreadyExists(_)) if matches!(base, Base::Any) => continue,
                 Err(StorageError::AlreadyExists(_)) => {
                     return Err(QdbError::ConcurrentModification(format!(
@@ -466,9 +665,10 @@ impl Library {
         symbol: &str,
         base: Base,
         new_keys: Vec<String>,
+        index: &PendingIndex,
         make: impl Fn(u64) -> VersionRecord,
     ) -> Result<VersionRecord> {
-        match self.commit(symbol, base, make).await {
+        match self.commit(symbol, base, Some(index), make).await {
             Ok(record) => Ok(record),
             Err(e) => {
                 let _ = self.storage.delete_many(&new_keys).await;
@@ -489,7 +689,7 @@ impl Library {
         let symbol = symbol.to_string();
         let index_key = index_key.to_string();
         move |version| VersionRecord {
-            format_version: FORMAT_VERSION,
+            format_version: BASE_FORMAT_VERSION,
             symbol: symbol.clone(),
             version,
             created_ns: now_ns(),
@@ -515,29 +715,30 @@ impl Library {
             frame.has_index,
             self.options.columns_per_segment,
         );
-        let segments = self.write_segments(symbol, &frame, &groups, 0).await?;
-        let mut new_keys: Vec<String> = segments.iter().map(|s| s.key.clone()).collect();
-        let index_key = self
+        let written = self.write_segments(symbol, &frame, &groups, 0).await?;
+        let mut new_keys: Vec<String> = written.segments.iter().map(|s| s.key.clone()).collect();
+        let index = self
             .put_index(
                 symbol,
                 &frame.schema,
                 options.index_column.clone(),
                 frame.num_rows as u64,
                 groups,
-                segments,
+                written.segments,
+                written.unflushed,
             )
             .await?;
-        new_keys.push(index_key.clone());
+        new_keys.push(index.key.clone());
         let make = self.version_template(
             symbol,
-            &index_key,
+            &index.key,
             frame.num_rows as u64,
             options.index_column.clone(),
             options.metadata,
             options.normalization,
         );
         let record = self
-            .commit_or_cleanup(symbol, Base::Any, new_keys, make)
+            .commit_or_cleanup(symbol, Base::Any, new_keys, &index, make)
             .await?;
         if options.prune_previous_versions {
             self.prune_previous_versions(symbol).await?;
@@ -580,14 +781,14 @@ impl Library {
                 )));
             }
         }
-        let new_segments = self
+        let written = self
             .write_segments(symbol, &frame, &index.column_groups, index.num_rows)
             .await?;
-        let mut new_keys: Vec<String> = new_segments.iter().map(|s| s.key.clone()).collect();
+        let mut new_keys: Vec<String> = written.segments.iter().map(|s| s.key.clone()).collect();
         let num_rows = index.num_rows + frame.num_rows as u64;
         let mut segments = index.segments;
-        segments.extend(new_segments);
-        let index_key = self
+        segments.extend(written.segments);
+        let index = self
             .put_index(
                 symbol,
                 &schema,
@@ -595,19 +796,26 @@ impl Library {
                 num_rows,
                 index.column_groups,
                 segments,
+                written.unflushed,
             )
             .await?;
-        new_keys.push(index_key.clone());
+        new_keys.push(index.key.clone());
         let make = self.version_template(
             symbol,
-            &index_key,
+            &index.key,
             num_rows,
             index_column,
             options.metadata,
             prev.normalization.clone().or(options.normalization),
         );
         let record = self
-            .commit_or_cleanup(symbol, Base::Exactly(Some(prev.version)), new_keys, make)
+            .commit_or_cleanup(
+                symbol,
+                Base::Exactly(Some(prev.version)),
+                new_keys,
+                &index,
+                make,
+            )
             .await?;
         if options.prune_previous_versions {
             self.prune_previous_versions(symbol).await?;
@@ -693,12 +901,18 @@ impl Library {
             (None, _, _) => (i64::MAX, i64::MIN), // empty data, no range: nothing replaced
         };
 
+        // Slices entirely before/after the range are kept. Overlapping slices keep their
+        // untouched rows in place as windows of the same segment files; only the index column
+        // is read to find the window boundaries, and only the new rows are written.
         let bare = frame::bare_schema(schema.fields().iter().cloned());
+        let small_window = (self.options.rows_per_segment / 8).max(1);
         let all_fields: Vec<usize> = (0..schema.fields().len()).collect();
-        let mut before: Vec<SegmentEntry> = Vec::new();
-        let mut after: Vec<SegmentEntry> = Vec::new();
-        let mut head_parts: Vec<RecordBatch> = Vec::new();
-        let mut tail_parts: Vec<RecordBatch> = Vec::new();
+        let mut head_rows: Vec<RecordBatch> = Vec::new();
+        let mut tail_rows: Vec<RecordBatch> = Vec::new();
+        let mut before: Vec<Vec<SegmentEntry>> = Vec::new();
+        let mut head: Vec<Vec<SegmentEntry>> = Vec::new();
+        let mut tail: Vec<Vec<SegmentEntry>> = Vec::new();
+        let mut after: Vec<Vec<SegmentEntry>> = Vec::new();
         for slice in row_slices(&index) {
             let first = &slice[0];
             let (lo, hi) = (
@@ -706,54 +920,74 @@ impl Library {
                 first.index_end.unwrap_or(i64::MAX),
             );
             if hi < start {
-                before.extend(slice.iter().cloned());
+                before.push(slice.to_vec());
             } else if lo > end {
-                after.extend(slice.iter().cloned());
+                after.push(slice.to_vec());
             } else {
-                let batch = self
-                    .fetch_slice(&index, &schema, slice, &all_fields)
-                    .await?;
-                let batch = frame::with_schema(&batch, &bare)?;
-                let ns = frame::index_ns(batch.column(0).as_ref())?;
+                let idx = self.fetch_slice(&index, &schema, slice, &[0]).await?;
+                let ns = frame::index_ns(idx.column(0).as_ref())?;
                 let keep_head = ns.partition_point(|v| *v < start);
                 let keep_tail_from = ns.partition_point(|v| *v <= end);
+                let tail_len = ns.len() - keep_tail_from;
+                // Small leftovers are rewritten with the new rows rather than kept as windows,
+                // which bounds fragmentation from repeated small updates.
+                let small_head = keep_head > 0 && keep_head < small_window;
+                let small_tail = tail_len > 0 && tail_len < small_window;
+                let full = if small_head || small_tail {
+                    let batch = self
+                        .fetch_slice(&index, &schema, slice, &all_fields)
+                        .await?;
+                    Some(frame::with_schema(&batch, &bare)?)
+                } else {
+                    None
+                };
                 if keep_head > 0 {
-                    head_parts.push(batch.slice(0, keep_head));
+                    match &full {
+                        Some(batch) if small_head => head_rows.push(batch.slice(0, keep_head)),
+                        _ => head.push(windows(slice, 0, keep_head, &ns)),
+                    }
                 }
-                if keep_tail_from < ns.len() {
-                    tail_parts.push(batch.slice(keep_tail_from, ns.len() - keep_tail_from));
+                if tail_len > 0 {
+                    match &full {
+                        Some(batch) if small_tail => {
+                            tail_rows.push(batch.slice(keep_tail_from, tail_len));
+                        }
+                        _ => tail.push(windows(slice, keep_tail_from, ns.len(), &ns)),
+                    }
                 }
             }
         }
 
-        let mut middle_batches = head_parts;
+        let mut middle = head_rows;
         for batch in &frame.batches {
-            middle_batches.push(frame::with_schema(batch, &bare)?);
+            middle.push(frame::with_schema(batch, &bare)?);
         }
-        middle_batches.extend(tail_parts);
-        let middle = Frame {
-            num_rows: middle_batches.iter().map(RecordBatch::num_rows).sum(),
+        middle.extend(tail_rows);
+        let data = Frame {
+            num_rows: middle.iter().map(RecordBatch::num_rows).sum(),
+            batches: middle,
             schema: bare.clone(),
-            batches: middle_batches,
             has_index: true,
         };
-
-        let rows_before = before.last().map_or(0, |s| s.row_end);
-        let new_segments = self
-            .write_segments(symbol, &middle, &index.column_groups, rows_before)
+        let written = self
+            .write_segments(symbol, &data, &index.column_groups, 0)
             .await?;
-        let mut new_keys: Vec<String> = new_segments.iter().map(|s| s.key.clone()).collect();
-        let after_start = rows_before + middle.num_rows as u64;
-        let shift_from = after.first().map_or(0, |s| s.row_start);
-        let mut segments = before;
-        segments.extend(new_segments);
-        for mut seg in after {
-            seg.row_start = seg.row_start - shift_from + after_start;
-            seg.row_end = seg.row_end - shift_from + after_start;
-            segments.push(seg);
-        }
-        let num_rows = segments.last().map_or(0, |s| s.row_end).max(after_start);
-        let index_key = self
+        let mut new_keys: Vec<String> = written.segments.iter().map(|s| s.key.clone()).collect();
+        let data_slices: Vec<Vec<SegmentEntry>> = written
+            .segments
+            .chunk_by(|a, b| a.row_start == b.row_start)
+            .map(<[SegmentEntry]>::to_vec)
+            .collect();
+        let segments = renumber(
+            before
+                .into_iter()
+                .chain(head)
+                .chain(data_slices)
+                .chain(tail)
+                .chain(after),
+        );
+        let num_rows = segments.last().map_or(0, |s| s.row_end);
+        let index = self
             .put_index(
                 symbol,
                 &schema,
@@ -761,19 +995,26 @@ impl Library {
                 num_rows,
                 index.column_groups,
                 segments,
+                written.unflushed,
             )
             .await?;
-        new_keys.push(index_key.clone());
+        new_keys.push(index.key.clone());
         let make = self.version_template(
             symbol,
-            &index_key,
+            &index.key,
             num_rows,
             Some(index_column),
             options.metadata,
             prev.normalization.clone().or(options.normalization),
         );
         let record = self
-            .commit_or_cleanup(symbol, Base::Exactly(Some(prev.version)), new_keys, make)
+            .commit_or_cleanup(
+                symbol,
+                Base::Exactly(Some(prev.version)),
+                new_keys,
+                &index,
+                make,
+            )
             .await?;
         if options.prune_previous_versions {
             self.prune_previous_versions(symbol).await?;
@@ -799,7 +1040,7 @@ impl Library {
             metadata,
             prev.normalization.clone(),
         );
-        self.commit(symbol, Base::Exactly(Some(prev.version)), make)
+        self.commit(symbol, Base::Exactly(Some(prev.version)), None, make)
             .await
     }
 
@@ -813,8 +1054,25 @@ impl Library {
         slice: &[SegmentEntry],
         fields: &[usize],
     ) -> Result<RecordBatch> {
+        let (mut batches, _) = self
+            .fetch_slices(index, schema, &[slice], fields, false)
+            .await?;
+        Ok(batches.pop().expect("one batch per slice"))
+    }
+
+    /// Fetch row slices, returning for each the schema positions in `fields`, in order.
+    ///
+    /// Segments are fetched in groups with one `get_many` each (one LMDB transaction) and
+    /// decoded in parallel; small segments are decoded inline to avoid a thread hop.
+    async fn fetch_slices(
+        &self,
+        index: &IndexRecord,
+        schema: &SchemaRef,
+        slices: &[&[SegmentEntry]],
+        fields: &[usize],
+        views: bool,
+    ) -> Result<(Vec<RecordBatch>, Vec<std::ops::Range<usize>>)> {
         let has_index = index.index_column.is_some();
-        let rows = (slice[0].row_end - slice[0].row_start) as usize;
         // Where each schema position lives: (group, column within the segment).
         let mut location: HashMap<usize, (usize, usize)> = HashMap::new();
         for (g, positions) in index.column_groups.iter().enumerate() {
@@ -822,84 +1080,133 @@ impl Library {
                 location.insert(p, (g, j + usize::from(has_index)));
             }
         }
+        let locate = |f: usize| -> Option<(usize, usize)> {
+            if has_index && f == 0 {
+                Some((0, 0))
+            } else {
+                location.get(&f).copied()
+            }
+        };
         let mut per_group: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for &f in fields {
-            let (g, col) = if has_index && f == 0 {
-                (0, 0)
-            } else {
-                *location
-                    .get(&f)
-                    .ok_or_else(|| QdbError::corrupt(&slice[0].key, "column missing from layout"))?
-            };
+            let (g, col) = locate(f)
+                .ok_or_else(|| QdbError::corrupt("index", "column missing from layout"))?;
             per_group.entry(g).or_default().push(col);
         }
-
-        let fetches = per_group.into_iter().map(|(g, mut cols)| {
+        for cols in per_group.values_mut() {
             cols.sort_unstable();
             cols.dedup();
-            let segment = slice
-                .iter()
-                .find(|s| s.group == g)
-                .cloned()
-                .ok_or_else(|| QdbError::corrupt(&slice[0].key, format!("missing group {g}")));
+        }
+
+        let mut files: Vec<FileJob> = Vec::new();
+        let mut by_file: HashMap<(String, Vec<usize>), usize> = HashMap::new();
+        for (i, slice) in slices.iter().enumerate() {
+            let rows = (slice[0].row_end - slice[0].row_start) as usize;
+            for (&g, cols) in &per_group {
+                let segment = slice.iter().find(|s| s.group == g).ok_or_else(|| {
+                    QdbError::corrupt(&slice[0].key, format!("missing group {g}"))
+                })?;
+                let window = segment.offset.map(|o| (o as usize, rows));
+                let at = *by_file
+                    .entry((segment.key.clone(), cols.clone()))
+                    .or_insert_with(|| {
+                        files.push(FileJob {
+                            key: segment.key.clone(),
+                            cols: cols.clone(),
+                            uses: Vec::new(),
+                        });
+                        files.len() - 1
+                    });
+                files[at].uses.push((i, g, window));
+            }
+        }
+
+        // LMDB: zero-copy batched fetches in one transaction each, one batch prefetched.
+        // Other stores: independent fetches, a bounded number in flight.
+        let pinned = self.storage.values_pin_storage();
+        let (copy, keep_range) = (pinned && !views, pinned && views);
+        // View-mode results keep every fetched value pinned until the read returns. A second
+        // transaction opened while one is held can wait behind a map resize, while that
+        // resize waits for the held one, so view-mode reads fetch everything in a single
+        // transaction.
+        let (batch_size, in_flight) = if pinned && views {
+            (files.len().max(1), 1)
+        } else if pinned {
+            (FETCH_BATCH, 2)
+        } else {
+            (1, IO_CONCURRENCY)
+        };
+        let decode_concurrency = std::thread::available_parallelism().map_or(4, |n| n.get() * 2);
+        let mut batches: Vec<Vec<FileJob>> = Vec::new();
+        for file in files {
+            match batches.last_mut() {
+                Some(b) if b.len() < batch_size => b.push(file),
+                _ => batches.push(vec![file]),
+            }
+        }
+        let fetches = batches.into_iter().map(|batch| {
             let storage = self.storage.clone();
             async move {
-                let segment = segment?;
-                let bytes = storage
-                    .get(&segment.key)
-                    .await?
-                    .ok_or_else(|| QdbError::corrupt(&segment.key, "segment is missing"))?;
-                let key = segment.key.clone();
-                let batch = tokio::task::spawn_blocking(move || {
-                    codec::decode_batch(&key, bytes, Some(cols.clone())).map(|b| (cols, b))
-                })
-                .await
-                .map_err(|e| QdbError::Storage(StorageError::Backend(e.to_string())))??;
-                Ok::<_, QdbError>((g, batch))
+                let keys: Vec<String> = batch.iter().map(|j| j.key.clone()).collect();
+                let values = storage.get_many(&keys).await?;
+                Ok::<_, QdbError>(futures::stream::iter(
+                    batch.into_iter().zip(values).map(Ok::<_, QdbError>),
+                ))
             }
         });
-        let decoded: Vec<(usize, (Vec<usize>, RecordBatch))> =
-            futures::future::try_join_all(fetches).await?;
-        let mut columns: HashMap<(usize, usize), arrow_array::ArrayRef> = HashMap::new();
-        for (g, (cols, batch)) in decoded {
+        let decoded: Vec<(Vec<Decoded>, Option<std::ops::Range<usize>>)> =
+            futures::stream::iter(fetches)
+                .buffered(in_flight)
+                .try_flatten()
+                .map(move |item: Result<(FileJob, Option<bytes::Bytes>)>| {
+                    decode_file(item, copy, keep_range)
+                })
+                .buffered(decode_concurrency)
+                .try_collect()
+                .await?;
+        let mut ranges: Vec<std::ops::Range<usize>> =
+            decoded.iter().filter_map(|(_, r)| r.clone()).collect();
+        ranges.sort_by_key(|r| r.start);
+
+        let mut columns: HashMap<(usize, usize, usize), arrow_array::ArrayRef> = HashMap::new();
+        for (slice, group, cols, batch) in decoded.into_iter().flat_map(|(parts, _)| parts) {
             for (k, col) in cols.into_iter().enumerate() {
-                columns.insert((g, col), batch.column(k).clone());
+                columns.insert((slice, group, col), batch.column(k).clone());
             }
         }
 
         let out_fields: Vec<FieldRef> =
             fields.iter().map(|&f| schema.fields()[f].clone()).collect();
-        let arrays = fields
+        let out_schema = frame::bare_schema(out_fields.clone());
+        slices
             .iter()
-            .map(|&f| {
-                let loc = if has_index && f == 0 {
-                    (0, 0)
-                } else {
-                    location[&f]
-                };
-                columns
-                    .get(&loc)
-                    .cloned()
-                    .ok_or_else(|| QdbError::corrupt(&slice[0].key, "decoded column missing"))
+            .enumerate()
+            .map(|(i, slice)| {
+                let rows = (slice[0].row_end - slice[0].row_start) as usize;
+                let arrays = fields
+                    .iter()
+                    .zip(&out_fields)
+                    .map(|(&f, field)| {
+                        let (g, col) = locate(f).expect("located above");
+                        let array = columns.get(&(i, g, col)).cloned().ok_or_else(|| {
+                            QdbError::corrupt(&slice[0].key, "decoded column missing")
+                        })?;
+                        // Older segments may hold a column as Null before its type was known.
+                        if array.data_type() == field.data_type() {
+                            Ok(array)
+                        } else {
+                            Ok(arrow_cast::cast(&array, field.data_type())?)
+                        }
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(RecordBatch::try_new_with_options(
+                    out_schema.clone(),
+                    arrays,
+                    &RecordBatchOptions::new().with_row_count(Some(rows)),
+                )?)
             })
-            .collect::<Result<Vec<_>>>()?;
-        // Older segments may hold a column as Null before its real type was known.
-        let arrays = arrays
-            .into_iter()
-            .zip(&out_fields)
-            .map(|(array, field)| {
-                if array.data_type() == field.data_type() {
-                    Ok(array)
-                } else {
-                    Ok(arrow_cast::cast(&array, field.data_type())?)
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(RecordBatch::try_new_with_options(
-            frame::bare_schema(out_fields),
-            arrays,
-            &RecordBatchOptions::new().with_row_count(Some(rows)),
-        )?)
+            .collect::<Result<Vec<_>>>()
+            .map(|batches| (batches, ranges))
     }
 
     pub async fn read(&self, symbol: &str, options: ReadOptions) -> Result<ReadResult> {
@@ -943,13 +1250,8 @@ impl Library {
             })
             .collect();
 
-        let fetches: Vec<_> = selected
-            .iter()
-            .map(|slice| self.fetch_slice(&index, &schema, slice, &fields))
-            .collect();
-        let batches: Vec<RecordBatch> = futures::stream::iter(fetches)
-            .buffered(IO_CONCURRENCY)
-            .try_collect()
+        let (batches, view_ranges) = self
+            .fetch_slices(&index, &schema, &selected, &fields, options.allow_views)
             .await?;
 
         let out_schema = Arc::new(Schema::new_with_metadata(
@@ -984,6 +1286,7 @@ impl Library {
             schema: out_schema,
             batches: out,
             first_row: first_row.unwrap_or(row_lo),
+            view_ranges,
         })
     }
 
@@ -1081,28 +1384,38 @@ impl Library {
         if removed.is_empty() {
             return Ok(());
         }
+        let removed_numbers: HashSet<u64> = removed.iter().map(|r| r.version).collect();
+        let remaining_numbers: Vec<u64> = self
+            .version_numbers(symbol)
+            .await?
+            .into_iter()
+            .filter(|v| !removed_numbers.contains(v))
+            .collect();
+        let mut retained = self.load_versions(symbol, &remaining_numbers).await?;
+        for snapshot in self.all_snapshots().await? {
+            retained.extend(snapshot.versions.into_iter().filter(|v| v.symbol == symbol));
+        }
+        // Work out the garbage before deleting anything: if a retained index cannot be read
+        // (for example one written by a newer QDB), nothing is removed.
+        let garbage = self.unreachable(&removed, &retained).await?;
         let version_keys: Vec<String> = removed
             .iter()
             .map(|r| self.keys.version(symbol, r.version))
             .collect();
         self.storage.delete_many(&version_keys).await?;
-
-        let remaining_numbers = self.version_numbers(symbol).await?;
-        if remaining_numbers.is_empty() {
+        if self.version_numbers(symbol).await?.is_empty() {
             self.storage.delete(&self.keys.symbol(symbol)).await?;
         }
-        let mut retained = self.load_versions(symbol, &remaining_numbers).await?;
-        for snapshot in self.all_snapshots().await? {
-            retained.extend(snapshot.versions.into_iter().filter(|v| v.symbol == symbol));
-        }
-        self.delete_unreachable(&removed, &retained).await
+        self.storage.delete_many(&garbage).await?;
+        Ok(())
     }
 
-    async fn delete_unreachable(
+    /// Keys reachable from `removed` but not from `retained`, sorted.
+    async fn unreachable(
         &self,
         removed: &[VersionRecord],
         retained: &[VersionRecord],
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         let keep = self.reachable(retained).await?;
         let mut garbage: Vec<String> = self
             .reachable(removed)
@@ -1111,8 +1424,7 @@ impl Library {
             .filter(|k| !keep.contains(k))
             .collect();
         garbage.sort();
-        self.storage.delete_many(&garbage).await?;
-        Ok(())
+        Ok(garbage)
     }
 
     /// Delete a symbol (all live versions). Versions captured in snapshots stay readable
@@ -1174,7 +1486,7 @@ impl Library {
             }
         }
         let record = SnapshotRecord {
-            format_version: FORMAT_VERSION,
+            format_version: BASE_FORMAT_VERSION,
             name: name.to_string(),
             created_ns: now_ns(),
             metadata: options.metadata,
@@ -1217,13 +1529,19 @@ impl Library {
 
     pub async fn delete_snapshot(&self, name: &str) -> Result<()> {
         let snapshot = self.load_snapshot(name).await?;
-        self.storage.delete(&self.keys.snapshot(name)).await?;
-        let others = self.all_snapshots().await?;
+        let others: Vec<SnapshotRecord> = self
+            .all_snapshots()
+            .await?
+            .into_iter()
+            .filter(|s| s.name != name)
+            .collect();
         let symbols: HashSet<&str> = snapshot
             .versions
             .iter()
             .map(|v| v.symbol.as_str())
             .collect();
+        // Work out the garbage first so a failure leaves the snapshot in place.
+        let mut garbage = Vec::new();
         for symbol in symbols {
             let removed: Vec<VersionRecord> = snapshot
                 .versions
@@ -1242,8 +1560,10 @@ impl Library {
                         .cloned(),
                 );
             }
-            self.delete_unreachable(&removed, &retained).await?;
+            garbage.extend(self.unreachable(&removed, &retained).await?);
         }
+        self.storage.delete(&self.keys.snapshot(name)).await?;
+        self.storage.delete_many(&garbage).await?;
         Ok(())
     }
 }

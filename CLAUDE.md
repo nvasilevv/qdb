@@ -29,7 +29,10 @@ ruff check python tests && ruff format python tests
 
 - Every behaviour change comes with a test that fails without it.
 - On-disk format changes must update `docs/FORMAT.md`; incompatible ones bump `FORMAT_VERSION`.
-- No blocking work on async tasks: LMDB and Arrow decoding go through `spawn_blocking`.
+- No blocking work on async tasks: LMDB writes and decoding of large segments go through
+  `spawn_blocking`. LMDB reads are the documented exception (zero-copy map lookups, run
+  inline with a non-blocking `try_read` of the resize lock and a blocking-pool fallback);
+  see "Threading" in `docs/ARCHITECTURE.md`.
 - Python bindings release the GIL for every engine call (`run` in `crates/qdb-python/src/lib.rs`).
 - Supported: Python >= 3.11, NumPy >= 2.0, pandas >= 2.2.2, pyarrow >= 16, Polars >= 1.0 (optional).
   CI tests the minimums; keep them working.

@@ -75,6 +75,59 @@ async fn check_backend(storage: Arc<dyn Storage>) {
     assert!(storage.list("lib/").await.unwrap().is_empty());
     assert_eq!(storage.list("lib2/").await.unwrap(), vec!["lib2/x/1"]);
 
+    storage
+        .put_many(vec![
+            (
+                "batch/a".into(),
+                Bytes::from_static(b"A"),
+                PutMode::CreateNew,
+            ),
+            (
+                "batch/b".into(),
+                Bytes::from_static(b"B"),
+                PutMode::Overwrite,
+            ),
+        ])
+        .await
+        .unwrap();
+    let got = storage
+        .get_many(&["batch/b".into(), "batch/none".into(), "batch/a".into()])
+        .await
+        .unwrap();
+    assert_eq!(got[0].as_deref(), Some(&b"B"[..]));
+    assert_eq!(got[1], None);
+    assert_eq!(got[2].as_deref(), Some(&b"A"[..]));
+    // LMDB values pin a read transaction; release them before writes that may grow the map.
+    drop(got);
+    let err = storage
+        .put_many(vec![
+            (
+                "batch/c".into(),
+                Bytes::from_static(b"C"),
+                PutMode::CreateNew,
+            ),
+            (
+                "batch/a".into(),
+                Bytes::from_static(b"A2"),
+                PutMode::CreateNew,
+            ),
+        ])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StorageError::AlreadyExists(_)), "{err:?}");
+    assert_eq!(
+        storage.get("batch/a").await.unwrap().as_deref(),
+        Some(&b"A"[..])
+    );
+    if storage.prefers_batched_writes() {
+        // Transactional backends apply the whole batch or none of it.
+        assert_eq!(storage.get("batch/c").await.unwrap(), None);
+    }
+    storage
+        .delete_many(&["batch/a".into(), "batch/b".into(), "batch/c".into()])
+        .await
+        .unwrap();
+
     let big = Bytes::from(vec![7u8; 3 << 20]);
     storage
         .put("big/obj", big.clone(), PutMode::Overwrite)
@@ -102,6 +155,38 @@ async fn lmdb_backend() {
     let uri = format!("lmdb://{}?map_size=1MB", dir.path().display());
     // A 1 MB map forces the automatic resize path for the 3 MB object.
     check_backend(qdb_storage::open(&uri).unwrap()).await;
+}
+
+#[cfg(feature = "lmdb")]
+#[tokio::test(flavor = "multi_thread")]
+async fn lmdb_growth_waits_for_held_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = format!("lmdb://{}?map_size=1MB", dir.path().display());
+    let storage = qdb_storage::open(&uri).unwrap();
+    assert!(storage.values_pin_storage());
+    storage
+        .put("small", Bytes::from(vec![1u8; 1000]), PutMode::CreateNew)
+        .await
+        .unwrap();
+    let held = storage.get("small").await.unwrap().unwrap();
+    let writer = {
+        let storage = storage.clone();
+        tokio::spawn(async move {
+            // Needs the map to grow, which must wait until `held` is dropped.
+            storage
+                .put("big", Bytes::from(vec![2u8; 4 << 20]), PutMode::CreateNew)
+                .await
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        !writer.is_finished(),
+        "growth must wait for the pinned read"
+    );
+    assert!(held.iter().all(|b| *b == 1));
+    drop(held);
+    writer.await.unwrap().unwrap();
+    assert_eq!(storage.get("big").await.unwrap().unwrap().len(), 4 << 20);
 }
 
 #[cfg(feature = "lmdb")]
@@ -136,4 +221,41 @@ async fn s3_backend() {
         .map(|(_, q)| format!("?{q}"))
         .unwrap_or_default();
     check_backend(qdb_storage::open(&format!("{unique}{query}")).unwrap()).await;
+}
+
+/// Reads run inline on async workers; while a map resize waits for a held value, a new read
+/// must not block the worker (on a single-threaded runtime that would deadlock).
+#[cfg(feature = "lmdb")]
+#[tokio::test(flavor = "current_thread")]
+async fn lmdb_reads_during_growth_do_not_block_the_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = format!("lmdb://{}?map_size=1MB", dir.path().display());
+    let storage = qdb_storage::open(&uri).unwrap();
+    storage
+        .put("small", Bytes::from(vec![1u8; 1000]), PutMode::CreateNew)
+        .await
+        .unwrap();
+    let held = storage.get("small").await.unwrap().unwrap();
+    let writer = {
+        let storage = storage.clone();
+        tokio::spawn(async move {
+            storage
+                .put("big", Bytes::from(vec![2u8; 4 << 20]), PutMode::CreateNew)
+                .await
+        })
+    };
+    // Let the writer reach the resize, which now waits for `held`.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let reader = {
+        let storage = storage.clone();
+        tokio::spawn(async move { storage.get("small").await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    drop(held);
+    let start = std::time::Instant::now();
+    // The reader's value is released before awaiting the writer, in case it needs to resize
+    // again.
+    assert_eq!(reader.await.unwrap().unwrap().unwrap().len(), 1000);
+    writer.await.unwrap().unwrap();
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
 }

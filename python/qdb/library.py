@@ -10,7 +10,7 @@ import pandas as pd
 import pyarrow as pa
 
 from qdb import _qdb
-from qdb._normalization import denormalize, normalize
+from qdb._normalization import block_to_pandas, denormalize, normalize
 from qdb.exceptions import InvalidInput
 from qdb.options import LibraryOptions, OutputFormat
 
@@ -259,12 +259,16 @@ class Library:
         result = self._inner.read(
             symbol,
             columns=None if columns is None else list(columns),
+            pandas_block=fmt is OutputFormat.PANDAS,
             **_as_of(as_of),
             **kwargs,
         )
         info = result.version
-        table = pa.table(result.take_table())
-        data = denormalize(table, info.normalization, info.index_column, result.first_row, fmt)
+        if result.has_block:
+            data = block_to_pandas(result, info.normalization, info.index_column, result.first_row)
+        else:
+            table = pa.table(result.take_table())
+            data = denormalize(table, info.normalization, info.index_column, result.first_row, fmt)
         return self._item(info, data)
 
     def read(
