@@ -1,52 +1,51 @@
 # QDB vs ArcticDB 6.28.3
 
-## Current results (branch `perf/arcticdb-parity`)
+## Current results (branch `perf/arcticdb-parity`, commit a33947e)
 
 Four harness rounds with the engine order alternated (QDB first in rounds 1 and 3, ArcticDB
-first in rounds 2 and 4), each engine in its own process under a 2.8 GB memory cap. Values
-are medians over the four rounds in ms; ratio = ArcticDB time ÷ QDB time (above 1 means QDB
-is faster). Raw data, with per-round numbers, the order of each round and the run's
-provenance: `results/2026-11-09-alternating-rounds4.json`. This run predates the harness
-recording individual timing samples and extension hashes, and data equality was checked
-separately (`--verify --rounds 0`) rather than in the same invocation; later runs record
-all of these.
+first in rounds 2 and 4), each engine in its own process under a 2.8 GB memory cap, preceded
+by a data equality check of both engines (`--verify --rounds 4`). Values are medians over
+the four rounds in ms; ratio = ArcticDB time ÷ QDB time (above 1 means QDB is faster). Raw
+data, with every timing sample, the order of each round, the command, the source revision,
+the CPU and the hash of each engine's native extension:
+`results/2026-11-09-verified-alternating-rounds4.json`.
 
 | Group | Operation | ArcticDB | QDB | Ratio |
 |---|---|---:|---:|---:|
-| Bulk reads | read numeric 5M × 10 → pandas | 82.0 | 20.7 | 3.96 |
-| | → pyarrow | 41.2 | 37.3 | 1.10 |
-| | → polars | 43.3 | 38.1 | 1.14 |
-| | read 2 of 10 columns | 17.2 | 8.7 | 1.98 |
-| | read Polars-written → polars | 40.0 | 35.0 | 1.14 |
-| | read strings → pandas | 99.2 | 90.8 | 1.09 |
-| | read strings → pyarrow | 25.5 | 17.9 | 1.43 |
-| | read wide 10k × 2,000 | 42.2 | 17.7 | 2.39 |
-| | read 10 of 2,000 columns | 10.5 | 6.6 | 1.58 |
-| Bulk writes | write numeric 5M × 10 | 634 | 681 | 0.93 ¹ |
-| | write Polars 5M × 10 | 666 | 664 | 1.00 |
-| | write strings 1M × 3 | 93.0 | 95.3 | 0.98 |
-| | write wide 10k × 2,000 | 294 | 281 | 1.05 |
-| | update 10k rows | 8.01 | 5.33 | 1.50 |
-| Small / partial reads | date_range 1% / row_range 1% | 3.5 / 3.4 | 1.5 / 1.4 | 2.4 |
-| | head(100) / tail(100) | 4.0 / 3.8 | 1.2 / 1.2 | 3.3-3.4 |
-| | read 30 appended slices | 2.80 | 1.92 | 1.46 |
-| | read small symbol | 1.68 | 1.33 | 1.26 |
-| Per-call overhead | read_metadata | 0.38 | 0.11 | 3.5 |
-| | append 1k rows | 6.16 | 3.58 | 1.72 |
-| | write small symbol | 7.51 | 3.62 | 2.08 |
-| | list_versions (~40) | 0.57 | 0.34 | 1.68 |
-| | list_symbols (300) | 0.46 | 0.12 | 4.0 |
+| Bulk reads | read numeric 5M × 10 → pandas | 75.4 | 21.2 | 3.55 |
+| | → pyarrow | 41.0 | 34.4 | 1.19 |
+| | → polars | 41.4 | 36.7 | 1.13 |
+| | read 2 of 10 columns | 17.9 | 8.4 | 2.13 |
+| | read Polars-written → polars | 41.3 | 35.9 | 1.15 |
+| | read strings → pandas | 99.2 | 87.5 | 1.13 |
+| | read strings → pyarrow | 24.5 | 17.0 | 1.44 |
+| | read wide 10k × 2,000 | 40.9 | 16.6 | 2.47 |
+| | read 10 of 2,000 columns | 10.6 | 7.0 | 1.53 |
+| Bulk writes | write numeric 5M × 10 | 629 | 706 | 0.89 ¹ |
+| | write Polars 5M × 10 | 653 | 653 | 1.00 |
+| | write strings 1M × 3 | 92.2 | 89.9 | 1.03 |
+| | write wide 10k × 2,000 | 290 | 277 | 1.05 |
+| | update 10k rows | 7.80 | 5.00 | 1.56 |
+| Small / partial reads | date_range 1% / row_range 1% | 3.7 / 3.4 | 1.5 / 1.4 | 2.5 |
+| | head(100) / tail(100) | 3.9 / 3.8 | 1.2 / 1.2 | 3.3 |
+| | read 30 appended slices | 2.94 | 2.01 | 1.46 |
+| | read small symbol | 1.63 | 1.30 | 1.26 |
+| Per-call overhead | read_metadata | 0.38 | 0.11 | 3.6 |
+| | append 1k rows | 6.31 | 3.61 | 1.75 |
+| | write small symbol | 7.30 | 3.68 | 1.98 |
+| | list_versions (~40) | 0.59 | 0.36 | 1.66 |
+| | list_symbols (300) | 0.45 | 0.12 | 3.9 |
 | Disk | numeric 5M × 10 | 434 MB | 440 MB | 0.98 |
 
-¹ QDB's numeric write time fell every round regardless of order (803, 693, 669, 665 ms)
-while ArcticDB's stayed at 604-650 ms, so the per-round ratios were 0.79, 0.87, 0.95 and
-0.98. The first round looks like a warm-up effect, but on this data QDB's numeric bulk write
-is slightly behind ArcticDB, not ahead. The other bulk writes varied between 0.92 and 1.22
-per round.
+¹ Per-round ratios 0.87, 0.84, 0.92 and 0.94 (QDB 671-729 ms, ArcticDB 616-633 ms). An
+earlier alternating-order run of the same engine code (commit 62ef8a1, without per-sample
+provenance) gave 0.93 (0.79-0.98 per round). QDB's numeric bulk write is consistently slower
+than ArcticDB's on this machine: it took 6-18% longer in each round of this run.
 
-**Verdict:** QDB is faster on every read, every small/partial read (1.26-3.4×) and every
-per-call operation (1.7-4.0×), and update is 1.5× faster. Bulk writes are at parity
-(0.98-1.05) except numeric 5M × 10 writes, which are about 7% slower (0.93).
+**Verdict:** QDB is faster on every read (1.13-3.55×), every small/partial read (1.26-3.3×)
+and every per-call operation (1.66-3.9×), and update is 1.56× faster. Bulk writes of Polars,
+string and wide frames are at parity (1.00-1.05). Numeric 5M × 10 writes from pandas are the
+one group behind, at 0.89.
 
 ### Earlier fixed-order run (diagnostic)
 
