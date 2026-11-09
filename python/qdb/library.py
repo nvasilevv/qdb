@@ -342,9 +342,7 @@ class Library:
         if any(c["type"] == "resample" for c in clauses):
             # Resample buckets depend on the index time zone (see _anchor_resamples).
             desc = self.get_description(symbol, as_of)
-            index = desc.index_column
-            tz = getattr(desc.schema.field(index).type, "tz", None) if index else None
-            clauses = _anchor_resamples(clauses, tz, desc.date_range)
+            clauses = _anchor_resamples(clauses, desc.schema, desc.index_column, desc.date_range)
             if as_of is None:
                 version = {"version": desc.version}  # the version the anchors came from
         result = self._inner.query(

@@ -27,7 +27,8 @@ _AGGREGATIONS = ("sum", "mean", "min", "max", "count", "first", "last")
 _ORIGINS = ("epoch", "start", "end", "start_day", "end_day")
 _DAY_NS = 86_400_000_000_000
 _UTC_NAMES = {"UTC", "Etc/UTC", "utc", "Z", "+00:00"}
-_NARROWING = ("filter", "head", "tail", "row_range", "date_range")
+# Clauses after which a resample's rows are not the stored rows.
+_NARROWING = ("filter", "head", "tail", "row_range", "date_range", "groupby", "resample")
 
 
 def _ns(value: Any) -> int:
@@ -404,24 +405,41 @@ def _wire(clauses: list[dict[str, Any]]) -> str:
 
 def _anchor_resamples(
     clauses: list[dict[str, Any]],
-    tz: Any,
+    schema: Any,
+    index: str | None,
     span: tuple[pd.Timestamp, pd.Timestamp] | None,
 ) -> list[dict[str, Any]]:
     """Make resample buckets on a timezone-aware index match pandas.
 
     pandas anchors them in the index's local time: ``origin="epoch"`` is local 1970-01-01
     00:00 and ``start_day``/``end_day`` are local midnights. The engine buckets UTC
-    nanoseconds, so those origins are rewritten as the UTC instants pandas uses (``span`` is
-    the symbol's first and last index value). ``start_day``/``end_day`` after a clause that can
-    drop rows would need the local midnight of rows only the engine sees, so they are
-    rejected; calendar days follow DST, which fixed-length buckets cannot, so they are
-    rejected outside UTC.
+    nanoseconds, so those origins are rewritten as the UTC instants pandas uses.
+
+    Each resample is checked against its *current* index: the stored index (``index``, typed
+    in ``schema``, spanning ``span``), or the key of a preceding group-by. Calendar days follow
+    DST, which fixed-length buckets cannot, so they are rejected outside UTC;
+    ``start_day``/``end_day`` after a clause that changes the rows would need local midnights
+    of rows only the engine sees, so they are rejected too.
     """
-    if tz is None or str(tz) in _UTC_NAMES:
-        return clauses
+    current = index
+    created: set[str] = set()
     out = []
     for position, clause in enumerate(clauses):
-        if clause["type"] != "resample":
+        kind = clause["type"]
+        if kind == "apply":
+            created.add(clause["name"])
+        if kind == "groupby":
+            current = clause["column"]
+        if kind != "resample" or current is None:
+            out.append(clause)  # without an index the engine rejects the resample
+            continue
+        if current in created or current not in schema.names:
+            raise InvalidInput(
+                f"cannot resample on '{current}': it is made by apply, so its time zone is "
+                "not known before the query runs"
+            )
+        tz = getattr(schema.field(current).type, "tz", None)
+        if tz is None or str(tz) in _UTC_NAMES:
             out.append(clause)
             continue
         if clause.get("_calendar_day"):
@@ -436,8 +454,8 @@ def _anchor_resamples(
         elif origin in ("start_day", "end_day"):
             if any(c["type"] in _NARROWING for c in clauses[:position]):
                 raise InvalidInput(
-                    f"origin {origin!r} after a filter, row or date range is not supported on an "
-                    f"index in time zone {tz}; use 'start'/'end' or a timestamp origin"
+                    f"origin {origin!r} after a filter, row or date range or aggregation is not "
+                    f"supported on an index in time zone {tz}; use 'start'/'end' or a timestamp"
                 )
             if span is not None:
                 first, last = span

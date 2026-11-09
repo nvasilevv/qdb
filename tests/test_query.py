@@ -1,5 +1,7 @@
 """QueryBuilder results checked against the same operations in pandas."""
 
+import copy
+
 import numpy as np
 import pandas as pd
 import pyarrow as pa
@@ -243,6 +245,26 @@ def test_local_day_origins_after_narrowing_are_rejected(small_lib):
     grouper = df.resample("3h", origin="start")
     expected = grouper.agg({"v": "sum"})[grouper.size() > 0]
     pd.testing.assert_frame_equal(run(small_lib, q, "tz"), expected, check_freq=False)
+
+
+def test_resample_after_groupby_uses_the_group_keys_time_zone(small_lib):
+    """A timestamp group key becomes the index: its zone, not the stored index's, applies."""
+    stored = pd.date_range("2024-03-09", periods=48, freq="h", tz="UTC", name="ts")
+    keys = pd.date_range("2024-03-09 20:00", periods=12, freq="2h", tz="America/New_York")
+    df = pd.DataFrame({"t": np.repeat(keys, 4), "v": np.arange(48, dtype="int64")}, index=stored)
+    small_lib.write("g", df)
+    grouped = QueryBuilder().groupby("t").agg({"v": "sum"})
+    with pytest.raises(InvalidInput, match="calendar days"):
+        run(small_lib, copy.deepcopy(grouped).resample("1D").agg({"v": "sum"}), "g")
+    q = copy.deepcopy(grouped).resample("5h").agg({"v": "sum"})
+    by_key = df.groupby("t").agg({"v": "sum"})
+    grouper = by_key.resample("5h", origin="epoch")  # QDB, like ArcticDB, defaults to epoch
+    expected = grouper.agg({"v": "sum"})[grouper.size() > 0]
+    pd.testing.assert_frame_equal(run(small_lib, q, "g"), expected, check_freq=False)
+    with pytest.raises(InvalidInput, match="made by apply"):
+        q = QueryBuilder()
+        q = q.apply("t2", q["t"]).groupby("t2").agg({"v": "sum"}).resample("5h")
+        run(small_lib, q.agg({"v": "sum"}), "g")
 
 
 def test_columns_keep_the_requested_order(lib, df):
