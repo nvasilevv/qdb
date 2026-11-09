@@ -13,10 +13,8 @@ from qdb.exceptions import SymbolNotFound
 
 START = datetime(2024, 1, 1)
 # The Polars release from which predicates reach IO plugins in the form QDB pushes down.
-pushdown = pytest.mark.skipif(
-    tuple(int(p) for p in pl.__version__.split(".")[:2]) < (1, 39),
-    reason="index predicates are pushed down with polars>=1.39",
-)
+PUSHDOWN = tuple(int(p) for p in pl.__version__.split(".")[:2]) >= (1, 39)
+pushdown = pytest.mark.skipif(not PUSHDOWN, reason="index filters push down from polars 1.39")
 
 
 def frame(n=20, tz=None, unit="ns"):
@@ -51,7 +49,12 @@ class Spy:
 
 @pytest.fixture
 def ts_lib(small_lib):
-    small_lib.write("p", frame(), index_column="ts")
+    # Written, appended and partly updated (with the same values), so the scan crosses
+    # appended row slices and windows into existing segments.
+    df = frame()
+    small_lib.write("p", df.head(11), index_column="ts")
+    small_lib.append("p", df.tail(9), index_column="ts")
+    small_lib.update("p", df.slice(4, 4), index_column="ts")
     return small_lib
 
 
@@ -141,13 +144,19 @@ def test_pushdown(ts_lib, monkeypatch):
 @pytest.mark.parametrize(
     ("tz", "unit"), [(None, "ns"), ("America/New_York", "ns"), (None, "us"), ("UTC", "ms")]
 )
-def test_index_filter_with_time_zones_and_units(small_lib, tz, unit):
+def test_index_filter_with_time_zones_and_units(small_lib, monkeypatch, tz, unit):
     df = frame(tz=tz, unit=unit)
     small_lib.write("p", df, index_column="ts")
-    lo = df["ts"][3]
-    hi = df["ts"][11]
+    spy = Spy(small_lib._inner)
+    monkeypatch.setattr(small_lib, "_inner", spy)
+    lo, hi = df["ts"][3], df["ts"][11]
     out = small_lib.scan("p").filter(pl.col("ts") > lo, pl.col("ts") <= hi).collect()
     assert out["x"].to_list() == list(range(4, 12))
+    if PUSHDOWN:
+        # Polars widens bounds given in microseconds to cover nanosecond columns.
+        start, end = spy.scans[-1]["date_range"]
+        ns = df["ts"].dt.epoch("ns")
+        assert ns[3] < start <= ns[4] and ns[11] <= end < ns[12]
 
 
 MAX = 2**63 - 1
@@ -181,6 +190,10 @@ def test_index_bounds_recognized_shapes():
     assert bounds((ts <= d(5)) & (ts > lit) & (pl.col("x") > 1), "ts") == (ns(2) + 1, ns(5))
     assert bounds(pl.col("other") > lit, "ts") is None
     assert bounds(ts.is_null(), "ts") is None
+    assert bounds(ts != lit, "ts") is None
+    # Bounds stay within int64 even for extreme literals.
+    assert bounds(ts > datetime(9999, 12, 31), "ts") == (MAX, MAX)
+    assert bounds(pl.lit(datetime(1, 1, 1)) <= ts, "ts") == (MIN, MAX)
     assert bounds(~(ts > lit), "ts") is None
     assert bounds((ts > lit) | (ts < lit), "ts") is None
 
@@ -219,13 +232,13 @@ def test_version_is_pinned_when_scanned(ts_lib):
     ts_lib.write("p", frame(3), index_column="ts")
     assert lf.select(pl.len()).collect().item() == 20
     assert ts_lib.scan("p").select(pl.len()).collect().item() == 3
-    assert ts_lib.scan("p", as_of=0).select(pl.len()).collect().item() == 20
+    assert ts_lib.scan("p", as_of=0).select(pl.len()).collect().item() == 11
 
 
 def test_snapshot_scan_survives_version_deletion(ts_lib):
     ts_lib.snapshot("snap")
     ts_lib.write("p", frame(3), index_column="ts")
-    ts_lib.delete("p", versions=0)
+    ts_lib.delete("p", versions=[0, 1, 2])
     assert ts_lib.scan("p", as_of="snap").select(pl.len()).collect().item() == 20
 
 

@@ -1571,6 +1571,10 @@ async fn scan_streams_the_same_rows_as_read() {
         lib.write("sym", ts_frame(0, 20, 0), ts_options())
             .await
             .unwrap();
+        // Windows into existing segments, and a rewritten span.
+        lib.update("sym", ts_frame(7, 2, 100), UpdateOptions::default())
+            .await
+            .unwrap();
         for options in [
             ReadOptions::default(),
             ReadOptions {
@@ -1599,5 +1603,9 @@ async fn scan_streams_the_same_rows_as_read() {
             let last = read.schema.fields().last().unwrap().name();
             assert_eq!(column_i64(&batches, last), column_i64(&read.batches, last));
         }
+        // Dropping a scan midway aborts its prefetches.
+        let mut scan = lib.scan("sym", ReadOptions::default()).await.unwrap();
+        assert!(scan.next_batch().await.unwrap().is_some());
+        drop(scan);
     }
 }

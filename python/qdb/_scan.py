@@ -40,22 +40,23 @@ _BETWEEN = {
 
 
 def _datetime_ns(node: Any) -> int | None:
+    """A datetime literal in nanoseconds, clamped to int64 (stored index values fit in it)."""
     try:
         value, unit, _tz = node["Literal"]["Scalar"]["Datetime"]
-        return value * _NS_PER_UNIT[unit]
+        return max(_I64_MIN, min(value * _NS_PER_UNIT[unit], _I64_MAX))
     except (KeyError, TypeError, ValueError):
         return None
 
 
-def _bound(op: str, ns: int) -> tuple[int, int]:
-    """Inclusive ``(lo, hi)`` satisfying ``index <op> ns`` (a superset for coarser units)."""
-    return {
-        "Eq": (ns, ns),
-        "Gt": (ns + 1, _I64_MAX),
-        "GtEq": (ns, _I64_MAX),
-        "Lt": (_I64_MIN, ns - 1),
-        "LtEq": (_I64_MIN, ns),
-    }.get(op, (_I64_MIN, _I64_MAX))
+def _bound(op: str, ns: int) -> tuple[int, int] | None:
+    """Inclusive ``(lo, hi)`` containing every ``index`` with ``index <op> ns``, or None."""
+    if op == "Eq":
+        return ns, ns
+    if op in ("Gt", "GtEq"):
+        return min(ns + (op == "Gt"), _I64_MAX), _I64_MAX
+    if op in ("Lt", "LtEq"):
+        return _I64_MIN, max(ns - (op == "Lt"), _I64_MIN)
+    return None
 
 
 def index_bounds(predicate: pl.Expr, index: str) -> tuple[int, int] | None:
@@ -100,9 +101,9 @@ def index_bounds(predicate: pl.Expr, index: str) -> tuple[int, int] | None:
                 constraints += zip(closed, args[1:], strict=False)
         for op, literal in constraints:
             ns = _datetime_ns(literal)
-            if ns is None:
+            if ns is None or (bound := _bound(op, ns)) is None:
                 continue
-            b_lo, b_hi = _bound(op, ns)
+            b_lo, b_hi = bound
             lo, hi, found = max(lo, b_lo), min(hi, b_hi), True
     return (lo, hi) if found else None
 

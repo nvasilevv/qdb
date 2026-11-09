@@ -22,7 +22,7 @@ const MAX_COMMIT_ATTEMPTS: usize = 32;
 const BATCH_WRITE_BYTES: usize = 32 << 20;
 /// Segments fetched per `get_many` on reads.
 const FETCH_BATCH: usize = 64;
-/// Row slices a [`Scan`] fetches ahead of the one being consumed.
+/// Row slices a [`Scan`] keeps in flight, counting the one it is waiting for.
 const SCAN_PREFETCH: usize = 4;
 /// Segments smaller than this are decoded on the calling task rather than the blocking pool.
 const INLINE_DECODE_BYTES: usize = 256 << 10;
