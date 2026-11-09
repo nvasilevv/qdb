@@ -38,10 +38,26 @@ Growth is almost all machine code (`.text` 17 → 60 MB): DataFusion's operators
 and kernels monomorphised over Arrow types. No single crate dominates, so feature trimming
 has little left to remove; `datafusion` was already built with `default-features = false`.
 
-Size-tuned profiles (fat LTO + `codegen-units = 1`, optionally `opt-level = "s"` for the
-DataFusion crates) need more memory than the dev box has; the
-`.github/workflows/binary-size.yml` workflow measures every variant, including a `main`
-baseline, on GitHub runners and writes a table to the job summary.
+Size-tuned profiles need more memory than the dev box has, so
+`.github/workflows/binary-size.yml` measured every variant on GitHub runners (clean,
+uncached builds; the runners are slower than the dev box, so compare times within this
+table only):
+
+| Build (CI) | Wheel | `.so` | `.so` stripped | Clean build | Peak rustc |
+|---|---|---|---|---|---|
+| main | 9.5 MB | 31.3 MB | 25.0 MB | 6 m 15 s | 0.7 GB |
+| datafusion | 29.5 MB | 111.7 MB | 80.3 MB | 18 m 25 s | 1.5 GB |
+| datafusion + sql | 41.5 MB | 153.1 MB | 110.3 MB | 19 m 24 s | 1.5 GB |
+| datafusion, fat LTO | 25.6 MB | 78.2 MB | 65.2 MB | 16 m 10 s | 5.6 GB |
+| datafusion, fat LTO + opt-s | 21.0 MB | 65.5 MB | 53.0 MB | 13 m 53 s | 4.8 GB |
+| datafusion + sql, fat LTO + opt-s | 25.3 MB | 79.6 MB | 63.5 MB | 17 m 02 s | 6.2 GB |
+
+The smallest build is still 2.2x main, and fat LTO needs 5–6 GB in a single compiler
+process (it is what ran the 8 GB dev box out of memory). `opt-level = "s"` on DataFusion
+also trades away query speed, which this table does not measure.
+
+The hand-written alternative (`spike/lean-query`, `docs/QUERY_ENGINE_LEAN.md`) covers the
+full ArcticDB `QueryBuilder` surface for 10.9 MB (+1.3 MB over main).
 
 ## Findings
 
