@@ -529,7 +529,31 @@ impl Aggregator {
             else {
                 unreachable!("buckets use integer keys")
             };
-            return Ok(ns.iter().map(|&t| gid(map, keys, b.label(t))).collect());
+            // The index is sorted, so rows arrive in runs of one bucket: compute the label and
+            // look up the group once per run, not once per row.
+            let rule = i128::from(b.rule);
+            let mut run: Option<(i128, i128, u32)> = None; // bucket start, end, group
+            return Ok(ns
+                .iter()
+                .map(|&t| {
+                    let t128 = i128::from(t);
+                    if let Some((lo, hi, g)) = run {
+                        let inside = if b.closed_right {
+                            lo < t128 && t128 <= hi
+                        } else {
+                            lo <= t128 && t128 < hi
+                        };
+                        if inside {
+                            return g;
+                        }
+                    }
+                    let label = b.label(t);
+                    let start = i128::from(label) - if b.label_right { rule } else { 0 };
+                    let g = gid(map, keys, label);
+                    run = Some((start, start + rule, g));
+                    g
+                })
+                .collect());
         }
         use DataType::*;
         let gids = match dt {
