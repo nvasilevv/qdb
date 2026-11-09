@@ -138,7 +138,7 @@ def scan(inner: _qdb.Library, symbol: str, as_of: dict[str, Any]) -> pl.LazyFram
             options["date_range"] = bounds
         stream = inner.scan(symbol, **options)
         for batch in iter(stream.next_batch, None):
-            frame = pl.from_arrow(pa.record_batch(batch))
+            frame = pl.DataFrame(batch)  # zero-copy via the Arrow PyCapsule interface
             if index is not None:
                 frame = frame.with_columns(pl.col(index).set_sorted())
             if predicate is not None:
