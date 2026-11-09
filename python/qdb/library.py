@@ -13,6 +13,7 @@ from qdb import _qdb
 from qdb._normalization import block_to_pandas, denormalize, normalize
 from qdb.exceptions import InvalidInput
 from qdb.options import LibraryOptions, OutputFormat
+from qdb.query import QueryBuilder, _date_clause, _row_clause
 
 Timestamp = pd.Timestamp | datetime | date | str | int
 AsOf = int | str | Timestamp | None
@@ -114,6 +115,20 @@ def _pack(metadata: Any) -> bytes | None:
 def _unpack(raw: bytes | None) -> Any:
     # Metadata is a pickle, like ArcticDB's: only read libraries you trust.
     return None if raw is None else pickle.loads(raw)
+
+
+def _query_output(table: pa.Table, index: str | None, fmt: OutputFormat) -> Any:
+    """A query result with a new shape (aggregated or projected) in the requested format."""
+    if fmt is OutputFormat.PYARROW:
+        return table
+    if fmt is OutputFormat.POLARS:
+        return denormalize(table, None, index, 0, fmt)
+    df = table.to_pandas()
+    if index is not None and index in df.columns:
+        df = df.set_index(index)
+        if index.startswith("__index_level_"):
+            df.index.name = None
+    return df
 
 
 class Library:
@@ -279,6 +294,7 @@ class Library:
         row_range: tuple[int | None, int | None] | None = None,
         columns: Iterable[str] | None = None,
         output_format: OutputFormat | str | None = None,
+        query_builder: QueryBuilder | None = None,
     ) -> VersionedItem:
         """Read a symbol.
 
@@ -288,7 +304,13 @@ class Library:
             row_range: ``(start, end)`` row positions, Python-slice style (negatives allowed).
             columns: Columns to return. The index is always returned.
             output_format: ``"pandas"`` (default), ``"pyarrow"`` or ``"polars"``.
+            query_builder: Filters, projections and aggregations to run in the engine
+                (see ``qdb.QueryBuilder``), applied after ``date_range`` and ``row_range``.
         """
+        if query_builder is not None:
+            return self._query(
+                symbol, as_of, date_range, row_range, columns, output_format, query_builder
+            )
         return self._read(
             symbol,
             as_of,
@@ -297,6 +319,37 @@ class Library:
             date_range=_date_range(date_range),
             row_range=None if row_range is None else tuple(row_range),
         )
+
+    def _query(
+        self,
+        symbol: str,
+        as_of: AsOf,
+        date_range: tuple[Timestamp | None, Timestamp | None] | None,
+        row_range: tuple[int | None, int | None] | None,
+        columns: Iterable[str] | None,
+        output_format: OutputFormat | str | None,
+        query_builder: QueryBuilder,
+    ) -> VersionedItem:
+        if not isinstance(query_builder, QueryBuilder):
+            raise InvalidInput("query_builder must be a qdb.QueryBuilder")
+        if isinstance(columns, str):
+            raise InvalidInput("columns must be a list of names, not a string")
+        fmt = OutputFormat.resolve(output_format, self._output_format)
+        plan = query_builder._plan(_date_clause(date_range) + _row_clause(row_range))
+        result = self._inner.query(
+            symbol,
+            plan,
+            columns=None if columns is None else list(columns),
+            **_as_of(as_of),
+        )
+        info = result.version
+        table = pa.table(result.take_table())
+        if result.preserves_schema:
+            # Only rows were dropped: the stored normalization still applies.
+            data = denormalize(table, info.normalization, info.index_column, 0, fmt)
+        else:
+            data = _query_output(table, result.index, fmt)
+        return self._item(info, data)
 
     def head(
         self,

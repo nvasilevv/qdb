@@ -11,6 +11,7 @@ mod frame;
 mod keys;
 mod library;
 mod model;
+mod query;
 
 pub use arctic::Arctic;
 pub use error::{QdbError, Result};
@@ -21,3 +22,4 @@ pub use library::{
 };
 pub use model::{Compression, FORMAT_VERSION, LibraryOptions, VersionRecord};
 pub use qdb_storage as storage;
+pub use query::QueryResult;

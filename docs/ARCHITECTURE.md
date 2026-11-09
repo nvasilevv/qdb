@@ -20,6 +20,7 @@
  │  Arctic → Library → symbol → versions              │
  │  frame: normalize input, index validation, slicing │
  │  library: write/append/update/read, snapshots, GC  │
+ │  query: QueryBuilder plans (filter/agg/resample)   │
  │  codec: Arrow IPC segments (LZ4/ZSTD)              │
  │  model/keys: JSON metadata objects, key layout     │
  └─────┬──────────────────────────────────────────────┘
@@ -64,6 +65,14 @@ recorded in a per-version "normalization" JSON document; pyarrow's own pandas me
 - **Snapshots** embed copies of version records, so pinned data stays readable after the
   live versions are deleted.
 
+## Queries
+
+`Library::query` runs a `QueryBuilder` plan against one version (`src/query/`, design and
+semantics in `docs/QUERY.md`). Leading row/date clauses and index conditions become the read
+window; only referenced columns are fetched. Row slices stream in chunks of 32: row-wise
+clauses and partial aggregates run on the blocking pool (one part per core, merged in row
+order) while the next chunk downloads.
+
 ## Concurrency
 
 Version records are created with an atomic create-if-absent write (`PutMode::CreateNew`):
@@ -101,6 +110,7 @@ tokio runtime. Segment uploads, downloads and decoding run in parallel (up to 16
 - **LMDB writes run on the blocking pool**, since they sync to disk.
 - **Arrow decoding** of segments of 256 KB or more runs on the blocking pool; smaller
   segments are decoded on the calling task, where the hop would cost more than the work.
+- **Query evaluation** (filters, projections, aggregation) runs on the blocking pool.
 
 ## Memory
 

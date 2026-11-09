@@ -13,6 +13,7 @@ from qdb._qdb import __version__ as __version__
 from qdb.arctic import Arctic
 from qdb.library import Library, SymbolDescription, VersionedItem, VersionInfo
 from qdb.options import LibraryOptions, OutputFormat
+from qdb.query import QueryBuilder, where
 
 __all__ = [
     "FORMAT_VERSION",
@@ -20,8 +21,10 @@ __all__ = [
     "Library",
     "LibraryOptions",
     "OutputFormat",
+    "QueryBuilder",
     "SymbolDescription",
     "VersionInfo",
     "VersionedItem",
     "exceptions",
+    "where",
 ]
