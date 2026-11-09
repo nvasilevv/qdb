@@ -26,28 +26,39 @@ concurrency:
 
 permissions:
   contents: read
-  pull-requests: write
 
 jobs:
   compare:
     name: QDB vs ArcticDB vs DuckDB
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    permissions:
+      contents: read
+      pull-requests: write # post the results comment
     env:
-      GH_TOKEN: ${{ github.token }}
       ROUNDS: ${{ inputs.rounds || '3' }}
     steps:
       - uses: actions/checkout@v5
         with:
+          persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || (inputs.pr && format('refs/pull/{0}/head', inputs.pr)) || github.ref }}
 
+      # Fork and Dependabot PRs get a read-only token: results go to the job summary only.
       - name: Find the PR to comment on
         id: pr
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           EVENT_PR: ${{ github.event.pull_request.number || inputs.pr }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
           pr="$EVENT_PR"
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] &&
+             { [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ] || [ "$GITHUB_ACTOR" = "dependabot[bot]" ]; }; then
+            echo "number=" >> "$GITHUB_OUTPUT"
+            echo "PR from a fork or Dependabot: read-only token, not commenting"
+            exit 0
+          fi
           if [ -z "$pr" ]; then
             pr=$(gh pr list -R "$GITHUB_REPOSITORY" --head "$GITHUB_REF_NAME" --state open \
               --json number --jq '.[0].number // empty')
@@ -101,17 +112,29 @@ jobs:
             report.md
           if-no-files-found: ignore
 
+      # One results comment per PR, found by the marker render_comparison.py writes and updated.
       - name: Comment on the PR
         if: steps.pr.outputs.number != ''
         env:
+          GH_TOKEN: ${{ github.token }}
           PR: ${{ steps.pr.outputs.number }}
-        run: gh pr comment "$PR" -R "$GITHUB_REPOSITORY" --body-file report.md
+        run: |
+          id=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate --jq '.[]
+            | select(.user.login == "github-actions[bot]"
+                     and (.body | startswith("<!-- qdb-perf-comparison -->")))
+            | .id' | tail -n1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F body=@report.md
+          else
+            gh pr comment "$PR" -R "$GITHUB_REPOSITORY" --body-file report.md
+          fi
 
       - name: Report failure on the PR
         if: failure() && steps.pr.outputs.number != ''
         env:
+          GH_TOKEN: ${{ github.token }}
           PR: ${{ steps.pr.outputs.number }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           gh pr comment "$PR" -R "$GITHUB_REPOSITORY" \
-            --body "<!-- qdb-perf-comparison --> ⚠️ Performance comparison failed (a data equality check or a benchmark errored): $RUN_URL"
+            --body "⚠️ Performance comparison failed (a data equality check or a benchmark errored): $RUN_URL"

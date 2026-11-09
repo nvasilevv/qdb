@@ -15,6 +15,7 @@ NAMES = {"qdb": "QDB", "arcticdb": "ArcticDB", "duckdb": "DuckDB"}
 
 
 def fmt(op: str, value: float | None) -> str:
+    """Format a value as ms with adaptive precision, MB for disk sizes, n/a when missing."""
     if value is None:
         return "n/a"
     if "MB" in op:
@@ -24,6 +25,7 @@ def fmt(op: str, value: float | None) -> str:
 
 
 def render(data: dict, run_url: str | None) -> str:
+    """Build the Markdown report from a results file's contents."""
     env = data["environment"]
     summary = data["summary"]
     engines = data.get("engines") or list(summary)
@@ -105,6 +107,7 @@ def render(data: dict, run_url: str | None) -> str:
 
 
 def main() -> None:
+    """Print the report for the results file given on the command line."""
     parser = argparse.ArgumentParser()
     parser.add_argument("results", type=Path)
     parser.add_argument("--run-url", default=None)

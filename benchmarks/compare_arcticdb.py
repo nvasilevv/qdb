@@ -116,6 +116,8 @@ def tail_frame(start: pd.Timestamp, rows: int, cols: list[str], seed: int) -> pd
 
 
 class _Result:
+    """Holds a read result in ``.data``, like ArcticDB's VersionedItem."""
+
     __slots__ = ("data",)
 
     def __init__(self, data):
@@ -123,10 +125,12 @@ class _Result:
 
 
 def _ident(name: str) -> str:
+    """Quote a SQL identifier."""
     return '"' + name.replace('"', '""') + '"'
 
 
 def _ts(value: pd.Timestamp) -> str:
+    """Format a timestamp as a SQL literal."""
     return f"TIMESTAMP '{pd.Timestamp(value).isoformat()}'"
 
 
@@ -146,6 +150,7 @@ class DuckDBLibrary:
         self.con = duckdb.connect(str(path / "bench.duckdb"))
 
     def _insert(self, sql: str, data) -> None:
+        """Run ``sql`` with ``data`` (pandas index reset to a column) registered as ``_src``."""
         if isinstance(data, pd.DataFrame):
             data = data.reset_index()
         self.con.register("_src", data)
@@ -155,12 +160,15 @@ class DuckDBLibrary:
             self.con.unregister("_src")
 
     def write(self, symbol: str, data, index_column=None) -> None:
+        """Create or replace the symbol's table from ``data``."""
         self._insert(f"CREATE OR REPLACE TABLE {_ident(symbol)} AS SELECT * FROM _src", data)
 
     def append(self, symbol: str, data) -> None:
+        """Append ``data`` to the symbol's table."""
         self._insert(f"INSERT INTO {_ident(symbol)} SELECT * FROM _src", data)
 
     def update(self, symbol: str, data: pd.DataFrame) -> None:
+        """Replace the rows in ``data``'s index range with ``data``, in one transaction."""
         start, end = _ts(data.index[0]), _ts(data.index[-1])
         self.con.execute("BEGIN TRANSACTION")
         try:
@@ -172,12 +180,15 @@ class DuckDBLibrary:
             raise
 
     def delete(self, symbol: str) -> None:
+        """Drop the symbol's table."""
         self.con.execute(f"DROP TABLE {_ident(symbol)}")
 
     def checkpoint(self) -> None:
+        """Merge the write-ahead log into the database file."""
         self.con.execute("CHECKPOINT")
 
     def read(self, symbol, columns=None, date_range=None, row_range=None, output_format="pandas"):
+        """Read a symbol, optionally filtered by columns, date range or row range."""
         select = "*" if columns is None else ", ".join(_ident(c) for c in ["ts", *columns])
         sql = f"SELECT {select} FROM {_ident(symbol)}"
         if date_range is not None:
@@ -199,13 +210,16 @@ class DuckDBLibrary:
         return _Result(rel.df().set_index("ts"))
 
     def head(self, symbol: str, n: int):
+        """First ``n`` rows in insertion order."""
         return self.read(symbol, row_range=(0, n))
 
     def tail(self, symbol: str, n: int):
+        """Last ``n`` rows in insertion order."""
         ((count,),) = self.con.execute(f"SELECT count(*) FROM {_ident(symbol)}").fetchall()
         return self.read(symbol, row_range=(max(count - n, 0), count))
 
     def list_symbols(self) -> list[str]:
+        """Names of all tables."""
         return [r[0] for r in self.con.execute("SELECT table_name FROM duckdb_tables()").fetchall()]
 
 
@@ -215,6 +229,7 @@ UNSUPPORTED = {"duckdb": {"read_metadata", "list_versions"}}
 
 
 def open_library(engine: str, path: Path):
+    """Open a fresh library of ``engine`` in ``path``."""
     if engine == "duckdb":
         return DuckDBLibrary(path)
     uri = f"lmdb://{path}?map_size={MAP_SIZE}"
@@ -240,6 +255,7 @@ def open_library(engine: str, path: Path):
 
 
 def write_polars(engine: str, lib, symbol: str, df: pl.DataFrame):
+    """Write a Polars frame whose ``ts`` column is the index."""
     if engine in ("qdb", "duckdb"):
         return lib.write(symbol, df, index_column="ts")
     # Arrow/Polars input is experimental in ArcticDB 6.x and off by default.
@@ -267,6 +283,7 @@ def timeit(fn: Callable[[], object], reps: int, warmup: int = 1) -> dict:
 
 
 def run_suite(engine: str, workdir: Path) -> dict:
+    """Run every benchmark for one engine and return the timings by operation."""
     results: dict[str, dict] = {}
 
     def record(name: str, stats: dict, **extra):
@@ -476,6 +493,7 @@ def extension_identity(engine: str) -> dict:
 
 
 def child(engine: str, out: Path, engines: list[str]) -> None:
+    """Run the suite (or the equality check) in this process and write the results."""
     workdir = Path(tempfile.mkdtemp(prefix=f"bench-{engine}-", dir=out.parent))
     try:
         if engine == "verify":
@@ -512,6 +530,7 @@ def cpu_model() -> str:
 
 
 def installed_version(package: str) -> str | None:
+    """Version of an installed package, or None."""
     try:
         return version(package)
     except PackageNotFoundError:
@@ -519,6 +538,7 @@ def installed_version(package: str) -> str | None:
 
 
 def environment(engines: list[str]) -> dict:
+    """Machine and library versions recorded with the results."""
     return {
         "python": platform.python_version(),
         "platform": platform.platform(),
@@ -533,6 +553,7 @@ def environment(engines: list[str]) -> dict:
 
 
 def main() -> None:
+    """Parse arguments and run the rounds (or, with ``--child``, one engine)."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--child", choices=[*ENGINES, "verify"])
     parser.add_argument(
@@ -630,6 +651,7 @@ def main() -> None:
 
 
 def print_table(summary: dict) -> None:
+    """Print the summary as a plain-text table, ms (MB for disk sizes)."""
     engines = list(summary)
     ops = list(dict.fromkeys(op for e in engines for op in summary[e]))
     print(f"{'operation':40}" + "".join(f" {e:>12}" for e in engines))

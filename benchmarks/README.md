@@ -15,7 +15,8 @@ per-symbol metadata, so `read_metadata` and `list_versions` are not measured for
 ## In CI
 
 `.github/workflows/perf-comparison.yml` runs the comparison against the latest ArcticDB and
-DuckDB releases when a PR is opened or reopened, and comments the table on the PR. Run it on
+DuckDB releases when a PR is opened or reopened, and posts the table as a PR comment (updated
+in place on later runs; fork and Dependabot PRs only get the job summary). Run it on
 demand from the Actions tab ("Performance comparison" → "Run workflow"): pick the branch, and
 optionally a PR number, the number of rounds or an ArcticDB version. Results from shared
 runners are noisy; `RESULTS.md` holds the controlled measurements.
