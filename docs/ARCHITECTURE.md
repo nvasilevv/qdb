@@ -111,9 +111,9 @@ streaming `Scan` (`Library::scan` in qdb-core), which yields one Arrow batch per
 and keeps the next few slices in flight. The source applies the predicate to every batch, and
 derives a `date_range` from comparisons of the index column with datetime literals (read
 from Polars' JSON form of the expression) so only overlapping row slices are fetched. That
-JSON form is not a stable Polars interface (the recognized one is what Polars >= 1.39 passes):
-on other versions index filters still give correct results but read every row slice. The
-tests in `tests/test_scan.py` that check pushdown fail if a new Polars release changes it.
+JSON form is not a stable Polars interface: if a Polars release changes it, index filters
+still give correct results but read every row slice, and the pushdown tests in
+`tests/test_scan.py` fail.
 
 ## Memory
 

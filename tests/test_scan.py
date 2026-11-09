@@ -12,9 +12,6 @@ from qdb import _scan
 from qdb.exceptions import SymbolNotFound
 
 START = datetime(2024, 1, 1)
-# The Polars release from which predicates reach IO plugins in the form QDB pushes down.
-PUSHDOWN = tuple(int(p) for p in pl.__version__.split(".")[:2]) >= (1, 39)
-pushdown = pytest.mark.skipif(not PUSHDOWN, reason="index filters push down from polars 1.39")
 
 
 def frame(n=20, tz=None, unit="ns"):
@@ -121,7 +118,6 @@ def test_join_and_concat_of_scans(ts_lib):
     assert_frame_equal(stacked, pl.concat([eager, eager]))
 
 
-@pushdown
 def test_pushdown(ts_lib, monkeypatch):
     spy = Spy(ts_lib._inner)
     monkeypatch.setattr(ts_lib, "_inner", spy)
@@ -152,11 +148,10 @@ def test_index_filter_with_time_zones_and_units(small_lib, monkeypatch, tz, unit
     lo, hi = df["ts"][3], df["ts"][11]
     out = small_lib.scan("p").filter(pl.col("ts") > lo, pl.col("ts") <= hi).collect()
     assert out["x"].to_list() == list(range(4, 12))
-    if PUSHDOWN:
-        # Polars widens bounds given in microseconds to cover nanosecond columns.
-        start, end = spy.scans[-1]["date_range"]
-        ns = df["ts"].dt.epoch("ns")
-        assert ns[3] < start <= ns[4] and ns[11] <= end < ns[12]
+    # Polars widens bounds given in microseconds to cover nanosecond columns.
+    start, end = spy.scans[-1]["date_range"]
+    ns = df["ts"].dt.epoch("ns")
+    assert ns[3] < start <= ns[4] and ns[11] <= end < ns[12]
 
 
 MAX = 2**63 - 1
@@ -176,12 +171,10 @@ def ns(day):
         ("none", (ns(3) + 1, ns(6) - 1)),
     ],
 )
-@pushdown
 def test_index_bounds_is_between(closed, expected):
     assert _scan.index_bounds(pl.col("ts").is_between(d(3), d(6), closed=closed), "ts") == expected
 
 
-@pushdown
 def test_index_bounds_recognized_shapes():
     bounds, ts, lit = _scan.index_bounds, pl.col("ts"), pl.lit(d(2))
     assert bounds(ts == lit, "ts") == (ns(2), ns(2))
@@ -272,8 +265,8 @@ def test_scan_requires_polars(ts_lib, monkeypatch):
 
 
 def test_scan_rejects_polars_that_drops_filters(ts_lib, monkeypatch):
-    monkeypatch.setattr(pl, "__version__", "1.27.1")
-    with pytest.raises(ImportError, match=r"polars>=1\.28"):
+    monkeypatch.setattr(pl, "__version__", "1.38.1")
+    with pytest.raises(ImportError, match=r"polars>=1\.39"):
         ts_lib.scan("p")
 
 

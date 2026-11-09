@@ -63,8 +63,8 @@ def index_bounds(predicate: pl.Expr, index: str) -> tuple[int, int] | None:
     """Inclusive nanosecond bounds on column ``index`` implied by ``predicate``, if any.
 
     Recognizes conjunctions (``&``) of comparisons and ``is_between`` with datetime literals,
-    read from Polars' JSON form of the expression (as Polars >= 1.39 passes it to IO
-    plugins). That form is not stable across Polars releases; whatever is not recognized is
+    read from Polars' JSON form of the expression (as Polars passes it to IO plugins).
+    That form is not stable across Polars releases; whatever is not recognized is
     simply not pushed down (the predicate is always applied in full afterwards), so this can
     only make a scan read less.
     """
@@ -111,8 +111,8 @@ def index_bounds(predicate: pl.Expr, index: str) -> tuple[int, int] | None:
 def scan(inner: _qdb.Library, symbol: str, as_of: dict[str, Any]) -> pl.LazyFrame:
     """A LazyFrame over the version of ``symbol`` that ``as_of`` resolves to now."""
     # Older Polars can silently drop filters it fails to hand to an IO plugin.
-    if pl is None or tuple(int(p) for p in pl.__version__.split(".")[:2]) < (1, 28):
-        raise ImportError("Library.scan requires polars>=1.28: pip install -U polars")
+    if pl is None or tuple(int(p) for p in pl.__version__.split(".")[:2]) < (1, 39):
+        raise ImportError("Library.scan requires polars>=1.39: pip install -U polars")
     description = inner.get_description(symbol, **as_of)
     info = description.version
     # Every collect of the LazyFrame reads the version resolved now. Snapshots keep their
