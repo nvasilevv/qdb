@@ -29,6 +29,8 @@ def render(data: dict, run_url: str | None) -> str:
     env = data["environment"]
     summary = data["summary"]
     engines = data.get("engines") or list(summary)
+    if "qdb" not in engines:
+        raise SystemExit("results must include qdb: the report compares every engine with it")
     others = [e for e in engines if e != "qdb"]
     ops = list(dict.fromkeys(op for e in engines for op in summary[e]))
 

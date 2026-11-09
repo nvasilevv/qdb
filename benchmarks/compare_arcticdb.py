@@ -139,7 +139,9 @@ class DuckDBLibrary:
 
     A symbol is a table holding the index as a ``ts`` column. Plain scans return rows in
     insertion order (DuckDB's ``preserve_insertion_order`` default), so head, tail and
-    row_range are positional, as in ArcticDB. pandas output has ``ts`` set back as the index
+    row_range are positional, as in ArcticDB. ``update`` inserts its rows at the end, so an
+    updated table is no longer in index order; the suite's only read after an update is a
+    date_range that excludes the updated rows. pandas output has ``ts`` set back as the index
     so every engine returns the same frame.
     """
 
