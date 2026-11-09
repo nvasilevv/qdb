@@ -19,14 +19,19 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from pandas.tseries.frequencies import to_offset
+from pandas.tseries.offsets import Day, Tick
 
 from qdb.exceptions import InvalidInput
 
 _AGGREGATIONS = ("sum", "mean", "min", "max", "count", "first", "last")
 _ORIGINS = ("epoch", "start", "end", "start_day", "end_day")
+_DAY_NS = 86_400_000_000_000
+_UTC_NAMES = {"UTC", "Etc/UTC", "utc", "Z", "+00:00"}
+_ANCHORED = "resample origins start, end, start_day and end_day cannot be combined with date_range"
 
 
 def _ns(value: Any) -> int:
+    """Nanoseconds since the epoch (UTC for tz-aware values)."""
     ts = pd.Timestamp(value)
     if ts is pd.NaT:
         raise InvalidInput("timestamp must not be NaT")
@@ -53,7 +58,29 @@ def _scalar(value: Any) -> Any:
     raise InvalidInput(f"unsupported literal {value!r} of type {type(value).__name__}")
 
 
+def _rule_ns(rule: str | pd.DateOffset) -> tuple[int, bool]:
+    """A resample rule's length in ns, and whether it is in calendar days.
+
+    On a timezone-aware index pandas bins ``D`` rules by local calendar day, following DST
+    (in every supported pandas version, although pandas < 3 calls ``Day`` a ``Tick``); hours
+    and smaller are fixed lengths.
+    """
+    try:
+        offset = to_offset(rule)
+    except (ValueError, TypeError):
+        offset = None
+    if isinstance(offset, Day) and offset.n > 0:
+        return int(offset.n) * _DAY_NS, True
+    if isinstance(offset, Tick) and offset.n > 0:
+        return int(offset.nanos), False
+    raise InvalidInput(
+        f"frequency {rule!r} is not supported: use a fixed frequency such as "
+        "'5min', '1h30min' or '2D'"
+    )
+
+
 def _node(value: Any) -> dict[str, Any]:
+    """An expression or a literal as a wire-format node."""
     if isinstance(value, ExpressionNode):
         return value._node
     scalar = _scalar(value)
@@ -61,6 +88,7 @@ def _node(value: Any) -> dict[str, Any]:
 
 
 def _values(args: tuple[Any, ...]) -> list[Any]:
+    """``isin`` arguments as wire literals; one list-like argument is unpacked."""
     if len(args) == 1 and isinstance(
         args[0], list | tuple | set | frozenset | np.ndarray | pd.Index
     ):
@@ -77,6 +105,7 @@ class ExpressionNode:
         self._node = node
 
     def _op(self, op: str, *others: Any) -> ExpressionNode:
+        """``self <op> others``."""
         return ExpressionNode({"op": op, "args": [self._node, *(_node(o) for o in others)]})
 
     def _rop(self, op: str, other: Any) -> ExpressionNode:
@@ -178,6 +207,7 @@ class ExpressionNode:
     notna = notnull
 
     def regex_match(self, pattern: str) -> ExpressionNode:
+        """True where the string contains a match for ``pattern`` (a search, not a full match)."""
         if not isinstance(pattern, str):
             raise InvalidInput("regex_match takes a pattern string")
         return ExpressionNode({"op": "regex_match", "args": [self._node], "pattern": pattern})
@@ -204,6 +234,7 @@ class QueryBuilder:
         self._clauses: list[dict[str, Any]] = []
 
     def __getitem__(self, item: Any) -> Any:
+        """``q["col"]`` is a column; ``q[expr]`` adds a filter."""
         if isinstance(item, str):
             return ExpressionNode({"col": item})
         if isinstance(item, ExpressionNode):
@@ -212,6 +243,7 @@ class QueryBuilder:
         raise InvalidInput(f"expected a column name or an expression, got {item!r}")
 
     def __getattr__(self, name: str) -> ExpressionNode:
+        """``q.col`` is ``q["col"]``."""
         if name.startswith("_"):
             raise AttributeError(name)
         return ExpressionNode({"col": name})
@@ -239,14 +271,12 @@ class QueryBuilder:
         origin: str | pd.Timestamp = "epoch",
     ) -> QueryBuilder:
         """Bucket a timeseries by a fixed frequency (ns, us, ms, s, min, h, D and multiples
-        such as ``1h30min``); must be followed by ``agg``."""
-        try:
-            rule_ns = int(to_offset(rule).nanos)
-        except (ValueError, TypeError):
-            raise InvalidInput(
-                f"frequency {rule!r} is not supported: use a fixed frequency such as "
-                "'5min', '1h30min' or '2D'"
-            ) from None
+        such as ``1h30min``); must be followed by ``agg``.
+
+        On a timezone-aware index buckets are anchored in local time, as in pandas; calendar
+        days (``D``) are only supported in UTC, use ``24h`` elsewhere.
+        """
+        rule_ns, calendar_day = _rule_ns(rule)
         try:
             offset_ns = int(pd.Timedelta(offset).value) if offset else 0
         except (ValueError, TypeError):
@@ -269,6 +299,8 @@ class QueryBuilder:
                 "origin": wire_origin,
                 "closed": closed or default,
                 "label": label or default,
+                # Not sent to the engine: checked against the index time zone at read time.
+                "_calendar_day": calendar_day,
             }
         )
         return self
@@ -348,13 +380,11 @@ class QueryBuilder:
         return self
 
     def _plan(self, prefix: list[dict[str, Any]] | None = None) -> str:
-        clauses = [*(prefix or []), *self._clauses]
-        for c in clauses:
-            if c["type"] in ("groupby", "resample") and "aggs" not in c:
-                raise InvalidInput(f"{c['type']} must be followed by agg")
-        return json.dumps({"clauses": clauses}, allow_nan=False)
+        """The plan JSON for the engine, after ``prefix`` clauses."""
+        return _wire([*(prefix or []), *self._clauses])
 
     def __eq__(self, other: object) -> bool:
+        """Builders are equal when they hold the same clauses."""
         return isinstance(other, QueryBuilder) and self._clauses == other._clauses
 
     __hash__ = None  # type: ignore[assignment]
@@ -363,13 +393,65 @@ class QueryBuilder:
         return f"QueryBuilder({json.dumps(self._clauses)})"
 
 
+def _wire(clauses: list[dict[str, Any]]) -> str:
+    """Validate clauses and encode them as the engine's plan JSON (private keys dropped)."""
+    for c in clauses:
+        if c["type"] in ("groupby", "resample") and "aggs" not in c:
+            raise InvalidInput(f"{c['type']} must be followed by agg")
+    public = [{k: v for k, v in c.items() if not k.startswith("_")} for c in clauses]
+    return json.dumps({"clauses": public}, allow_nan=False)
+
+
+def _anchor_resamples(
+    clauses: list[dict[str, Any]],
+    tz: Any,
+    span: tuple[pd.Timestamp, pd.Timestamp] | None,
+) -> list[dict[str, Any]]:
+    """Make resample buckets on a timezone-aware index match pandas.
+
+    pandas anchors them in the index's local time: ``origin="epoch"`` is local 1970-01-01
+    00:00 and ``start_day``/``end_day`` are local midnights. The engine buckets UTC
+    nanoseconds, so those origins are rewritten as the UTC instants pandas uses (``span`` is
+    the symbol's first and last index value). Calendar days follow DST, which fixed-length
+    buckets cannot, so they are rejected outside UTC.
+    """
+    if tz is None or str(tz) in _UTC_NAMES:
+        return clauses
+    has_date = any(c["type"] == "date_range" for c in clauses)
+    out = []
+    for clause in clauses:
+        if clause["type"] != "resample":
+            out.append(clause)
+            continue
+        if clause.get("_calendar_day"):
+            raise InvalidInput(
+                f"resampling by calendar days on an index in time zone {tz} is not supported "
+                "(days there are not always 24 hours); use '24h' for fixed-length days"
+            )
+        clause = dict(clause)
+        origin = clause["origin"]
+        if origin == "epoch":
+            clause["origin"] = {"ts": _ns(pd.Timestamp("1970-01-01", tz=tz))}
+        elif origin in ("start_day", "end_day"):
+            if has_date:
+                raise InvalidInput(_ANCHORED)
+            if span is not None:
+                first, last = span
+                local = first.normalize() if origin == "start_day" else last.ceil("D")
+                clause["origin"] = {"ts": _ns(local)}
+        out.append(clause)
+    return out
+
+
 def _date_clause(date_range: tuple[Any, Any] | None) -> list[dict[str, Any]]:
+    """``read``'s ``date_range`` as a clause (empty if not given)."""
     if date_range is None:
         return []
     return QueryBuilder().date_range(date_range)._clauses
 
 
 def _row_clause(row_range: tuple[int | None, int | None] | None) -> list[dict[str, Any]]:
+    """``read``'s ``row_range`` as a clause (empty if not given)."""
     if row_range is None:
         return []
     return QueryBuilder().row_range(tuple(row_range))._clauses

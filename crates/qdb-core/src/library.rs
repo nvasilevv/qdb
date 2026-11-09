@@ -61,6 +61,7 @@ pub enum RowRange {
 }
 
 impl RowRange {
+    /// Absolute `[start, end)` rows for a symbol of `total` rows.
     pub(crate) fn resolve(self, total: u64) -> (u64, u64) {
         let total_i = i64::try_from(total).unwrap_or(i64::MAX);
         let clamp = |v: i64| -> u64 {
@@ -403,6 +404,7 @@ impl Library {
         Ok(None)
     }
 
+    /// The version record `as_of` refers to.
     pub(crate) async fn resolve(&self, symbol: &str, as_of: &AsOf) -> Result<VersionRecord> {
         let not_found = || QdbError::VersionNotFound {
             symbol: symbol.to_string(),
@@ -434,6 +436,7 @@ impl Library {
         }
     }
 
+    /// A version's index object and its decoded schema.
     pub(crate) async fn load_index(&self, key: &str) -> Result<(IndexRecord, SchemaRef)> {
         let index: IndexRecord = self
             .get_json(key)
@@ -1224,6 +1227,7 @@ impl Library {
             .map(|batches| (batches, ranges))
     }
 
+    /// Read a symbol: plan which row slices and rows to return, then fetch them.
     pub async fn read(&self, symbol: &str, options: ReadOptions) -> Result<ReadResult> {
         let plan = self.plan_read(symbol, &options).await?;
         let all: Vec<usize> = (0..plan.selected.len()).collect();

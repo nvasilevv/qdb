@@ -122,6 +122,7 @@ AGGS = ["sum", "mean", "min", "max", "count", "first", "last"]
 
 @pytest.mark.parametrize("column", ["i", "u", "f", "b"])
 def test_groupby_matches_pandas(lib, df, column):
+    """Every aggregation of every column type matches DataFrame.groupby."""
     aggs = {f"{column}_{fn}": (column, fn) for fn in AGGS}
     q = QueryBuilder().groupby("g").agg(aggs)
     got = run(lib, q)
@@ -146,11 +147,14 @@ RESAMPLES = [
     {"rule": "40min", "origin": "end"},
     {"rule": "40min", "origin": "end_day"},
     {"rule": "50min", "origin": pd.Timestamp("2023-12-31 23:55")},
+    {"rule": "1D"},
+    {"rule": "2D", "origin": "start_day"},
 ]
 
 
 @pytest.mark.parametrize("kwargs", RESAMPLES)
 def test_resample_matches_pandas(lib, df, kwargs):
+    """Resample options (closed, label, offset, origin) match DataFrame.resample."""
     aggs = {"i_sum": ("i", "sum"), "f_mean": ("f", "mean"), "f_last": ("f", "last")}
     aggs |= {"s_first": ("s", "first"), "u_max": ("u", "max"), "n": ("f", "count")}
     q = QueryBuilder().resample(**kwargs).agg(aggs)
@@ -159,6 +163,60 @@ def test_resample_matches_pandas(lib, df, kwargs):
     expected = grouper.agg(**{k: (c, fn) for k, (c, fn) in aggs.items()})
     expected = expected[grouper.size() > 0]  # QDB, like ArcticDB, drops empty buckets
     pd.testing.assert_frame_equal(got, expected, check_dtype=False, check_freq=False)
+
+
+TZ_RESAMPLES = [
+    {"rule": "1h"},
+    {"rule": "4h"},
+    {"rule": "45min", "offset": "10min"},
+    {"rule": "3h", "origin": "start_day"},
+    {"rule": "3h", "origin": "end_day"},
+    {"rule": "5h", "origin": "start"},
+    {"rule": "24h"},
+]
+
+
+@pytest.mark.parametrize("tz", ["Asia/Kolkata", "America/New_York", "UTC"])
+@pytest.mark.parametrize("kwargs", TZ_RESAMPLES)
+def test_resample_on_timezone_aware_index_matches_pandas(small_lib, tz, kwargs):
+    # Hourly-ish data across the US spring-forward change (2024-03-10).
+    idx = pd.date_range("2024-03-09 18:20", "2024-03-11 06:00", freq="37min", tz=tz, name="ts")
+    df = pd.DataFrame({"v": np.arange(len(idx), dtype="int64")}, index=idx)
+    small_lib.write("tz", df)
+    q = QueryBuilder().resample(**kwargs).agg({"v": "sum", "n": ("v", "count")})
+    got = run(small_lib, q, "tz")
+    grouper = df.resample(**kwargs)
+    expected = grouper.agg(v=("v", "sum"), n=("v", "count"))[grouper.size() > 0]
+    pd.testing.assert_frame_equal(got, expected, check_dtype=False, check_freq=False)
+
+
+def test_calendar_days_in_a_time_zone(small_lib):
+    """pandas bins D by local calendar day (23 hours on a DST day): rejected outside UTC."""
+    idx = pd.date_range("2024-03-09", "2024-03-12", freq="h", tz="America/New_York", name="ts")
+    df = pd.DataFrame({"v": np.arange(len(idx), dtype="int64")}, index=idx)
+    small_lib.write("tz", df)
+    with pytest.raises(InvalidInput, match="calendar days"):
+        run(small_lib, QueryBuilder().resample("1D").agg({"v": "sum"}), "tz")
+    # Fixed-length days work and match pandas.
+    q = QueryBuilder().resample("24h").agg({"v": "sum"})
+    expected = df.resample("24h").agg({"v": "sum"})
+    pd.testing.assert_frame_equal(run(small_lib, q, "tz"), expected, check_freq=False)
+    # In UTC a calendar day is 24 hours.
+    small_lib.write("utc", df.tz_convert("UTC"))
+    q = QueryBuilder().resample("1D").agg({"v": "sum"})
+    expected = df.tz_convert("UTC").resample("1D").agg({"v": "sum"})
+    pd.testing.assert_frame_equal(run(small_lib, q, "utc"), expected, check_freq=False)
+
+
+def test_read_bounds_apply_in_the_same_order_as_read(lib, df):
+    bounds = {
+        "date_range": (pd.Timestamp("2024-01-01 01:00"), None),
+        "row_range": (5, 20),
+    }
+    plain = lib.read("ts", **bounds).data
+    queried = lib.read("ts", query_builder=QueryBuilder(), **bounds).data
+    pd.testing.assert_frame_equal(queried, plain, check_freq=False)
+    assert len(plain) > 0
 
 
 def test_clauses_chain_in_order(lib, df):
@@ -208,6 +266,7 @@ def test_date_range_from_read_and_from_the_query(lib, df):
 
 
 def test_empty_results_keep_their_schema(lib, df):
+    """Queries matching nothing still return the right columns."""
     q = QueryBuilder()
     q = q[q["i"] > 1000]
     got = run(lib, q)
@@ -219,6 +278,7 @@ def test_empty_results_keep_their_schema(lib, df):
 
 
 def test_output_formats(lib, df):
+    """Aggregated results convert to pyarrow and polars."""
     q = QueryBuilder().groupby("g").agg({"i": "sum"})
     table = run(lib, q, output_format="pyarrow")
     assert isinstance(table, pa.Table) and table.column_names == ["g", "i"]

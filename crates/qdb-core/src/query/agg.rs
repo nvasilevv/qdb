@@ -33,6 +33,7 @@ pub(crate) enum AggFn {
 }
 
 impl AggFn {
+    /// Parse an aggregation name as sent by the Python builder.
     pub(crate) fn parse(name: &str) -> Result<Self> {
         Ok(match name {
             "sum" => Self::Sum,
@@ -50,6 +51,7 @@ impl AggFn {
         })
     }
 
+    /// The wire name, for error messages.
     fn name(self) -> &'static str {
         match self {
             Self::Sum => "sum",
@@ -83,6 +85,7 @@ pub(crate) struct Buckets {
 }
 
 impl Buckets {
+    /// The label (left or right edge) of the bucket holding `t` ns.
     fn label(&self, t: i64) -> i64 {
         let (rel, rule) = (
             i128::from(t) - i128::from(self.origin),
@@ -137,6 +140,7 @@ enum Keys {
 }
 
 impl Keys {
+    /// Number of groups seen so far.
     fn len(&self) -> usize {
         match self {
             Keys::Int(_, k) => k.len(),
@@ -249,6 +253,7 @@ impl<T: Wide> Num<T> {
         }
     }
 
+    /// Accumulate one batch; `gids[i]` is row `i`'s group (`NO_GROUP` to skip it).
     fn update(&mut self, gids: &[u32], values: &PrimitiveArray<T::A>, groups: usize) {
         self.vals.resize(groups, T::default());
         self.has.resize(groups, false);
@@ -313,6 +318,7 @@ impl<T: Wide> Num<T> {
         }
     }
 
+    /// One value per group, in `order`, in the aggregation's output type.
     fn finish(&self, order: &[usize]) -> Result<ArrayRef> {
         Ok(match self.f {
             AggFn::Sum => Arc::new(PrimitiveArray::<T::A>::from_iter_values(
@@ -361,6 +367,7 @@ enum Acc {
     },
 }
 
+/// The error for an aggregation a column type does not support.
 fn unsupported(f: AggFn, column: &str, dt: &DataType) -> QdbError {
     QdbError::InvalidInput(format!(
         "aggregation '{}' is not supported for column '{column}' of type {dt}",
@@ -369,6 +376,7 @@ fn unsupported(f: AggFn, column: &str, dt: &DataType) -> QdbError {
 }
 
 impl Acc {
+    /// An accumulator for `f` over a column of type `dt` (rejects unsupported pairs).
     fn new(f: AggFn, column: &str, dt: &DataType) -> Result<Self> {
         use DataType::*;
         if f == AggFn::Count {
@@ -399,6 +407,7 @@ impl Acc {
         })
     }
 
+    /// Accumulate one batch's column, widened to the accumulator's width.
     fn update(&mut self, gids: &[u32], col: &ArrayRef, groups: usize) -> Result<()> {
         match self {
             Acc::Count(n) => {
@@ -436,6 +445,7 @@ impl Acc {
         Ok(())
     }
 
+    /// Fold in a partial accumulator over later rows (`remap` maps its groups to ours).
     fn merge(&mut self, other: &Acc, remap: &[u32], groups: usize) {
         match (self, other) {
             (Acc::Count(n), Acc::Count(o)) => {
@@ -462,6 +472,7 @@ impl Acc {
         }
     }
 
+    /// One value per group, in `order`; first/last of strings keep the input type.
     fn finish(&self, order: &[usize], input: &DataType) -> Result<ArrayRef> {
         Ok(match self {
             Acc::Count(n) => Arc::new(UInt64Array::from_iter_values(order.iter().map(|&g| n[g]))),
@@ -505,6 +516,7 @@ impl Aggregator {
             .map_err(|_| QdbError::InvalidInput(format!("column '{name}' does not exist")))
     }
 
+    /// Each row's group, adding new keys; rows with a missing key get `NO_GROUP`.
     fn group_ids(&mut self, batch: &RecordBatch) -> Result<Vec<u32>> {
         let col = Self::column(batch, self.keying.key_name())?;
         let dt = col.data_type().clone();
@@ -615,6 +627,7 @@ impl Aggregator {
         Ok(())
     }
 
+    /// Accumulate one batch into every aggregation.
     pub(crate) fn update(&mut self, batch: &RecordBatch) -> Result<()> {
         let gids = self.group_ids(batch)?;
         let groups = self.keys.as_ref().map_or(0, Keys::len);

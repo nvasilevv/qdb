@@ -93,6 +93,7 @@ fn invalid(msg: impl Into<String>) -> QdbError {
     QdbError::InvalidInput(msg.into())
 }
 
+/// A JSON literal (or `{"ts": ns}`) as a scalar.
 fn scalar(v: &Json) -> Result<Scalar> {
     Ok(match v {
         Json::Null => Scalar::Null,
@@ -257,6 +258,7 @@ impl Val {
     }
 }
 
+/// A length-1 array holding `s`, broadcast by the kernels.
 fn scalar_array(s: &Scalar) -> ArrayRef {
     match s {
         Scalar::Null => Arc::new(NullArray::new(1)),
@@ -281,6 +283,7 @@ enum Kind {
     Other,
 }
 
+/// The coercion family of an Arrow type.
 fn kind(t: &DataType) -> Kind {
     use DataType::*;
     match t {
@@ -299,6 +302,7 @@ fn is_numeric(k: Kind) -> bool {
     matches!(k, Kind::Int | Kind::UInt | Kind::Float)
 }
 
+/// Nanoseconds per tick of `unit`.
 fn unit_factor(unit: TimeUnit) -> i64 {
     match unit {
         TimeUnit::Second => 1_000_000_000,
@@ -363,6 +367,7 @@ fn fit(v: &Val, target: &DataType) -> Option<Val> {
     })
 }
 
+/// The type two operands are compared or combined in (wide numeric types, as pandas).
 fn common_type(a: &DataType, b: &DataType) -> Result<DataType> {
     let (ka, kb) = (kind(a), kind(b));
     Ok(match (ka, kb) {
@@ -392,6 +397,7 @@ fn common_type(a: &DataType, b: &DataType) -> Result<DataType> {
     })
 }
 
+/// `v` cast to `target`; timestamps keep their instant when the zone label changes.
 fn to_type(v: &Val, target: &DataType) -> Result<Val> {
     if v.dt() == target {
         return Ok(v.clone());
@@ -464,6 +470,7 @@ pub(crate) fn mask(v: &Val, len: usize) -> Result<BooleanArray> {
     }
 }
 
+/// A comparison with pandas semantics: NaN and missing values are false, except for `!=`.
 fn compare(op: CmpOp, a: &Val, b: &Val) -> Result<Val> {
     let (a, b) = unify(a, b)?;
     let mut r = match op {
@@ -498,6 +505,7 @@ fn compare(op: CmpOp, a: &Val, b: &Val) -> Result<Val> {
     })
 }
 
+/// Binary arithmetic: integers stay integers (wrapping, as NumPy) except `/`, which is float.
 fn arith(op: ArithOp, a: &Val, b: &Val, len: usize) -> Result<Val> {
     let (ka, kb) = (kind(a.dt()), kind(b.dt()));
     if !(is_numeric(ka) || ka == Kind::Null) || !(is_numeric(kb) || kb == Kind::Null) {
@@ -557,6 +565,7 @@ fn arith(op: ArithOp, a: &Val, b: &Val, len: usize) -> Result<Val> {
     Ok(Val { array, scalar })
 }
 
+/// Negation or absolute value of a numeric operand.
 fn unary_arith(neg: bool, v: &Val) -> Result<Val> {
     let k = kind(v.dt());
     let target = match k {
@@ -607,6 +616,7 @@ pub(crate) fn strings(array: &dyn Array) -> Result<Box<dyn Iterator<Item = Optio
     }
 }
 
+/// Whether each value is one of `values`, compared in the column's family; missing is false.
 fn is_in(v: &Val, values: &[Scalar], len: usize) -> Result<Vec<bool>> {
     let array = v.broadcast(len)?;
     let dt = array.data_type().clone();
@@ -788,6 +798,7 @@ mod tests {
         json!({"op": name, "args": [a, b]})
     }
 
+    /// NaN and missing values compare like pandas (`!=` true, everything else false).
     #[test]
     fn nan_and_missing_follow_pandas() {
         let f = || json!({"col": "f"});
@@ -819,6 +830,7 @@ mod tests {
         );
     }
 
+    /// A literal that does not fit the column type promotes the comparison instead of truncating.
     #[test]
     fn literals_cast_without_losing_precision() {
         let i = || json!({"col": "i"});
@@ -834,6 +846,7 @@ mod tests {
         );
     }
 
+    /// String membership, regex search and `where` picking between a column and a literal.
     #[test]
     fn strings_isin_regex_and_where() {
         let s = || json!({"col": "s"});
@@ -876,6 +889,7 @@ mod tests {
         assert_eq!(got, [Some(1), None, Some(9), Some(16)]);
     }
 
+    /// Malformed trees fail to parse; type errors fail at evaluation.
     #[test]
     fn rejects_bad_input() {
         for bad in [

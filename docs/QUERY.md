@@ -28,6 +28,11 @@ Semantics follow pandas/ArcticDB: NaN and missing values never compare true (`!=
 for them); aggregations skip them; integer arithmetic stays integer except `/`; string
 columns support count/first/last only; sum is not defined on timestamps.
 
+Resampling a timezone-aware index matches pandas: buckets are anchored in local time
+(`origin="epoch"` is local midnight on 1970-01-01, `start_day`/`end_day` are local
+midnights) and labelled in the index's zone. `D` rules, which pandas bins by local calendar
+day (following DST), are only supported in UTC; use `24h` for fixed-length days elsewhere.
+
 Python: `qdb.QueryBuilder`, `qdb.where`, `lib.read(symbol, query_builder=q)`. `read`'s own
 `date_range`/`row_range` apply first, as in ArcticDB.
 

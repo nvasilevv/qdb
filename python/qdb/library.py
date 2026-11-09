@@ -13,7 +13,7 @@ from qdb import _qdb
 from qdb._normalization import block_to_pandas, denormalize, normalize
 from qdb.exceptions import InvalidInput
 from qdb.options import LibraryOptions, OutputFormat
-from qdb.query import QueryBuilder, _date_clause, _row_clause
+from qdb.query import QueryBuilder, _anchor_resamples, _date_clause, _row_clause, _wire
 
 Timestamp = pd.Timestamp | datetime | date | str | int
 AsOf = int | str | Timestamp | None
@@ -330,17 +330,28 @@ class Library:
         output_format: OutputFormat | str | None,
         query_builder: QueryBuilder,
     ) -> VersionedItem:
+        """``read`` with a QueryBuilder: run the plan in the engine and convert the result."""
         if not isinstance(query_builder, QueryBuilder):
             raise InvalidInput("query_builder must be a qdb.QueryBuilder")
         if isinstance(columns, str):
             raise InvalidInput("columns must be a list of names, not a string")
         fmt = OutputFormat.resolve(output_format, self._output_format)
-        plan = query_builder._plan(_date_clause(date_range) + _row_clause(row_range))
+        # Same order as a plain read: the row range first, then the date range within it.
+        clauses = _row_clause(row_range) + _date_clause(date_range) + query_builder._clauses
+        version = _as_of(as_of)
+        if any(c["type"] == "resample" for c in clauses):
+            # Resample buckets depend on the index time zone (see _anchor_resamples).
+            desc = self.get_description(symbol, as_of)
+            index = desc.index_column
+            tz = getattr(desc.schema.field(index).type, "tz", None) if index else None
+            clauses = _anchor_resamples(clauses, tz, desc.date_range)
+            if as_of is None:
+                version = {"version": desc.version}  # the version the anchors came from
         result = self._inner.query(
             symbol,
-            plan,
+            _wire(clauses),
             columns=None if columns is None else list(columns),
-            **_as_of(as_of),
+            **version,
         )
         info = result.version
         table = pa.table(result.take_table())

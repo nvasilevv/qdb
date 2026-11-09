@@ -95,6 +95,7 @@ fn invalid(msg: impl Into<String>) -> QdbError {
     QdbError::InvalidInput(msg.into())
 }
 
+/// An optional integer field of a clause (`null` counts as missing).
 fn opt_i64(c: &serde_json::Map<String, Json>, key: &str) -> Result<Option<i64>> {
     match c.get(key) {
         None | Some(Json::Null) => Ok(None),
@@ -105,6 +106,7 @@ fn opt_i64(c: &serde_json::Map<String, Json>, key: &str) -> Result<Option<i64>> 
     }
 }
 
+/// A clause's `aggs`: `[output, column, function]` triples.
 fn parse_aggs(c: &serde_json::Map<String, Json>) -> Result<Vec<AggSpec>> {
     let Some(Json::Array(items)) = c.get("aggs") else {
         return Err(invalid("an aggregation clause needs an 'aggs' list"));
@@ -133,6 +135,7 @@ fn parse_aggs(c: &serde_json::Map<String, Json>) -> Result<Vec<AggSpec>> {
         .collect()
 }
 
+/// `"left"` or `"right"` as `false`/`true`.
 fn parse_side(c: &serde_json::Map<String, Json>, key: &str) -> Result<bool> {
     match c.get(key).and_then(Json::as_str) {
         Some("left") => Ok(false),
@@ -141,6 +144,7 @@ fn parse_side(c: &serde_json::Map<String, Json>, key: &str) -> Result<bool> {
     }
 }
 
+/// Parse and validate a plan (see the module docs for the format).
 fn parse_plan(plan: &Json) -> Result<Vec<Clause>> {
     let Some(Json::Array(items)) = plan.get("clauses") else {
         return Err(invalid("a query plan is {\"clauses\": [...]}"));
@@ -306,6 +310,7 @@ fn rowwise(clause: &Clause, index: Option<&str>, batch: RecordBatch) -> Result<R
     })
 }
 
+/// Apply row-wise `clauses` to a batch in order.
 fn rowwise_all(
     clauses: &[Clause],
     index: Option<&str>,
@@ -400,6 +405,7 @@ enum Sink {
 }
 
 impl Sink {
+    /// Take in one processed batch (an empty one still records the schema).
     fn push(&mut self, batch: RecordBatch) -> Result<()> {
         match self {
             Sink::Collect { frame, rows, .. } => {
@@ -444,10 +450,12 @@ impl Sink {
         Ok(())
     }
 
+    /// Whether a `head(n)` sink already has its rows, so fetching can stop.
     fn satisfied(&self) -> bool {
         matches!(self, Sink::Collect { rows, limit: Some(n), .. } if rows >= n)
     }
 
+    /// The collected rows, or the finished aggregate.
     fn finish(self) -> Result<Frame> {
         Ok(match self {
             Sink::Collect { frame, .. } => frame,
@@ -468,6 +476,7 @@ struct Ctx {
     span: Option<(i64, i64)>,
 }
 
+/// The aggregator for a group-by or resample clause, and the output's index column.
 fn aggregator(
     clause: &Clause,
     index: Option<&str>,
@@ -540,6 +549,7 @@ fn run_clauses(
     Ok((frame, index))
 }
 
+/// Re-raise a panic from a blocking task; report a cancellation as an error.
 fn join_error(e: tokio::task::JoinError) -> QdbError {
     match e.try_into_panic() {
         Ok(panic) => std::panic::resume_unwind(panic),
