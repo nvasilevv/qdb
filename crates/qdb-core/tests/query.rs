@@ -200,10 +200,12 @@ async fn head_after_a_filter_stops_reading_early() {
     )
     .await;
     assert_eq!(column::<Int64Type>(&r, "a"), [3, 10, 17]);
-    // The first chunk satisfies the head; at most one more chunk was prefetched.
+    // The first chunk (32 slices, the engine's CHUNK_SLICES) satisfies the head; at most one
+    // more chunk was prefetched. All four columns are read, so a full scan would be 400.
+    const CHUNK_SLICES: usize = 32;
     let fetched = storage.take();
     assert!(
-        fetched < SLICES * 4,
+        fetched <= 2 * CHUNK_SLICES * 4,
         "fetched {fetched} segments, expected an early stop"
     );
 

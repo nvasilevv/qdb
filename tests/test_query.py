@@ -267,6 +267,28 @@ def test_resample_after_groupby_uses_the_group_keys_time_zone(small_lib):
         run(small_lib, q.agg({"v": "sum"}), "g")
 
 
+def test_then_and_prepend_compose_in_order(lib, df):
+    """then appends and prepend inserts the other builder's clauses, copying them."""
+
+    def positive():
+        q = QueryBuilder()
+        return q[q["i"] > 0]
+
+    filter_then_head = positive().then(QueryBuilder().head(5))
+    head_then_filter = positive().prepend(QueryBuilder().head(5))
+    pd.testing.assert_frame_equal(
+        run(lib, filter_then_head), df[df.i > 0].head(5), check_freq=False
+    )
+    head = df.head(5)
+    pd.testing.assert_frame_equal(run(lib, head_then_filter), head[head.i > 0], check_freq=False)
+
+    other = QueryBuilder().head(5)
+    before = copy.deepcopy(other._clauses)
+    composed = positive().then(other)
+    composed._clauses[-1]["n"] = 1
+    assert other._clauses == before
+
+
 def test_columns_keep_the_requested_order(lib, df):
     """As a plain read, `columns` come back in the order asked for."""
     q = QueryBuilder()
