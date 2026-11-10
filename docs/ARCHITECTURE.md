@@ -74,7 +74,7 @@ in chunks of 32: row-wise clauses and partial aggregates run on the blocking poo
 per core, merged in row order) while the next chunk downloads.
 
 `Scan` (`Library::scan`) is the one streaming read: a `ReadPlan` (version, columns, selected
-row slices, trimming, shared with `read`) fetched a chunk of slices at a time, with the next
+row slices, trimming, shared with `read`) is fetched a chunk of slices at a time, with the next
 chunk prefetched as a task and aborted when the scan is dropped. Its batches are always owned,
 so no LMDB transaction is held between chunks.
 
@@ -125,10 +125,9 @@ projected columns, the filter predicate and a row limit, and reads through the e
 `Scan` (see "Queries") in chunks of 4 row slices, one Arrow batch per slice. The source
 applies the predicate to every batch, and derives a `date_range` from comparisons of the
 index column with datetime literals (read from Polars' JSON form of the expression) so only
-overlapping row slices are fetched. That
-JSON form is not a stable Polars interface: if a Polars release changes it, index filters
-still give correct results but read every row slice, and the pushdown tests in
-`tests/test_scan.py` fail.
+overlapping row slices are fetched. That JSON form is not a stable Polars interface: if a
+Polars release changes it, index filters still give correct results but read every row
+slice, and the pushdown tests in `tests/test_scan.py` fail.
 
 ## Memory
 

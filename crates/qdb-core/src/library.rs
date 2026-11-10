@@ -274,6 +274,14 @@ impl ReadPlan {
     }
 }
 
+/// Re-raise a panic from a spawned task; report a cancellation as an error.
+pub(crate) fn join_error(e: tokio::task::JoinError) -> QdbError {
+    match e.try_into_panic() {
+        Ok(panic) => std::panic::resume_unwind(panic),
+        Err(e) => QdbError::Storage(StorageError::Backend(e.to_string())),
+    }
+}
+
 /// Row slices fetched for a [`ReadPlan`] and trimmed to it.
 pub(crate) struct Fetched {
     /// The non-empty batches, in row order.
@@ -339,10 +347,7 @@ impl Scan {
             return Ok(None);
         };
         self.pending = self.prefetch();
-        let fetched = task
-            .await
-            .map_err(|e| QdbError::Storage(StorageError::Backend(e.to_string())))??;
-        Ok(Some(fetched))
+        Ok(Some(task.await.map_err(join_error)??))
     }
 
     /// The next non-empty batch, or `None` once the scan is exhausted. Must be called

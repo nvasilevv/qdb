@@ -31,7 +31,7 @@ use serde_json::Value as Json;
 
 use crate::error::{QdbError, Result};
 use crate::frame;
-use crate::library::{AsOf, Library, ReadOptions, RowRange, Scan};
+use crate::library::{AsOf, Library, ReadOptions, RowRange, Scan, join_error};
 use crate::model::VersionRecord;
 use agg::{AggFn, AggSpec, Aggregator, Buckets, Keying};
 use expr::{CmpOp, Expr, LogicOp, Scalar};
@@ -613,14 +613,6 @@ fn run_clauses(
         }
     }
     Ok((frame, index))
-}
-
-/// Re-raise a panic from a blocking task; report a cancellation as an error.
-fn join_error(e: tokio::task::JoinError) -> QdbError {
-    match e.try_into_panic() {
-        Ok(panic) => std::panic::resume_unwind(panic),
-        Err(e) => invalid(format!("query task was cancelled: {e}")),
-    }
 }
 
 impl Library {

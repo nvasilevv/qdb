@@ -10,7 +10,7 @@ import pandas as pd
 import pyarrow as pa
 
 from qdb import _qdb
-from qdb._normalization import block_to_pandas, denormalize, normalize
+from qdb._normalization import block_to_pandas, denormalize, index_name, normalize
 from qdb._scan import scan
 from qdb.exceptions import InvalidInput
 from qdb.options import LibraryOptions, OutputFormat
@@ -130,8 +130,7 @@ def _query_output(table: pa.Table, index: str | None, fmt: OutputFormat) -> Any:
     df = table.to_pandas()
     if index is not None and index in df.columns:
         df = df.set_index(index)
-        if index.startswith("__index_level_"):
-            df.index.name = None
+        df.index.name = index_name(index)
     return df
 
 
@@ -359,8 +358,9 @@ class Library:
         out = result.data
         info = out.version
         if out.has_block:
-            # Data columns over the stored index: built like a plain read (first_row is 0
-            # unless only positional clauses selected the rows).
+            # Data columns over the stored index, built like a plain read. `first_row` is
+            # the engine's position of the first row when only positional clauses selected
+            # the rows, else 0.
             data = block_to_pandas(out, info.normalization, info.index_column, out.first_row)
             return self._item(info, data)
         table = pa.table(out.take_table())
@@ -368,8 +368,7 @@ class Library:
             # Only rows were dropped: the stored normalization still applies. A RangeIndex keeps
             # the labels of a plain read for positional selections; filters renumber from the
             # start, as ArcticDB does.
-            first_row = result.first_row or 0
-            data = denormalize(table, info.normalization, info.index_column, first_row, fmt)
+            data = denormalize(table, info.normalization, info.index_column, out.first_row, fmt)
         elif result.index is None and result.first_row is not None:
             # apply on a symbol without a timeseries index: the rows are still a contiguous
             # window of it, so it keeps the stored RangeIndex labels, like a plain read.

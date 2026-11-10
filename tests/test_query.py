@@ -370,6 +370,8 @@ def test_numeric_results_build_pandas_blocks(small_lib, monkeypatch, tz):
     plain = num.reset_index(drop=True)
     plain.index = pd.RangeIndex(100, 100 + N)
     small_lib.write("plain", plain)
+    unnamed = num.rename_axis(None)
+    small_lib.write("unnamed", unnamed)
 
     # A filter labels its rows from the stored start, like the table path.
     def renumbered(rows):
@@ -385,6 +387,12 @@ def test_numeric_results_build_pandas_blocks(small_lib, monkeypatch, tz):
         ("num", lambda q: q.resample("1h").agg({"a": "sum"}), num.resample("1h").agg({"a": "sum"})),
         ("plain", lambda q: q[q["a"] > 0], renumbered(plain[plain.a > 0])),
         ("plain", lambda q: q.head(5), plain.head(5)),
+        ("unnamed", lambda q: q.apply("c", q["a"] + 1), unnamed.assign(c=unnamed.a + 1)),
+        (
+            "unnamed",
+            lambda q: q.resample("1h").agg({"a": "sum"}),
+            unnamed.resample("1h").agg({"a": "sum"}),
+        ),
     ]
     for symbol, build, expected in cases:
         calls.clear()

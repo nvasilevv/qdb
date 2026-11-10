@@ -121,6 +121,7 @@ fn read_options(
     row_range: Option<(Option<i64>, Option<i64>)>,
     head: Option<i64>,
     tail: Option<i64>,
+    allow_views: bool,
 ) -> PyResult<ReadOptions> {
     let row_range = match (row_range, head, tail) {
         (None, None, None) => None,
@@ -138,7 +139,7 @@ fn read_options(
         columns,
         date_range,
         row_range,
-        allow_views: false,
+        allow_views,
     })
 }
 
@@ -600,13 +601,10 @@ impl PyLibrary {
             row_range,
             head,
             tail,
+            // Views of storage memory never reach Python: the block path copies out of
+            // them, and the table path calls `into_owned` first.
+            pandas_block,
         )?;
-        // Views of storage memory never reach Python: the block path copies out of them,
-        // and the table path calls `into_owned` first.
-        let options = ReadOptions {
-            allow_views: pandas_block,
-            ..options
-        };
         let lib = self.inner.clone();
         let result = run(py, async move { lib.read(&symbol, options).await })?;
         read_result(py, result, pandas_block)
@@ -634,7 +632,9 @@ impl PyLibrary {
             lib.query(&symbol, &as_of, &plan, columns.as_deref()).await
         })?;
         // The pandas block applies while the result is still data columns over the stored
-        // index (filters, apply, resample); group-by and RangeIndex results take the table.
+        // index: rows selected without new columns (labelled like a read, from `first_row`),
+        // or apply/resample over a timeseries index. Group-by results, and apply on a
+        // RangeIndex symbol (labelled in Python), take the table.
         let block = pandas_block
             && (result.preserves_schema
                 || (result.index.is_some() && result.index == result.version.index_column));
@@ -676,6 +676,7 @@ impl PyLibrary {
             row_range,
             head,
             tail,
+            false,
         )?;
         let lib = self.inner.clone();
         let inner = run(py, async move { lib.scan(&symbol, options).await })?;
