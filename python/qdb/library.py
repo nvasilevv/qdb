@@ -4,16 +4,20 @@ import pickle
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 import pyarrow as pa
 
 from qdb import _qdb
 from qdb._normalization import block_to_pandas, denormalize, normalize
+from qdb._scan import scan
 from qdb.exceptions import InvalidInput
 from qdb.options import LibraryOptions, OutputFormat
 from qdb.query import QueryBuilder, _anchor_resamples, _date_clause, _row_clause, _wire
+
+if TYPE_CHECKING:
+    import polars as pl
 
 Timestamp = pd.Timestamp | datetime | date | str | int
 AsOf = int | str | Timestamp | None
@@ -366,6 +370,19 @@ class Library:
         else:
             data = _query_output(table, result.index, fmt)
         return self._item(info, data)
+
+    def scan(self, symbol: str, as_of: AsOf = None) -> pl.LazyFrame:
+        """A Polars ``LazyFrame`` over ``symbol``: query it with the Polars API, then collect.
+
+        The version is resolved now; every collect reads that version. Polars runs the
+        query while QDB streams the data one row slice at a time, fetching only the columns
+        the query uses and, for filters on the timeseries index, only the matching rows.
+        Columns appear as stored (as with ``output_format="polars"``). Requires polars.
+
+        >>> lib.scan("prices").filter(pl.col("date") >= datetime(2024, 1, 1)).group_by(
+        ...     "ticker").agg(pl.col("close").mean()).collect()
+        """
+        return scan(self._inner, symbol, _as_of(as_of))
 
     def head(
         self,

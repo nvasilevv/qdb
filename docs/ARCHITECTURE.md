@@ -69,9 +69,14 @@ recorded in a per-version "normalization" JSON document; pyarrow's own pandas me
 
 `Library::query` runs a `QueryBuilder` plan against one version (`src/query/`, design and
 semantics in `docs/QUERY.md`). Leading row/date clauses and index conditions become the read
-window; only referenced columns are fetched. Row slices stream in chunks of 32: row-wise
-clauses and partial aggregates run on the blocking pool (one part per core, merged in row
-order) while the next chunk downloads.
+window; only referenced columns are fetched. Row slices stream through the engine's `Scan`
+in chunks of 32: row-wise clauses and partial aggregates run on the blocking pool (one part
+per core, merged in row order) while the next chunk downloads.
+
+`Scan` (`Library::scan`) is the one streaming read: a `ReadPlan` (version, columns, selected
+row slices, trimming, shared with `read`) fetched a chunk of slices at a time, with the next
+chunk prefetched as a task and aborted when the scan is dropped. Its batches are always owned,
+so no LMDB transaction is held between chunks.
 
 ## Concurrency
 
@@ -111,6 +116,19 @@ tokio runtime. Segment uploads, downloads and decoding run in parallel (up to 16
 - **Arrow decoding** of segments of 256 KB or more runs on the blocking pool; smaller
   segments are decoded on the calling task, where the hop would cost more than the work.
 - **Query evaluation** (filters, projections, aggregation) runs on the blocking pool.
+
+## Lazy queries
+
+`Library.scan` returns a Polars `LazyFrame` whose source is a Polars IO plugin
+(`python/qdb/_scan.py`). Polars optimizes and runs the query; the source receives the
+projected columns, the filter predicate and a row limit, and reads through the engine's
+`Scan` (see "Queries") in chunks of 4 row slices, one Arrow batch per slice. The source
+applies the predicate to every batch, and derives a `date_range` from comparisons of the
+index column with datetime literals (read from Polars' JSON form of the expression) so only
+overlapping row slices are fetched. That
+JSON form is not a stable Polars interface: if a Polars release changes it, index filters
+still give correct results but read every row slice, and the pushdown tests in
+`tests/test_scan.py` fail.
 
 ## Memory
 

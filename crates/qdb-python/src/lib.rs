@@ -11,10 +11,10 @@ use pyo3::create_exception;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
-use pyo3_arrow::{PySchema, PyTable};
+use pyo3_arrow::{PyRecordBatch, PySchema, PyTable};
 use qdb_core::{
     Arctic, AsOf, Compression, Description, InputTable, Library, LibraryOptions, QdbError,
-    ReadOptions, RowRange, SnapshotInfo, SnapshotOptions, UpdateOptions, VersionListing,
+    ReadOptions, RowRange, Scan, SnapshotInfo, SnapshotOptions, UpdateOptions, VersionListing,
     VersionRecord, WriteOptions,
 };
 use tokio::runtime::Runtime;
@@ -111,6 +111,35 @@ fn as_of(
             "pass at most one of version, snapshot, timestamp_ns",
         )),
     }
+}
+
+/// Engine read options from the Python keyword arguments (at most one row selection).
+fn read_options(
+    as_of: AsOf,
+    columns: Option<Vec<String>>,
+    date_range: Option<(i64, i64)>,
+    row_range: Option<(Option<i64>, Option<i64>)>,
+    head: Option<i64>,
+    tail: Option<i64>,
+) -> PyResult<ReadOptions> {
+    let row_range = match (row_range, head, tail) {
+        (None, None, None) => None,
+        (Some((start, end)), None, None) => Some(RowRange::Range { start, end }),
+        (None, Some(n), None) => Some(RowRange::Head(n)),
+        (None, None, Some(n)) => Some(RowRange::Tail(n)),
+        _ => {
+            return Err(InvalidInput::new_err(
+                "pass at most one of row_range, head, tail",
+            ));
+        }
+    };
+    Ok(ReadOptions {
+        as_of,
+        columns,
+        date_range,
+        row_range,
+        allow_views: false,
+    })
 }
 
 fn input(table: PyTable) -> InputTable {
@@ -304,6 +333,31 @@ impl PyQueryResult {
         self.table
             .take()
             .ok_or_else(|| InvalidInput::new_err("the table was already taken"))
+    }
+}
+
+/// A streaming read: `next_batch()` returns one Arrow record batch per row slice.
+#[pyclass(module = "qdb._qdb", name = "Scan")]
+struct PyScan {
+    inner: Scan,
+}
+
+#[pymethods]
+impl PyScan {
+    #[getter]
+    fn version(&self) -> PyVersionInfo {
+        self.inner.version().clone().into()
+    }
+
+    #[getter]
+    fn schema(&self) -> PySchema {
+        PySchema::new(self.inner.schema().clone())
+    }
+
+    /// The next record batch, or None when the scan is exhausted.
+    fn next_batch(&mut self, py: Python<'_>) -> PyResult<Option<PyRecordBatch>> {
+        let scan = &mut self.inner;
+        Ok(run(py, scan.next_batch())?.map(PyRecordBatch::new))
     }
 }
 
@@ -514,25 +568,19 @@ impl PyLibrary {
         tail: Option<i64>,
         pandas_block: bool,
     ) -> PyResult<PyReadResult> {
-        let row_range = match (row_range, head, tail) {
-            (None, None, None) => None,
-            (Some((start, end)), None, None) => Some(RowRange::Range { start, end }),
-            (None, Some(n), None) => Some(RowRange::Head(n)),
-            (None, None, Some(n)) => Some(RowRange::Tail(n)),
-            _ => {
-                return Err(InvalidInput::new_err(
-                    "pass at most one of row_range, head, tail",
-                ));
-            }
-        };
-        let options = ReadOptions {
-            as_of: as_of(version, snapshot, timestamp_ns)?,
+        let options = read_options(
+            as_of(version, snapshot, timestamp_ns)?,
             columns,
             date_range,
             row_range,
-            // Views of storage memory never reach Python: the block path copies out of them,
-            // and the table path calls `into_owned` first.
+            head,
+            tail,
+        )?;
+        // Views of storage memory never reach Python: the block path copies out of them,
+        // and the table path calls `into_owned` first.
+        let options = ReadOptions {
             allow_views: pandas_block,
+            ..options
         };
         let lib = self.inner.clone();
         let result = run(py, async move { lib.read(&symbol, options).await })?;
@@ -596,6 +644,35 @@ impl PyLibrary {
             first_row: result.first_row,
             table: Some(PyTable::try_new(result.batches, result.schema)?),
         })
+    }
+
+    /// Start a streaming read; takes the same options as `read`.
+    #[pyo3(signature = (symbol, version=None, snapshot=None, timestamp_ns=None, columns=None, date_range=None, row_range=None, head=None, tail=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn scan(
+        &self,
+        py: Python<'_>,
+        symbol: String,
+        version: Option<u64>,
+        snapshot: Option<String>,
+        timestamp_ns: Option<i64>,
+        columns: Option<Vec<String>>,
+        date_range: Option<(i64, i64)>,
+        row_range: Option<(Option<i64>, Option<i64>)>,
+        head: Option<i64>,
+        tail: Option<i64>,
+    ) -> PyResult<PyScan> {
+        let options = read_options(
+            as_of(version, snapshot, timestamp_ns)?,
+            columns,
+            date_range,
+            row_range,
+            head,
+            tail,
+        )?;
+        let lib = self.inner.clone();
+        let inner = run(py, async move { lib.scan(&symbol, options).await })?;
+        Ok(PyScan { inner })
     }
 
     #[pyo3(signature = (symbol, version=None, snapshot=None, timestamp_ns=None))]
@@ -746,6 +823,7 @@ fn _qdb(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySnapshotInfo>()?;
     m.add_class::<PyReadResult>()?;
     m.add_class::<PyQueryResult>()?;
+    m.add_class::<PyScan>()?;
     m.add("QdbException", py.get_type::<QdbException>())?;
     m.add("LibraryNotFound", py.get_type::<LibraryNotFound>())?;
     m.add("LibraryExists", py.get_type::<LibraryExists>())?;

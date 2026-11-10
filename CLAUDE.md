@@ -34,7 +34,7 @@ ruff check python tests && ruff format python tests
   inline with a non-blocking `try_read` of the resize lock and a blocking-pool fallback);
   see "Threading" in `docs/ARCHITECTURE.md`.
 - Python bindings release the GIL for every engine call (`run` in `crates/qdb-python/src/lib.rs`).
-- Supported: Python >= 3.11, NumPy >= 2.0, pandas >= 2.2.2, pyarrow >= 16, Polars >= 1.0 (optional).
+- Supported: Python >= 3.11, NumPy >= 2.0, pandas >= 2.2.2, pyarrow >= 16, Polars >= 1.39 (optional).
   CI tests the minimums; keep them working.
 - Keep Python imports at module scope; polars is the only optional import.
 - Ask before pushing to `main`.

@@ -31,7 +31,7 @@ use serde_json::Value as Json;
 
 use crate::error::{QdbError, Result};
 use crate::frame;
-use crate::library::{AsOf, Library, ReadOptions, RowRange};
+use crate::library::{AsOf, Library, ReadOptions, RowRange, Scan};
 use crate::model::VersionRecord;
 use agg::{AggFn, AggSpec, Aggregator, Buckets, Keying};
 use expr::{CmpOp, Expr, LogicOp, Scalar};
@@ -740,7 +740,7 @@ impl Library {
                     _ => None,
                 };
                 let frame = Frame {
-                    schema: plan.out_schema.clone(),
+                    schema: plan.schema.clone(),
                     batches: Vec::new(),
                     first_row: None,
                 };
@@ -763,7 +763,7 @@ impl Library {
         let mut sink = {
             let prefix = prefix.clone();
             let index = index.clone();
-            let empty = RecordBatch::new_empty(plan.out_schema.clone());
+            let empty = RecordBatch::new_empty(plan.schema.clone());
             let mut sink = sink;
             tokio::task::spawn_blocking(move || -> Result<Sink> {
                 sink.push(rowwise_all(&prefix, index.as_deref(), empty)?)?;
@@ -773,42 +773,25 @@ impl Library {
             .map_err(join_error)??
         };
 
-        let positions: Vec<usize> = (0..plan.selected.len()).collect();
-        let chunks: Vec<&[usize]> = positions.chunks(CHUNK_SLICES).collect();
         // Where the first returned row sits in the symbol (kept only while no filter runs).
+        let window_start = plan.rows.0;
+        let mut scan = Scan::new(self.clone(), plan, CHUNK_SLICES);
         let mut first_row = None;
-        let mut pending = match chunks.first() {
-            Some(c) => {
-                let (batches, first, _) = self.fetch_planned(&plan, c, false).await?;
-                first_row = first;
-                Some(batches)
-            }
-            None => None,
-        };
-        let mut step = 0;
-        while let Some(batches) = pending.take() {
+        while let Some(fetched) = scan.next_chunk().await? {
+            first_row = first_row.or(fetched.first_row);
             let (prefix, index) = (prefix.clone(), index.clone());
-            let work = tokio::task::spawn_blocking(move || -> Result<Sink> {
-                sink.consume(&prefix, index.as_deref(), batches)?;
+            sink = tokio::task::spawn_blocking(move || -> Result<Sink> {
+                sink.consume(&prefix, index.as_deref(), fetched.batches)?;
                 Ok(sink)
-            });
-            let next = async {
-                match chunks.get(step + 1) {
-                    Some(c) => Some(self.fetch_planned(&plan, c, false).await),
-                    None => None,
-                }
-            };
-            let (done, next) = tokio::join!(work, next);
-            sink = done.map_err(join_error)??;
+            })
+            .await
+            .map_err(join_error)??;
             if sink.satisfied() {
                 break;
             }
-            pending = next.transpose()?.map(|(b, first, _)| {
-                first_row = first_row.or(first);
-                b
-            });
-            step += 1;
         }
+        let version = scan.version().clone();
+        drop(scan);
 
         let tail = tail.to_vec();
         let user_columns = match (first_agg, columns) {
@@ -827,7 +810,7 @@ impl Library {
             && !prefix
                 .iter()
                 .any(|c| matches!(c, Clause::Filter(_) | Clause::DateRange(..)));
-        let window_start = first_row.unwrap_or(plan.row_lo);
+        let window_start = first_row.unwrap_or(window_start);
         let (frame, index_out) = tokio::task::spawn_blocking(move || -> Result<_> {
             let mut input = sink.finish()?;
             if window {
@@ -864,7 +847,7 @@ impl Library {
             )
         });
         Ok(QueryResult {
-            version: plan.version,
+            version,
             schema: frame.schema,
             batches: frame.batches,
             index: index_out,
