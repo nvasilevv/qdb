@@ -61,6 +61,17 @@ lib.list_versions("AAPL")
 | `list_libraries`, `has_library`, `delete_library` | `list_symbols`, `has_symbol`, `list_versions` |
 | `ac["name"]` | `delete(symbol, versions=)`, `prune_previous_versions` |
 | | `snapshot`, `list_snapshots`, `delete_snapshot` |
+| `QueryBuilder`, `where` | `read(symbol, query_builder=q)` |
+
+Queries run in the engine with an ArcticDB-style `QueryBuilder`: filters, `apply`,
+`groupby(...).agg(...)`, `resample(...).agg(...)`, `head`/`tail`/`row_range`/`date_range`
+(see [docs/QUERY.md](docs/QUERY.md)):
+
+```python
+q = qdb.QueryBuilder()
+q = q[q["qty"] > 100].groupby("ticker").agg({"qty": "sum", "avg_px": ("price", "mean")})
+lib.read("trades", query_builder=q).data
+```
 
 Storage URIs:
 

@@ -282,6 +282,31 @@ impl PyReadResult {
     }
 }
 
+/// Result of a query: an Arrow table, the column that indexes it, and its version.
+#[pyclass(module = "qdb._qdb", name = "QueryResult")]
+struct PyQueryResult {
+    table: Option<PyTable>,
+    #[pyo3(get)]
+    version: Py<PyVersionInfo>,
+    #[pyo3(get)]
+    index: Option<String>,
+    #[pyo3(get)]
+    preserves_schema: bool,
+    /// Stored position of the first row when only positional clauses selected the rows.
+    #[pyo3(get)]
+    first_row: Option<u64>,
+}
+
+#[pymethods]
+impl PyQueryResult {
+    /// Take the Arrow table (an object implementing `__arrow_c_stream__`). Can be called once.
+    fn take_table(&mut self) -> PyResult<PyTable> {
+        self.table
+            .take()
+            .ok_or_else(|| InvalidInput::new_err("the table was already taken"))
+    }
+}
+
 #[pyclass(module = "qdb._qdb", frozen, name = "Arctic")]
 struct PyArctic {
     inner: Arctic,
@@ -544,6 +569,35 @@ impl PyLibrary {
         })
     }
 
+    /// Run a query plan (JSON from `qdb.QueryBuilder`) against one version of `symbol`.
+    #[pyo3(signature = (symbol, plan, columns=None, version=None, snapshot=None, timestamp_ns=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn query(
+        &self,
+        py: Python<'_>,
+        symbol: String,
+        plan: String,
+        columns: Option<Vec<String>>,
+        version: Option<u64>,
+        snapshot: Option<String>,
+        timestamp_ns: Option<i64>,
+    ) -> PyResult<PyQueryResult> {
+        let as_of = as_of(version, snapshot, timestamp_ns)?;
+        let plan: serde_json::Value = serde_json::from_str(&plan)
+            .map_err(|e| InvalidInput::new_err(format!("query plan is not valid JSON: {e}")))?;
+        let lib = self.inner.clone();
+        let result = run(py, async move {
+            lib.query(&symbol, &as_of, &plan, columns.as_deref()).await
+        })?;
+        Ok(PyQueryResult {
+            version: Py::new(py, PyVersionInfo::from(result.version))?,
+            index: result.index,
+            preserves_schema: result.preserves_schema,
+            first_row: result.first_row,
+            table: Some(PyTable::try_new(result.batches, result.schema)?),
+        })
+    }
+
     #[pyo3(signature = (symbol, version=None, snapshot=None, timestamp_ns=None))]
     fn read_metadata(
         &self,
@@ -691,6 +745,7 @@ fn _qdb(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDescription>()?;
     m.add_class::<PySnapshotInfo>()?;
     m.add_class::<PyReadResult>()?;
+    m.add_class::<PyQueryResult>()?;
     m.add("QdbException", py.get_type::<QdbException>())?;
     m.add("LibraryNotFound", py.get_type::<LibraryNotFound>())?;
     m.add("LibraryExists", py.get_type::<LibraryExists>())?;

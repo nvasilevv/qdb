@@ -8,6 +8,9 @@ or per-symbol metadata, so those operations are not measured for it. Every opera
 one warm-up run; the reported number is the median of the timed runs. The whole suite is
 repeated for several rounds, rotating the engine order, and the median across rounds is kept.
 
+Query operations (filters, ``apply``, group-by and resample with each aggregation) are timed
+one at a time, through ``QueryBuilder`` on QDB and ArcticDB and the equivalent SQL on DuckDB.
+
 Usage:
     python benchmarks/compare_arcticdb.py --rounds 3 --out results.json
     python benchmarks/compare_arcticdb.py --verify --rounds 3 --out results.json
@@ -33,6 +36,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
@@ -269,6 +273,127 @@ def disk_bytes(path: Path) -> int:
     return sum(f.stat().st_blocks * 512 for f in path.rglob("*") if f.is_file())
 
 
+# --------------------------------------------------------------------------- queries
+
+
+@dataclass(frozen=True)
+class Query:
+    """One query, timed on its own: a QueryBuilder (QDB and ArcticDB share the API) and the
+    equivalent DuckDB SQL (``{t}`` is the table)."""
+
+    name: str
+    dataset: str  # "long" or "strings"
+    build: Callable  # (QueryBuilder(), where) -> QueryBuilder
+    sql: str
+    # Output index: the group-by column, else the timeseries index.
+    index: str = "ts"
+    # ArcticDB does not order group-by output, so the equality check sorts it first.
+    unordered: bool = False
+
+
+TICKERS = ["SYM001", "SYM050", "SYM099"]
+GROUPBY_AGGREGATIONS = ("sum", "mean", "min", "max", "count")
+# ArcticDB supports first/last for resample but not for group-by.
+RESAMPLE_AGGREGATIONS = (*GROUPBY_AGGREGATIONS, "first", "last")
+
+
+def sql_aggregate(fn: str, column: str) -> str:
+    """DuckDB spelling of a QueryBuilder aggregation; first/last follow index order and skip
+    missing values, as QDB's and ArcticDB's do (DuckDB's own first/last keep NULLs)."""
+    if fn == "mean":
+        return f"avg({column})"
+    if fn in ("first", "last"):
+        return f"{fn}({column} ORDER BY ts) FILTER (WHERE {column} IS NOT NULL)"
+    return f"{fn}({column})"
+
+
+def make_queries() -> list[Query]:
+    """Every QueryBuilder operation on its own (chaining them is left to the user)."""
+    queries = [
+        Query(
+            "query filter c0 > 1 (16% of rows)",
+            "long",
+            lambda q, where: q[q["c0"] > 1.0],
+            "SELECT * FROM {t} WHERE c0 > 1.0",
+        ),
+        Query(
+            "query filter c0 > 0 & c1 < 0",
+            "long",
+            lambda q, where: q[(q["c0"] > 0) & (q["c1"] < 0)],
+            "SELECT * FROM {t} WHERE c0 > 0 AND c1 < 0",
+        ),
+        Query(
+            "query filter isin 3 of 100 tickers",
+            "strings",
+            lambda q, where: q[q["ticker"].isin(TICKERS)],
+            "SELECT * FROM {t} WHERE ticker IN (" + ", ".join(f"'{x}'" for x in TICKERS) + ")",
+        ),
+        Query(
+            "query filter regex_match",
+            "strings",
+            lambda q, where: q[q["order_id"].regex_match("7$")],
+            "SELECT * FROM {t} WHERE regexp_matches(order_id, '7$')",
+        ),
+        Query(
+            "query apply c0 * 2 + c1",
+            "long",
+            lambda q, where: q.apply("x", q["c0"] * 2 + q["c1"]),
+            "SELECT *, c0 * 2 + c1 AS x FROM {t}",
+        ),
+        Query(
+            "query apply where(c0 > 0, c1, c2)",
+            "long",
+            lambda q, where: q.apply("x", where(q["c0"] > 0, q["c1"], q["c2"])),
+            "SELECT *, CASE WHEN c0 > 0 THEN c1 ELSE c2 END AS x FROM {t}",
+        ),
+    ]
+    for fn in GROUPBY_AGGREGATIONS:
+        queries.append(
+            Query(
+                f"query groupby 100 tickers: {fn}(qty)",
+                "strings",
+                lambda q, where, fn=fn: q.groupby("ticker").agg({"qty": fn}),
+                f"SELECT ticker, {sql_aggregate(fn, 'qty')} AS qty FROM {{t}} "
+                "GROUP BY ticker ORDER BY ticker",
+                index="ticker",
+                unordered=True,
+            )
+        )
+    for fn in RESAMPLE_AGGREGATIONS:
+        queries.append(
+            Query(
+                f"query resample 1min: {fn}(c0)",
+                "long",
+                lambda q, where, fn=fn: q.resample("1min").agg({"c0": fn}),
+                f"SELECT time_bucket(INTERVAL '1 minute', ts) AS ts, {sql_aggregate(fn, 'c0')} "
+                "AS c0 FROM {t} GROUP BY 1 ORDER BY 1",
+            )
+        )
+    return queries
+
+
+QUERIES = make_queries()
+
+
+def query_runner(engine: str) -> Callable[[Query, object, str], object]:
+    """A function running a query on (library, symbol) and returning a pandas frame."""
+    if engine == "duckdb":
+
+        def run_sql(query: Query, lib: DuckDBLibrary, symbol: str):
+            return lib.con.sql(query.sql.format(t=_ident(symbol))).df().set_index(query.index)
+
+        return run_sql
+    if engine == "qdb":
+        from qdb import QueryBuilder, where
+    else:
+        from arcticdb import QueryBuilder, where
+
+    def run(query: Query, lib, symbol: str):
+        return lib.read(symbol, query_builder=query.build(QueryBuilder(), where)).data
+
+    return run
+
+
 # --------------------------------------------------------------------------- timing
 
 
@@ -349,6 +474,10 @@ def run_suite(engine: str, workdir: Path) -> dict:
     record("tail(100)", timeit(lambda: lib.tail("long", 100).data, reps=50))
     if "read_metadata" not in UNSUPPORTED.get(engine, ()):
         record("read_metadata", timeit(lambda: lib.read_metadata("long"), reps=100))
+    run_query = query_runner(engine)
+    for query in QUERIES:
+        if query.dataset == "long":
+            record(query.name, timeit(lambda q=query: run_query(q, lib, "long"), reps=5))
 
     appends = [
         tail_frame(next_start + pd.Timedelta(seconds=i * APPEND_ROWS), APPEND_ROWS, cols, i)
@@ -403,6 +532,9 @@ def run_suite(engine: str, workdir: Path) -> dict:
         "read strings 1Mx3 -> pyarrow",
         timeit(lambda: lib_s.read("s", output_format="pyarrow").data, reps=5),
     )
+    for query in QUERIES:
+        if query.dataset == "strings":
+            record(query.name, timeit(lambda q=query: run_query(q, lib_s, "s"), reps=10))
     sdf = None
     gc.collect()
 
@@ -447,12 +579,13 @@ def run_suite(engine: str, workdir: Path) -> dict:
 
 
 def verify(workdir: Path, engines: list[str]) -> None:
-    """Every engine must return the same data as QDB for the benchmarked reads.
+    """Every engine must return the same data as QDB for the benchmarked reads and queries.
 
     Datasets are checked one at a time and compared natively (no object conversion) to keep
     peak memory low.
     """
     libs = {e: open_library(e, workdir / e) for e in dict.fromkeys(["qdb", *engines])}
+    runners = {e: query_runner(e) for e in libs}
     for name, make in (("long", long_frame), ("strings", string_frame), ("wide", wide_frame)):
         df = make()
         for lib in libs.values():
@@ -475,6 +608,24 @@ def verify(workdir: Path, engines: list[str]) -> None:
                     q, other, check_freq=False, check_dtype=False, check_index_type=False
                 )
                 print(f"verified {name}/{label}: {engine} == qdb, {len(q)} rows", file=sys.stderr)
+                del other
+                gc.collect()
+            del q
+            gc.collect()
+        for query in QUERIES:
+            if query.dataset != name:
+                continue
+            q = runners["qdb"](query, libs["qdb"], name)
+            for engine, lib in libs.items():
+                if engine == "qdb":
+                    continue
+                other = runners[engine](query, lib, name)
+                if query.unordered:
+                    other = other.sort_index()
+                pd.testing.assert_frame_equal(
+                    q, other, check_freq=False, check_dtype=False, check_index_type=False
+                )
+                print(f"verified {query.name}: {engine} == qdb, {len(q)} rows", file=sys.stderr)
                 del other
                 gc.collect()
             del q
