@@ -14,8 +14,8 @@ use pyo3::types::PyBytes;
 use pyo3_arrow::{PyRecordBatch, PySchema, PyTable};
 use qdb_core::{
     Arctic, AsOf, Compression, Description, InputTable, Library, LibraryOptions, QdbError,
-    ReadOptions, RowRange, Scan, SnapshotInfo, SnapshotOptions, UpdateOptions, VersionListing,
-    VersionRecord, WriteOptions,
+    ReadOptions, ReadResult, RowRange, Scan, SnapshotInfo, SnapshotOptions, UpdateOptions,
+    VersionListing, VersionRecord, WriteOptions,
 };
 use tokio::runtime::Runtime;
 
@@ -311,12 +311,47 @@ impl PyReadResult {
     }
 }
 
-/// Result of a query: an Arrow table, the column that indexes it, and its version.
+/// Convert a read result for Python: a pandas block when `pandas_block` is set and the
+/// layout allows it (see `pandas_block.rs`), otherwise an owned Arrow table.
+fn read_result(py: Python<'_>, result: ReadResult, pandas_block: bool) -> PyResult<PyReadResult> {
+    let version = Py::new(py, PyVersionInfo::from(result.version.clone()))?;
+    let first_row = result.first_row;
+    if pandas_block && let Some(layout) = pandas_block::layout(&result) {
+        let pandas_metadata = result.schema.metadata().get("pandas").cloned();
+        let (data, index, rows) = pandas_block::fill(py, result, &layout)?;
+        return Ok(PyReadResult {
+            table: None,
+            version,
+            first_row,
+            block: Some((data.unbind(), index.map(Bound::unbind))),
+            block_dtype: Some(layout.code.to_string()),
+            block_columns: layout.names,
+            block_rows: rows,
+            index_unit: layout.index.as_ref().map(|(u, _)| u.to_string()),
+            index_tz: layout.index.and_then(|(_, tz)| tz),
+            pandas_metadata,
+        });
+    }
+    let result = py.detach(|| result.into_owned()).map_err(to_py)?;
+    Ok(PyReadResult {
+        table: Some(PyTable::try_new(result.batches, result.schema)?),
+        version,
+        first_row,
+        block: None,
+        block_dtype: None,
+        block_columns: Vec::new(),
+        block_rows: 0,
+        index_unit: None,
+        index_tz: None,
+        pandas_metadata: None,
+    })
+}
+
+/// Result of a query: the data (as a read result) and the column that indexes it.
 #[pyclass(module = "qdb._qdb", name = "QueryResult")]
 struct PyQueryResult {
-    table: Option<PyTable>,
     #[pyo3(get)]
-    version: Py<PyVersionInfo>,
+    data: Py<PyReadResult>,
     #[pyo3(get)]
     index: Option<String>,
     #[pyo3(get)]
@@ -324,16 +359,6 @@ struct PyQueryResult {
     /// Stored position of the first row when only positional clauses selected the rows.
     #[pyo3(get)]
     first_row: Option<u64>,
-}
-
-#[pymethods]
-impl PyQueryResult {
-    /// Take the Arrow table (an object implementing `__arrow_c_stream__`). Can be called once.
-    fn take_table(&mut self) -> PyResult<PyTable> {
-        self.table
-            .take()
-            .ok_or_else(|| InvalidInput::new_err("the table was already taken"))
-    }
 }
 
 /// A streaming read: `next_batch()` returns one Arrow record batch per row slice.
@@ -584,41 +609,11 @@ impl PyLibrary {
         };
         let lib = self.inner.clone();
         let result = run(py, async move { lib.read(&symbol, options).await })?;
-        let version = Py::new(py, PyVersionInfo::from(result.version.clone()))?;
-        let first_row = result.first_row;
-        if pandas_block && let Some(layout) = pandas_block::layout(&result) {
-            let pandas_metadata = result.schema.metadata().get("pandas").cloned();
-            let (data, index, rows) = pandas_block::fill(py, result, &layout)?;
-            return Ok(PyReadResult {
-                table: None,
-                version,
-                first_row,
-                block: Some((data.unbind(), index.map(Bound::unbind))),
-                block_dtype: Some(layout.code.to_string()),
-                block_columns: layout.names,
-                block_rows: rows,
-                index_unit: layout.index.as_ref().map(|(u, _)| u.to_string()),
-                index_tz: layout.index.and_then(|(_, tz)| tz),
-                pandas_metadata,
-            });
-        }
-        let result = py.detach(|| result.into_owned()).map_err(to_py)?;
-        Ok(PyReadResult {
-            table: Some(PyTable::try_new(result.batches, result.schema)?),
-            version,
-            first_row,
-            block: None,
-            block_dtype: None,
-            block_columns: Vec::new(),
-            block_rows: 0,
-            index_unit: None,
-            index_tz: None,
-            pandas_metadata: None,
-        })
+        read_result(py, result, pandas_block)
     }
 
     /// Run a query plan (JSON from `qdb.QueryBuilder`) against one version of `symbol`.
-    #[pyo3(signature = (symbol, plan, columns=None, version=None, snapshot=None, timestamp_ns=None))]
+    #[pyo3(signature = (symbol, plan, columns=None, version=None, snapshot=None, timestamp_ns=None, pandas_block=false))]
     #[allow(clippy::too_many_arguments)]
     fn query(
         &self,
@@ -629,6 +624,7 @@ impl PyLibrary {
         version: Option<u64>,
         snapshot: Option<String>,
         timestamp_ns: Option<i64>,
+        pandas_block: bool,
     ) -> PyResult<PyQueryResult> {
         let as_of = as_of(version, snapshot, timestamp_ns)?;
         let plan: serde_json::Value = serde_json::from_str(&plan)
@@ -637,12 +633,23 @@ impl PyLibrary {
         let result = run(py, async move {
             lib.query(&symbol, &as_of, &plan, columns.as_deref()).await
         })?;
+        // The pandas block applies while the result is still data columns over the stored
+        // index (filters, apply, resample); group-by and RangeIndex results take the table.
+        let block = pandas_block
+            && (result.preserves_schema
+                || (result.index.is_some() && result.index == result.version.index_column));
+        let data = ReadResult {
+            version: result.version,
+            schema: result.schema,
+            batches: result.batches,
+            first_row: result.first_row.unwrap_or(0),
+            view_ranges: Vec::new(),
+        };
         Ok(PyQueryResult {
-            version: Py::new(py, PyVersionInfo::from(result.version))?,
+            data: Py::new(py, read_result(py, data, block)?)?,
             index: result.index,
             preserves_schema: result.preserves_schema,
             first_row: result.first_row,
-            table: Some(PyTable::try_new(result.batches, result.schema)?),
         })
     }
 

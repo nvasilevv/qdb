@@ -7,6 +7,7 @@ import pandas as pd
 import pyarrow as pa
 import pytest
 
+import qdb.library as qdb_library
 from qdb import QueryBuilder, where
 from qdb.exceptions import InvalidInput, SymbolNotFound
 
@@ -357,6 +358,39 @@ def test_apply_keeps_range_index_labels(small_lib, df):
     q = doubled()
     got = small_lib.read("ri", query_builder=q[q["i"] > 0]).data
     assert list(got.index) == list(range(len(got)))  # a filter still renumbers
+
+
+@pytest.mark.parametrize("tz", [None, "Europe/Berlin"])
+def test_numeric_results_build_pandas_blocks(small_lib, monkeypatch, tz):
+    """Numeric columns over the stored index come back through the pandas block, as a read."""
+    rng = np.random.default_rng(3)
+    idx = pd.date_range("2024-01-01", periods=N, freq="7min", name="ts", tz=tz)
+    num = pd.DataFrame({"a": rng.normal(size=N), "b": rng.normal(size=N)}, index=idx)
+    small_lib.write("num", num)
+    plain = num.reset_index(drop=True)
+    plain.index = pd.RangeIndex(100, 100 + N)
+    small_lib.write("plain", plain)
+
+    # A filter labels its rows from the stored start, like the table path.
+    def renumbered(rows):
+        return rows.set_axis(pd.RangeIndex(100, 100 + len(rows)))
+
+    calls = []
+    real = qdb_library.block_to_pandas
+    monkeypatch.setattr(qdb_library, "block_to_pandas", lambda *a: calls.append(a) or real(*a))
+
+    cases = [
+        ("num", lambda q: q[q["a"] > 0], num[num.a > 0]),
+        ("num", lambda q: q.apply("c", q["a"] * 2 + q["b"]), num.assign(c=num.a * 2 + num.b)),
+        ("num", lambda q: q.resample("1h").agg({"a": "sum"}), num.resample("1h").agg({"a": "sum"})),
+        ("plain", lambda q: q[q["a"] > 0], renumbered(plain[plain.a > 0])),
+        ("plain", lambda q: q.head(5), plain.head(5)),
+    ]
+    for symbol, build, expected in cases:
+        calls.clear()
+        got = run(small_lib, build(QueryBuilder()), symbol)
+        pd.testing.assert_frame_equal(got, expected, check_freq=False)
+        assert len(calls) == 1
 
 
 def test_filtered_range_index_is_renumbered(lib, df):

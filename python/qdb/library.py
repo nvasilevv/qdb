@@ -353,10 +353,17 @@ class Library:
             symbol,
             _wire(clauses),
             columns=None if columns is None else list(columns),
+            pandas_block=fmt is OutputFormat.PANDAS,
             **version,
         )
-        info = result.version
-        table = pa.table(result.take_table())
+        out = result.data
+        info = out.version
+        if out.has_block:
+            # Data columns over the stored index: built like a plain read (first_row is 0
+            # unless only positional clauses selected the rows).
+            data = block_to_pandas(out, info.normalization, info.index_column, out.first_row)
+            return self._item(info, data)
+        table = pa.table(out.take_table())
         if result.preserves_schema:
             # Only rows were dropped: the stored normalization still applies. A RangeIndex keeps
             # the labels of a plain read for positional selections; filters renumber from the
