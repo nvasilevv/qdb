@@ -13,11 +13,14 @@ repository = "https://github.com/nvasilevv/qdb"
 qdb-storage = { path = "crates/qdb-storage" }
 qdb-core = { path = "crates/qdb-core" }
 
+ahash = { version = "0.8", default-features = false, features = ["std", "runtime-rng"] }
+arrow-arith = "60.1"
 arrow-array = "60.1"
 arrow-buffer = "60.1"
 arrow-cast = "60.1"
 arrow-data = "60.1"
 arrow-ipc = { version = "60.1", features = ["lz4", "zstd"] }
+arrow-ord = "60.1"
 arrow-schema = "60.1"
 arrow-select = "60.1"
 async-trait = "0.1.92"
@@ -28,6 +31,7 @@ heed = "0.23.1"
 lz4_flex = { version = "0.14", default-features = false }
 object_store = { version = "0.14.2", default-features = false }
 percent-encoding = "2.3"
+regex = "1.12"
 pyo3 = "0.30.1"
 pyo3-arrow = "0.21.0"
 serde = { version = "1.0.229", features = ["derive"] }

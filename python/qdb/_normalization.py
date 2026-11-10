@@ -358,6 +358,12 @@ def _to_pandas(
     return df
 
 
+def index_name(column: str | None) -> str | None:
+    """The pandas name of an index stored as ``column``: pandas' unnamed indexes are stored
+    as ``__index_level_N__``."""
+    return None if column is None or column.startswith("__index_level_") else column
+
+
 def block_to_pandas(
     result: Any, normalization: str | None, index_column: str | None, first_row: int
 ) -> pd.DataFrame:
@@ -377,7 +383,7 @@ def block_to_pandas(
     column_index = (meta.get("column_indexes") or [{}])[0]
     columns = pd.Index([labels.get(n, n) for n in names], name=column_index.get("name"))
     if index_values is not None:
-        name = labels.get(index_column, index_column) if meta else index_column
+        name = labels.get(index_column, index_column) if meta else index_name(index_column)
         if result.index_tz:
             # Converted by pyarrow itself so the tzinfo object matches the table path exactly
             # (pytz or zoneinfo depending on the pandas/pyarrow versions).

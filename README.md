@@ -42,6 +42,10 @@ lib.read("AAPL", output_format="pyarrow").data         # pyarrow Table
 lib.read("AAPL", date_range=("2024-01-02", None), columns=["close"]).data
 lib.read("AAPL", as_of=0).data                         # first version
 
+# Lazy queries with the full Polars API, streamed from storage one row slice at a time.
+lib.scan("AAPL").filter(pl.col("date") >= pd.Timestamp("2024-01-02")).select(
+    pl.col("close").mean()).collect()
+
 # Polars and Arrow data are written directly, without pandas.
 df = pl.DataFrame({"ts": pl.datetime_range(pd.Timestamp("2024-01-01"), pd.Timestamp("2024-01-05"),
                                            "1d", eager=True, time_unit="ns"),
@@ -57,10 +61,24 @@ lib.list_versions("AAPL")
 | `Arctic` | `Library` |
 |---|---|
 | `Arctic(uri, output_format="pandas")` | `write`, `append`, `update`, `write_metadata` |
-| `create_library`, `get_library(create_if_missing=)` | `read`, `head`, `tail`, `read_metadata`, `get_description` |
+| `create_library`, `get_library(create_if_missing=)` | `read`, `head`, `tail`, `scan`, `read_metadata`, `get_description` |
 | `list_libraries`, `has_library`, `delete_library` | `list_symbols`, `has_symbol`, `list_versions` |
 | `ac["name"]` | `delete(symbol, versions=)`, `prune_previous_versions` |
 | | `snapshot`, `list_snapshots`, `delete_snapshot` |
+| `QueryBuilder`, `where` | `read(symbol, query_builder=q)` |
+
+Queries run in the engine with an ArcticDB-style `QueryBuilder`: filters, `apply`,
+`groupby(...).agg(...)`, `resample(...).agg(...)`, `head`/`tail`/`row_range`/`date_range`
+(see [docs/QUERY.md](docs/QUERY.md)):
+
+```python
+q = qdb.QueryBuilder()
+q = q[q["qty"] > 100].groupby("ticker").agg({"qty": "sum", "avg_px": ("price", "mean")})
+lib.read("trades", query_builder=q).data
+```
+
+For what `QueryBuilder` does not cover (joins, window functions, sorting), `lib.scan(symbol)`
+returns a Polars `LazyFrame` over the same streaming read (Polars >= 1.39).
 
 Storage URIs:
 
