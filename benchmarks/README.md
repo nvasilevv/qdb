@@ -9,6 +9,14 @@ python benchmarks/compare_arcticdb.py --verify --rounds 3 --engines qdb,arcticdb
 python benchmarks/render_comparison.py results.json
 ```
 
+Query operations are timed one at a time: filters (numeric, compound, `isin`, regex), computed
+columns (arithmetic and `when/then`), group-by with each aggregation (sum, mean, min, max,
+count) and resample with each aggregation (those plus first and last), i.e. ArcticDB's
+`QueryBuilder` set. QDB runs them as lazy Polars queries over `Library.scan` and returns a
+Polars frame; ArcticDB runs the `QueryBuilder` and DuckDB the equivalent SQL, both returning
+pandas. `--verify` checks every query returns the same frame on every engine. The queries are
+defined once, in `make_queries()`.
+
 DuckDB stores each symbol as a table with the index in a `ts` column. It has no versions or
 per-symbol metadata, so `read_metadata` and `list_versions` are not measured for it.
 
