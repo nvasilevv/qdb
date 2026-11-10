@@ -77,6 +77,9 @@ q = q[q["qty"] > 100].groupby("ticker").agg({"qty": "sum", "avg_px": ("price", "
 lib.read("trades", query_builder=q).data
 ```
 
+For what `QueryBuilder` does not cover (joins, window functions, sorting), `lib.scan(symbol)`
+returns a Polars `LazyFrame` over the same streaming read (Polars >= 1.39).
+
 Storage URIs:
 
 | URI | Backend |

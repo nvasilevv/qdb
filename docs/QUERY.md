@@ -33,7 +33,9 @@ Resampling a timezone-aware index matches pandas: buckets are anchored in local 
 midnights) and labelled in the index's zone. `D` rules, which pandas bins by local calendar
 day (following DST), are only supported in UTC; use `24h` for fixed-length days elsewhere.
 
-Python: `qdb.QueryBuilder`, `qdb.where`, `lib.read(symbol, query_builder=q)`. `read`'s own
+Python: `qdb.QueryBuilder`, `qdb.where`, `lib.read(symbol, query_builder=q)`. Beyond this
+surface, `lib.scan(symbol)` hands the same streaming read to Polars as a `LazyFrame` (see
+"Lazy queries" in `docs/ARCHITECTURE.md`). `read`'s own
 `date_range`/`row_range` apply first, as in ArcticDB.
 
 ## Design
