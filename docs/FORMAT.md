@@ -1,7 +1,7 @@
-# On-disk format (format versions 1 and 2)
+# On-disk format (format versions 1–3)
 
 All objects live in one flat key space. Metadata objects are JSON; data segments are Arrow
-IPC files. Any change older readers cannot interpret must bump `FORMAT_VERSION`
+IPC or Parquet files. Any change older readers cannot interpret must bump `FORMAT_VERSION`
 (`crates/qdb-core/src/model.rs`); readers refuse objects with a newer version.
 
 ## Name escaping
@@ -19,7 +19,7 @@ be 1–255 bytes with no control characters. `_qdb` is reserved as a library nam
 | `{lib}/symbols/{sym}` | symbol name (UTF-8); its presence lists the symbol | overwritten |
 | `{lib}/versions/{sym}/{version:020}` | `VersionRecord` | created once (atomic create) |
 | `{lib}/index/{sym}/{uuid}` | `IndexRecord` | immutable |
-| `{lib}/data/{sym}/{uuid}` | Arrow IPC file (one segment) | immutable |
+| `{lib}/data/{sym}/{uuid}` | Arrow IPC or Parquet file (one segment) | immutable |
 | `{lib}/snapshots/{snap}` | `SnapshotRecord` | created once |
 
 `{lib}`, `{sym}` and `{snap}` are escaped names. Version numbers are zero-padded so keys sort
@@ -34,9 +34,16 @@ numerically. The latest version is the highest-numbered version key.
  "options": {"rows_per_segment": 100000, "columns_per_segment": 127, "compression": "lz4"}}
 ```
 
-`compression` is `lz4`, `zstd` or `none` (Arrow IPC body compression). It is a preference:
-a segment whose compressed size would not be at least 10% smaller than its raw size is stored
-uncompressed. Each IPC batch records its own codec, so readers handle both.
+`compression` is `lz4`, `zstd` or `none`. It is a preference, applied per segment:
+
+- An IPC segment uses it as Arrow IPC body compression, unless its compressed size would not
+  be at least 10% smaller than its raw size; then it is stored uncompressed. Each IPC batch
+  records its own codec, so readers handle both.
+- With `lz4` or `zstd`, a segment is stored as Parquet instead (`LZ4_RAW` or `ZSTD` pages)
+  when that is at least 10% smaller than the IPC file. Parquet is tried when a column has at
+  most a quarter as many distinct values as non-null values, or a quarter or more nulls:
+  its dictionary, run-length and bit-packed encodings store such columns far below what
+  byte-level compression of Arrow buffers reaches. With `none`, segments are always IPC.
 
 ### VersionRecord
 
@@ -77,6 +84,10 @@ uncompressed. Each IPC batch records its own codec, so readers handle both.
   reject it rather than misread it; all other objects keep `format_version: 1`. Several
   entries (and versions) may reference the same file; garbage collection keeps a file while
   any retained version or snapshot references it.
+- `encoding` (format version 3 only, optional): `"parquet"` for a Parquet segment file.
+  Absent means Arrow IPC. An index object with any Parquet segment has `format_version: 3`
+  (it may also contain windows); older readers reject it. Readers identify the container by
+  the file's magic bytes (`PAR1` / `ARROW1`).
 
 Variable-width types are widened in the schema: `utf8`/`utf8_view` as `large_utf8`, `binary`/
 `binary_view` as `large_binary`. Inside a segment such a column may be stored with 32-bit
@@ -87,8 +98,15 @@ unit when that is exact, and rejected otherwise.
 
 ### Segment
 
-An Arrow IPC **file** holding one record batch with the index column (if any) followed by
-the group's columns, in schema order. Its schema carries no schema-level metadata.
+The index column (if any) followed by the group's columns, in schema order, as either:
+
+- an Arrow IPC **file** holding one record batch. Its schema carries no schema-level
+  metadata; or
+- a Parquet file with one row group and the Arrow schema embedded (`ARROW:schema`
+  key-value metadata), so types restore exactly. Dictionary encoding is enabled only for
+  columns where it pays (see `compression`); no statistics are written. Columns of types
+  Parquet cannot store or restore exactly (e.g. `interval[month_day_nano]`) keep their
+  segment in IPC.
 
 ### SnapshotRecord
 
