@@ -30,7 +30,9 @@ permissions:
 jobs:
   compare:
     name: QDB vs ArcticDB vs DuckDB
-    runs-on: ubuntu-latest
+    # A fixed runner size, so results stay comparable between runs. Moving off GitHub's runners
+    # (2026-11) shifted absolute timings; compare runs from before and after with care.
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 90
     permissions:
       contents: read
