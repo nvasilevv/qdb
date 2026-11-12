@@ -23,7 +23,8 @@ const MAX_COMMIT_ATTEMPTS: usize = 32;
 const BATCH_WRITE_BYTES: usize = 32 << 20;
 /// Segments fetched per `get_many` on reads.
 const FETCH_BATCH: usize = 64;
-/// Row slices per fetch of a [`Library::scan`]; the next chunk is prefetched.
+/// Minimum row slices per fetch of a [`Library::scan`]; the next chunk is prefetched. Stores
+/// with a higher [`Storage::read_concurrency`] fetch more slices per chunk.
 const SCAN_CHUNK: usize = 4;
 /// IPC segments smaller than this are decoded on the calling task rather than the blocking
 /// pool.
@@ -1280,7 +1281,10 @@ impl Library {
         }
 
         // LMDB: zero-copy batched fetches in one transaction each, one batch prefetched.
-        // Other stores: independent fetches, a bounded number in flight.
+        // Other stores: independent fetches, as many in flight as the store asks for.
+        // Fetches and decodes complete in any order (results are keyed by slice and group),
+        // so a slow request holds only its own slot: an ordered pipeline would stall every
+        // other slot behind it once they finished.
         let pinned = self.storage.values_pin_storage();
         let (copy, keep_range) = (pinned && !views, pinned && views);
         // View-mode results keep every fetched value pinned until the read returns. A second
@@ -1292,7 +1296,7 @@ impl Library {
         } else if pinned {
             (FETCH_BATCH, 2)
         } else {
-            (1, IO_CONCURRENCY)
+            (1, self.storage.read_concurrency())
         };
         let decode_concurrency = std::thread::available_parallelism().map_or(4, |n| n.get() * 2);
         let mut batches: Vec<Vec<FileJob>> = Vec::new();
@@ -1314,12 +1318,12 @@ impl Library {
         });
         let decoded: Vec<(Vec<Decoded>, Option<std::ops::Range<usize>>)> =
             futures::stream::iter(fetches)
-                .buffered(in_flight)
+                .buffer_unordered(in_flight)
                 .try_flatten()
                 .map(move |item: Result<(FileJob, Option<bytes::Bytes>)>| {
                     decode_file(item, copy, keep_range)
                 })
-                .buffered(decode_concurrency)
+                .buffer_unordered(decode_concurrency)
                 .try_collect()
                 .await?;
         let mut ranges: Vec<std::ops::Range<usize>> =
@@ -1489,7 +1493,14 @@ impl Library {
     /// options as [`Library::read`]; `allow_views` is ignored (batches are always owned).
     pub async fn scan(&self, symbol: &str, options: ReadOptions) -> Result<Scan> {
         let plan = self.plan(symbol, &options).await?;
-        Ok(Scan::new(self.clone(), plan, SCAN_CHUNK))
+        Ok(Scan::new(self.clone(), plan, self.scan_chunk()))
+    }
+
+    /// Row slices per [`Library::scan`] chunk: enough that a chunk and its prefetched
+    /// successor keep a good share of the store's read concurrency busy, while holding few
+    /// slices in memory on local stores.
+    fn scan_chunk(&self) -> usize {
+        SCAN_CHUNK.max(self.storage.read_concurrency() / 4)
     }
 
     pub async fn read_metadata(&self, symbol: &str, as_of: &AsOf) -> Result<VersionRecord> {
