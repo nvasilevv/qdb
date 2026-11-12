@@ -13,7 +13,7 @@ azure = ["qdb-storage/azure"]
 gcp = ["qdb-storage/gcp"]
 
 [dependencies]
-qdb-storage = { workspace = true, default-features = false }
+qdb-storage.workspace = true
 ahash.workspace = true
 arrow-arith.workspace = true
 arrow-array.workspace = true
