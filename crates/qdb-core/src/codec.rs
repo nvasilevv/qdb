@@ -42,6 +42,11 @@ pub fn decode_schema(key: &str, bytes: &[u8]) -> Result<SchemaRef> {
 /// uncompressed: decoding them is then free, at a small cost in space.
 const MIN_COMPRESSION_SAVING: f64 = 0.10;
 
+/// zstd level for Parquet segments: the level Arrow IPC compresses with. The Parquet writer's
+/// default (1) compresses some columns far worse, e.g. a nanosecond time index to almost twice
+/// its level-3 size, which kept segments with such an index out of Parquet.
+const PARQUET_ZSTD_LEVEL: i32 = 3;
+
 /// Parquet segments must be at least this much smaller than the IPC encoding to be kept:
 /// IPC decodes faster and without copies.
 const MIN_PARQUET_SAVING: f64 = 0.10;
@@ -93,7 +98,7 @@ fn encode_parquet(
 ) -> Option<Bytes> {
     let codec = match compression {
         Compression::Lz4 => ParquetCompression::LZ4_RAW,
-        Compression::Zstd => ParquetCompression::ZSTD(ZstdLevel::default()),
+        Compression::Zstd => ParquetCompression::ZSTD(ZstdLevel::try_new(PARQUET_ZSTD_LEVEL).ok()?),
         Compression::None => ParquetCompression::UNCOMPRESSED,
     };
     let mut props = WriterProperties::builder()
@@ -671,6 +676,30 @@ mod parquet_tests {
                 bytes.len(),
                 ipc.len()
             );
+        }
+    }
+
+    /// A time index at pandas' default nanosecond resolution beside a low-cardinality column.
+    /// At zstd level 1 the index alone made the Parquet file larger than the IPC one.
+    #[test]
+    fn nanosecond_time_index_does_not_keep_segments_out_of_parquet() {
+        use arrow_schema::TimeUnit::Nanosecond;
+        let words = ["alpha", "beta", "gamma", "delta", "epsilon"];
+        let start = 1_704_067_200_000_000_000_i64; // 2024-01-01, one row per second
+        let index = TimestampNanosecondArray::from_iter_values(
+            (0..N as i64).map(|i| start + i * 1_000_000_000),
+        );
+        let category = LargeStringArray::from_iter_values((0..N).map(|i| words[i * 7 % 5]));
+        let schema = Schema::new(vec![
+            Field::new("t", DataType::Timestamp(Nanosecond, None), true),
+            Field::new("category", DataType::LargeUtf8, true),
+        ]);
+        let batch =
+            RecordBatch::try_new(Arc::new(schema), vec![Arc::new(index), Arc::new(category)])
+                .unwrap();
+        for compression in [Compression::Lz4, Compression::Zstd] {
+            let (_, encoding) = encode_segment(&batch, compression).unwrap();
+            assert_eq!(encoding, SegmentEncoding::Parquet, "{compression:?}");
         }
     }
 
