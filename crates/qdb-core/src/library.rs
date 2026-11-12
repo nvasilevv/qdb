@@ -1498,7 +1498,7 @@ impl Library {
 
     /// Row slices per [`Library::scan`] chunk: enough that a chunk and its prefetched
     /// successor keep a good share of the store's read concurrency busy, while holding few
-    /// slices in memory on local stores.
+    /// slices in memory on local stores. A scan holds two chunks of decoded slices at once.
     fn scan_chunk(&self) -> usize {
         SCAN_CHUNK.max(self.storage.read_concurrency() / 4)
     }

@@ -25,10 +25,6 @@ pub use uri::{ParsedUri, open, open_uri, parse_size};
 /// Reads kept in flight by default: enough to keep a local disk busy.
 pub const DEFAULT_READ_CONCURRENCY: usize = 16;
 
-/// Reads kept in flight on remote object stores, where each request costs a network round
-/// trip and throughput comes from many requests in flight rather than from each one.
-pub const REMOTE_READ_CONCURRENCY: usize = 64;
-
 /// How [`Storage::put`] treats an existing object at the same key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PutMode {
@@ -76,7 +72,8 @@ pub trait Storage: Send + Sync + Debug {
     }
 
     /// How many independent reads callers should keep in flight. Remote object stores raise
-    /// this: their reads are bound by per-request latency, not by bandwidth or disk.
+    /// this: their reads are bound by per-request latency, not by bandwidth or disk. Must be
+    /// at least 1.
     fn read_concurrency(&self) -> usize {
         DEFAULT_READ_CONCURRENCY
     }

@@ -193,7 +193,7 @@ pub fn open_uri(uri: &ParsedUri) -> Result<Arc<dyn Storage>> {
                 builder = builder.with_virtual_hosted_style_request(v);
             }
             let store = builder.build().map_err(StorageError::backend)?;
-            Ok(cloud(store, prefix, format!("s3://{bucket}"), uri)?)
+            cloud(store, prefix, format!("s3://{bucket}"), uri)
         }
         #[cfg(feature = "s3")]
         "r2" => {
@@ -204,7 +204,7 @@ pub fn open_uri(uri: &ParsedUri) -> Result<Arc<dyn Storage>> {
                 .builder(&bucket)
                 .build()
                 .map_err(StorageError::backend)?;
-            Ok(cloud(store, prefix, format!("r2://{bucket}"), uri)?)
+            cloud(store, prefix, format!("r2://{bucket}"), uri)
         }
         #[cfg(feature = "azure")]
         "azure" | "az" => {
@@ -221,7 +221,7 @@ pub fn open_uri(uri: &ParsedUri) -> Result<Arc<dyn Storage>> {
                 builder = builder.with_use_emulator(v);
             }
             let store = builder.build().map_err(StorageError::backend)?;
-            Ok(cloud(store, prefix, format!("azure://{container}"), uri)?)
+            cloud(store, prefix, format!("azure://{container}"), uri)
         }
         #[cfg(feature = "gcp")]
         "gs" | "gcs" => {
@@ -232,7 +232,7 @@ pub fn open_uri(uri: &ParsedUri) -> Result<Arc<dyn Storage>> {
                 builder = builder.with_service_account_path(v);
             }
             let store = builder.build().map_err(StorageError::backend)?;
-            Ok(cloud(store, prefix, format!("gs://{bucket}"), uri)?)
+            cloud(store, prefix, format!("gs://{bucket}"), uri)
         }
         other => Err(StorageError::UnsupportedScheme(other.to_string())),
     }
@@ -334,6 +334,11 @@ impl R2Settings {
     }
 }
 
+/// Reads kept in flight on remote object stores, where each request costs a network round
+/// trip and throughput comes from many requests in flight rather than from each one.
+#[cfg(any(feature = "s3", feature = "azure", feature = "gcp"))]
+const REMOTE_READ_CONCURRENCY: usize = 64;
+
 #[cfg(any(feature = "s3", feature = "azure", feature = "gcp"))]
 fn cloud<S: ObjectStore>(
     store: S,
@@ -342,7 +347,7 @@ fn cloud<S: ObjectStore>(
     uri: &ParsedUri,
 ) -> Result<Arc<dyn Storage>> {
     let read_concurrency = match uri.param("read_concurrency") {
-        None => crate::REMOTE_READ_CONCURRENCY,
+        None => REMOTE_READ_CONCURRENCY,
         Some(v) => v.parse().ok().filter(|n| *n > 0).ok_or_else(|| {
             StorageError::invalid_uri(
                 &uri.raw,
@@ -508,7 +513,7 @@ mod tests {
         fn remote_stores_keep_more_reads_in_flight() {
             let base = format!("r2://b?account_id={ACCOUNT}&access_key_id=a&secret_access_key=s");
             let storage = open(&base).unwrap();
-            assert_eq!(storage.read_concurrency(), crate::REMOTE_READ_CONCURRENCY);
+            assert_eq!(storage.read_concurrency(), REMOTE_READ_CONCURRENCY);
             let storage = open(&format!("{base}&read_concurrency=200")).unwrap();
             assert_eq!(storage.read_concurrency(), 200);
             for bad in ["0", "-1", "many"] {
