@@ -92,6 +92,10 @@ Storage URIs:
 | `azure://container[/prefix]?account=..&access_key=..` | Azure Blob Storage |
 | `gs://bucket[/prefix]` | Google Cloud Storage |
 
+Cloud URIs also accept `read_concurrency=N`: how many segment fetches a read keeps in flight
+(default 64). Raise it when reading from far away, where each request is a slow round trip; a
+streaming scan holds about `read_concurrency / 2` row slices in memory.
+
 Cloud credentials may also come from each provider's standard environment variables. For R2,
 create an R2 API token in the Cloudflare dashboard and either pass its access key in the URI or
 set `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` (`R2_JURISDICTION` for EU or

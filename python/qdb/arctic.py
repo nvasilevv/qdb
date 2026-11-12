@@ -20,6 +20,8 @@ class Arctic:
     * ``azure://container/prefix?account=...`` - Azure Blob Storage
     * ``gs://bucket/prefix`` - Google Cloud Storage
 
+    Cloud URIs also take ``read_concurrency=N``: segment fetches kept in flight (default 64).
+
     Cloud credentials can come from the URI or the provider's standard environment
     variables (``AWS_*``, ``AZURE_*``, ``GOOGLE_*``; for R2 ``R2_ACCOUNT_ID``,
     ``R2_ACCESS_KEY_ID``, ``R2_SECRET_ACCESS_KEY``, ``R2_JURISDICTION``).

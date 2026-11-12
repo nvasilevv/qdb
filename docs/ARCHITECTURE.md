@@ -105,7 +105,12 @@ never shared across symbols.
 ## Threading
 
 The engine is async. Python calls release the GIL and block on a process-wide multi-threaded
-tokio runtime. Segment uploads, downloads and decoding run in parallel (up to 16 in flight).
+tokio runtime. Segment uploads, downloads and decoding run in parallel. Uploads keep up to 16
+in flight. Downloads keep `Storage::read_concurrency()` in flight: 16 on local stores, and 64 on
+S3, R2, Azure and GCS (set with `?read_concurrency=N` in the URI), where each request costs a
+network round trip. Fetches and decodes complete in any order, so one slow request holds only
+its own slot rather than stalling the read behind it. A streaming `scan` fetches
+`max(4, read_concurrency / 4)` row slices per chunk, with the next chunk prefetched.
 
 - **LMDB reads run inline on the async worker.** They are zero-copy lookups in the memory
   map (no data is copied), and a hop to the blocking pool cost more than the lookup itself:
@@ -125,12 +130,12 @@ tokio runtime. Segment uploads, downloads and decoding run in parallel (up to 16
 `Library.scan` returns a Polars `LazyFrame` whose source is a Polars IO plugin
 (`python/qdb/_scan.py`). Polars optimizes and runs the query; the source receives the
 projected columns, the filter predicate and a row limit, and reads through the engine's
-`Scan` (see "Queries") in chunks of 4 row slices, one Arrow batch per slice. The source
-applies the predicate to every batch, and derives a `date_range` from comparisons of the
-index column with datetime literals (read from Polars' JSON form of the expression) so only
-overlapping row slices are fetched. That JSON form is not a stable Polars interface: if a
-Polars release changes it, index filters still give correct results but read every row
-slice, and the pushdown tests in `tests/test_scan.py` fail.
+`Scan` (see "Queries") in chunks of row slices (size under "Threading"), one Arrow batch per
+slice. The source applies the predicate to every batch, and derives a `date_range` from
+comparisons of the index column with datetime literals (read from Polars' JSON form of the
+expression) so only overlapping row slices are fetched. That JSON form is not a stable
+Polars interface: if a Polars release changes it, index filters still give correct results
+but read every row slice, and the pushdown tests in `tests/test_scan.py` fail.
 
 ## Memory
 

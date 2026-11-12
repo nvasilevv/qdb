@@ -6,13 +6,14 @@ use futures::{StreamExt, TryStreamExt};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutOptions, PutPayload};
 
-use crate::{PutMode, Result, Storage, StorageError};
+use crate::{DEFAULT_READ_CONCURRENCY, PutMode, Result, Storage, StorageError};
 
 /// Adapter over any [`object_store::ObjectStore`]: local filesystem, S3, Azure Blob, GCS.
 #[derive(Debug, Clone)]
 pub struct ObjectStorage {
     store: Arc<dyn ObjectStore>,
     description: String,
+    read_concurrency: usize,
 }
 
 impl ObjectStorage {
@@ -20,7 +21,14 @@ impl ObjectStorage {
         Self {
             store,
             description: description.into(),
+            read_concurrency: DEFAULT_READ_CONCURRENCY,
         }
+    }
+
+    /// Set how many reads callers keep in flight (see [`Storage::read_concurrency`]).
+    pub fn with_read_concurrency(mut self, n: usize) -> Self {
+        self.read_concurrency = n.max(1);
+        self
     }
 }
 
@@ -113,6 +121,10 @@ impl Storage for ObjectStorage {
             }
         }
         Ok(())
+    }
+
+    fn read_concurrency(&self) -> usize {
+        self.read_concurrency
     }
 
     fn describe(&self) -> String {

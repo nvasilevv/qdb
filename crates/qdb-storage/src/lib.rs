@@ -22,6 +22,9 @@ pub use memory::MemoryStorage;
 pub use object::ObjectStorage;
 pub use uri::{ParsedUri, open, open_uri, parse_size};
 
+/// Reads kept in flight by default: enough to keep a local disk busy.
+pub(crate) const DEFAULT_READ_CONCURRENCY: usize = 16;
+
 /// How [`Storage::put`] treats an existing object at the same key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PutMode {
@@ -49,17 +52,30 @@ pub trait Storage: Send + Sync + Debug {
     /// List every key starting with `prefix`, sorted ascending.
     async fn list(&self, prefix: &str) -> Result<Vec<String>>;
 
-    /// Fetch several objects, in the order given.
+    /// Fetch several objects, returned in the order given.
+    ///
+    /// Up to [`Storage::read_concurrency`] fetches run at once and a slot is refilled as soon
+    /// as any fetch completes, so one slow request does not hold up the others.
     async fn get_many(&self, keys: &[String]) -> Result<Vec<Option<Bytes>>> {
         use futures::{StreamExt, TryStreamExt};
-        if keys.is_empty() {
-            return Ok(Vec::new());
+        let mut values = vec![None; keys.len()];
+        let fetches: Vec<_> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| async move { Ok::<_, StorageError>((i, self.get(k).await?)) })
+            .collect();
+        let mut fetches = futures::stream::iter(fetches).buffer_unordered(self.read_concurrency());
+        while let Some((i, value)) = fetches.try_next().await? {
+            values[i] = value;
         }
-        let fetches: Vec<_> = keys.iter().map(|k| self.get(k)).collect();
-        futures::stream::iter(fetches)
-            .buffered(16)
-            .try_collect()
-            .await
+        Ok(values)
+    }
+
+    /// How many independent reads callers should keep in flight. Remote object stores raise
+    /// this: their reads are bound by per-request latency, not by bandwidth or disk. Must be
+    /// at least 1.
+    fn read_concurrency(&self) -> usize {
+        DEFAULT_READ_CONCURRENCY
     }
 
     /// Write several objects, applied in order. Backends that can (LMDB, memory) apply the

@@ -193,7 +193,7 @@ pub fn open_uri(uri: &ParsedUri) -> Result<Arc<dyn Storage>> {
                 builder = builder.with_virtual_hosted_style_request(v);
             }
             let store = builder.build().map_err(StorageError::backend)?;
-            Ok(cloud(store, prefix, format!("s3://{bucket}")))
+            cloud(store, prefix, format!("s3://{bucket}"), uri)
         }
         #[cfg(feature = "s3")]
         "r2" => {
@@ -204,7 +204,7 @@ pub fn open_uri(uri: &ParsedUri) -> Result<Arc<dyn Storage>> {
                 .builder(&bucket)
                 .build()
                 .map_err(StorageError::backend)?;
-            Ok(cloud(store, prefix, format!("r2://{bucket}")))
+            cloud(store, prefix, format!("r2://{bucket}"), uri)
         }
         #[cfg(feature = "azure")]
         "azure" | "az" => {
@@ -221,7 +221,7 @@ pub fn open_uri(uri: &ParsedUri) -> Result<Arc<dyn Storage>> {
                 builder = builder.with_use_emulator(v);
             }
             let store = builder.build().map_err(StorageError::backend)?;
-            Ok(cloud(store, prefix, format!("azure://{container}")))
+            cloud(store, prefix, format!("azure://{container}"), uri)
         }
         #[cfg(feature = "gcp")]
         "gs" | "gcs" => {
@@ -232,7 +232,7 @@ pub fn open_uri(uri: &ParsedUri) -> Result<Arc<dyn Storage>> {
                 builder = builder.with_service_account_path(v);
             }
             let store = builder.build().map_err(StorageError::backend)?;
-            Ok(cloud(store, prefix, format!("gs://{bucket}")))
+            cloud(store, prefix, format!("gs://{bucket}"), uri)
         }
         other => Err(StorageError::UnsupportedScheme(other.to_string())),
     }
@@ -334,16 +334,36 @@ impl R2Settings {
     }
 }
 
+/// Reads kept in flight on remote object stores, where each request costs a network round
+/// trip and throughput comes from many requests in flight rather than from each one.
 #[cfg(any(feature = "s3", feature = "azure", feature = "gcp"))]
-fn cloud<S: ObjectStore>(store: S, prefix: Option<String>, base: String) -> Arc<dyn Storage> {
-    match prefix {
+const REMOTE_READ_CONCURRENCY: usize = 64;
+
+#[cfg(any(feature = "s3", feature = "azure", feature = "gcp"))]
+fn cloud<S: ObjectStore>(
+    store: S,
+    prefix: Option<String>,
+    base: String,
+    uri: &ParsedUri,
+) -> Result<Arc<dyn Storage>> {
+    let read_concurrency = match uri.param("read_concurrency") {
+        None => REMOTE_READ_CONCURRENCY,
+        Some(v) => v.parse().ok().filter(|n| *n > 0).ok_or_else(|| {
+            StorageError::invalid_uri(
+                &uri.raw,
+                format!("'read_concurrency' must be a positive integer, got '{v}'"),
+            )
+        })?,
+    };
+    let storage = match prefix {
         Some(prefix) => {
             let description = format!("{base}/{prefix}");
             let store = object_store::prefix::PrefixStore::new(store, prefix.as_str());
-            Arc::new(ObjectStorage::new(Arc::new(store), description))
+            ObjectStorage::new(Arc::new(store), description)
         }
-        None => Arc::new(ObjectStorage::new(Arc::new(store), base)),
-    }
+        None => ObjectStorage::new(Arc::new(store), base),
+    };
+    Ok(Arc::new(storage.with_read_concurrency(read_concurrency)))
 }
 
 #[cfg(test)]
@@ -487,6 +507,20 @@ mod tests {
             ))
             .unwrap();
             assert_eq!(storage.describe(), "r2://bucket/some/prefix");
+        }
+
+        #[test]
+        fn remote_stores_keep_more_reads_in_flight() {
+            let base = format!("r2://b?account_id={ACCOUNT}&access_key_id=a&secret_access_key=s");
+            let storage = open(&base).unwrap();
+            assert_eq!(storage.read_concurrency(), REMOTE_READ_CONCURRENCY);
+            let storage = open(&format!("{base}&read_concurrency=200")).unwrap();
+            assert_eq!(storage.read_concurrency(), 200);
+            for bad in ["0", "-1", "many"] {
+                assert!(open(&format!("{base}&read_concurrency={bad}")).is_err());
+            }
+            let local = open("mem://").unwrap();
+            assert_eq!(local.read_concurrency(), crate::DEFAULT_READ_CONCURRENCY);
         }
     }
 }
