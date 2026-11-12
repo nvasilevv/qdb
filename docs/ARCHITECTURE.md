@@ -21,7 +21,7 @@
  │  frame: normalize input, index validation, slicing │
  │  library: write/append/update/read, snapshots, GC  │
  │  query: QueryBuilder plans (filter/agg/resample)   │
- │  codec: Arrow IPC segments (LZ4/ZSTD)              │
+ │  codec: Arrow IPC / Parquet segments (LZ4/ZSTD)    │
  │  model/keys: JSON metadata objects, key layout     │
  └─────┬──────────────────────────────────────────────┘
  ┌─────▼──────────────────────────────────────────────┐
@@ -57,7 +57,9 @@ recorded in a per-version "normalization" JSON document; pyarrow's own pandas me
 - A library holds **symbols**. Each symbol has a chain of immutable **versions**.
 - A version points at an **index object** listing its **segments**. A segment is one row
   slice (default 100,000 rows) × one column group (default 127 columns), stored as an Arrow
-  IPC file. A timeseries index column is repeated in every segment of a row slice.
+  IPC file, or as Parquet when that is at least 10% smaller (low-cardinality, repetitive or
+  null-heavy columns; see `docs/FORMAT.md`). A timeseries index column is repeated in every
+  segment of a row slice.
 - Versions share segments: `append` adds segments and reuses the old ones, `update` keeps
   the untouched rows of overlapping segments as windows into the existing files (rewriting
   only leftovers smaller than an eighth of a segment) and writes only the new rows, and
@@ -115,6 +117,7 @@ tokio runtime. Segment uploads, downloads and decoding run in parallel (up to 16
 - **LMDB writes run on the blocking pool**, since they sync to disk.
 - **Arrow decoding** of segments of 256 KB or more runs on the blocking pool; smaller
   segments are decoded on the calling task, where the hop would cost more than the work.
+  Parquet segments always decode on the blocking pool: a few bytes can expand to megabytes.
 - **Query evaluation** (filters, projections, aggregation) runs on the blocking pool.
 
 ## Lazy queries

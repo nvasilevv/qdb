@@ -3,7 +3,7 @@
 use std::io::Cursor;
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions, make_array};
+use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions, RecordBatchReader, make_array};
 use arrow_buffer::Buffer;
 use arrow_data::ArrayData;
 use arrow_data::transform::MutableArrayData;
@@ -14,9 +14,15 @@ use arrow_ipc::root_as_footer;
 use arrow_ipc::writer::{FileWriter, IpcWriteOptions, StreamWriter};
 use arrow_schema::{Schema, SchemaRef};
 use bytes::Bytes;
+use parquet::arrow::ArrowWriter;
+use parquet::arrow::ProjectionMask;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::basic::{Compression as ParquetCompression, ZstdLevel};
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
+use parquet::schema::types::ColumnPath;
 
 use crate::error::{QdbError, Result};
-use crate::model::Compression;
+use crate::model::{Compression, SegmentEncoding};
 
 pub fn encode_schema(schema: &Schema) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
@@ -36,13 +42,36 @@ pub fn decode_schema(key: &str, bytes: &[u8]) -> Result<SchemaRef> {
 /// uncompressed: decoding them is then free, at a small cost in space.
 const MIN_COMPRESSION_SAVING: f64 = 0.10;
 
-/// Encode a segment with `compression`, falling back to no compression when it saves less
-/// than [`MIN_COMPRESSION_SAVING`]. Each IPC batch records its own codec, so readers handle
-/// both.
-pub fn encode_segment(batch: &RecordBatch, compression: Compression) -> Result<Bytes> {
+/// Parquet segments must be at least this much smaller than the IPC encoding to be kept:
+/// IPC decodes faster and without copies.
+const MIN_PARQUET_SAVING: f64 = 0.10;
+
+/// Encode a segment with `compression` as Arrow IPC, or as Parquet when that is smaller (see
+/// `compression` in `docs/FORMAT.md`).
+pub fn encode_segment(
+    batch: &RecordBatch,
+    compression: Compression,
+) -> Result<(Bytes, SegmentEncoding)> {
     if compression == Compression::None {
-        return encode_batch(batch, Compression::None);
+        return Ok((encode_batch(batch, compression)?, SegmentEncoding::Ipc));
     }
+    let ipc = encode_ipc_segment(batch, compression)?;
+    let dictionary: Vec<Option<bool>> = batch.columns().iter().map(dictionary_pays).collect();
+    // Parquet stores no slot for a null; Arrow keeps the full value buffer.
+    let sparse = batch
+        .columns()
+        .iter()
+        .any(|c| c.null_count() * 4 >= c.len().max(1));
+    if (dictionary.contains(&Some(true)) || sparse)
+        && let Some(parquet) = encode_parquet(batch, compression, &dictionary)
+        && (parquet.len() as f64) <= ipc.len() as f64 * (1.0 - MIN_PARQUET_SAVING)
+    {
+        return Ok((parquet, SegmentEncoding::Parquet));
+    }
+    Ok((ipc, SegmentEncoding::Ipc))
+}
+
+fn encode_ipc_segment(batch: &RecordBatch, compression: Compression) -> Result<Bytes> {
     // Skip the full compression pass when a sample says it would not pay off.
     if predicted_saving(batch) < MIN_COMPRESSION_SAVING {
         return encode_batch(batch, Compression::None);
@@ -52,6 +81,115 @@ pub fn encode_segment(batch: &RecordBatch, compression: Compression) -> Result<B
         return encode_batch(batch, Compression::None);
     }
     Ok(compressed)
+}
+
+/// Encode a segment as a Parquet file with one row group and the Arrow schema embedded,
+/// without statistics. `dictionary[i] == Some(false)` disables dictionary encoding of column
+/// `i`. `None` for types Parquet cannot store or restore exactly.
+fn encode_parquet(
+    batch: &RecordBatch,
+    compression: Compression,
+    dictionary: &[Option<bool>],
+) -> Option<Bytes> {
+    let codec = match compression {
+        Compression::Lz4 => ParquetCompression::LZ4_RAW,
+        Compression::Zstd => ParquetCompression::ZSTD(ZstdLevel::default()),
+        Compression::None => ParquetCompression::UNCOMPRESSED,
+    };
+    let mut props = WriterProperties::builder()
+        .set_compression(codec)
+        .set_statistics_enabled(EnabledStatistics::None)
+        .set_max_row_group_row_count(Some(batch.num_rows().max(1)));
+    for (field, dict) in batch.schema().fields().iter().zip(dictionary) {
+        if *dict == Some(false) {
+            let path = ColumnPath::new(vec![field.name().clone()]);
+            props = props.set_column_dictionary_enabled(path, false);
+        }
+    }
+    let mut buf = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut buf, batch.schema(), Some(props.build())).ok()?;
+    writer.write(batch).ok()?;
+    writer.close().ok()?;
+    let bytes = Bytes::from(buf);
+    // Only keep files whose footer restores the input's types (no data is decoded).
+    let back = ParquetRecordBatchReaderBuilder::try_new(bytes.clone()).ok()?;
+    (back.schema().fields() == batch.schema().fields()).then_some(bytes)
+}
+
+/// Whether dictionary encoding shrinks a flat column: distinct values are at most a quarter of
+/// the non-null values. Parquet's writer only drops a dictionary past its page limit, which a
+/// segment of unique values never reaches. `None` for types that are not counted.
+fn dictionary_pays(column: &ArrayRef) -> Option<bool> {
+    use arrow_array::Array;
+    use arrow_array::cast::AsArray;
+    use arrow_schema::DataType;
+
+    fn few_distinct<'a>(mut values: impl Iterator<Item = &'a [u8]>, limit: usize) -> bool {
+        let mut seen = ahash::AHashSet::new();
+        values.all(|v| !(seen.insert(v) && seen.len() > limit))
+    }
+    let limit = (column.len() - column.null_count()) / 4;
+    let valid = (0..column.len()).filter(|&i| column.is_valid(i));
+    Some(match column.data_type() {
+        DataType::Utf8 => {
+            let a = column.as_string::<i32>();
+            few_distinct(valid.map(|i| a.value(i).as_bytes()), limit)
+        }
+        DataType::LargeUtf8 => {
+            let a = column.as_string::<i64>();
+            few_distinct(valid.map(|i| a.value(i).as_bytes()), limit)
+        }
+        DataType::Binary => {
+            let a = column.as_binary::<i32>();
+            few_distinct(valid.map(|i| a.value(i)), limit)
+        }
+        DataType::LargeBinary => {
+            let a = column.as_binary::<i64>();
+            few_distinct(valid.map(|i| a.value(i)), limit)
+        }
+        dt => {
+            let width = dt.primitive_width()?;
+            let data = column.to_data();
+            let bytes = &data.buffers()[0].as_slice()[data.offset() * width..];
+            few_distinct(valid.map(|i| &bytes[i * width..(i + 1) * width]), limit)
+        }
+    })
+}
+
+/// Whether `bytes` is a Parquet file rather than an Arrow IPC file (which starts `ARROW1`).
+pub fn is_parquet(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && bytes.starts_with(b"PAR1") && bytes.ends_with(b"PAR1")
+}
+
+fn decode_parquet(key: &str, bytes: Bytes, projection: Option<Vec<usize>>) -> Result<RecordBatch> {
+    let corrupt = |e: &dyn std::fmt::Display| QdbError::corrupt(key, e);
+    let mut builder = ParquetRecordBatchReaderBuilder::try_new(bytes).map_err(|e| corrupt(&e))?;
+    let rows =
+        usize::try_from(builder.metadata().file_metadata().num_rows()).map_err(|e| corrupt(&e))?;
+    if let Some(p) = projection {
+        if let Some(&bad) = p.iter().find(|&&i| i >= builder.schema().fields().len()) {
+            return Err(corrupt(&format!("column {bad} outside the segment")));
+        }
+        let mask = ProjectionMask::roots(builder.parquet_schema(), p);
+        builder = builder.with_projection(mask);
+    }
+    let reader = builder
+        .with_batch_size(rows.max(1))
+        .build()
+        .map_err(|e| corrupt(&e))?;
+    let schema = reader.schema();
+    let batches = reader
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| corrupt(&e))?;
+    one_batch(&schema, batches)
+}
+
+fn one_batch(schema: &SchemaRef, mut batches: Vec<RecordBatch>) -> Result<RecordBatch> {
+    Ok(match batches.len() {
+        0 => RecordBatch::new_empty(schema.clone()),
+        1 => batches.pop().expect("one batch"),
+        _ => arrow_select::concat::concat_batches(schema, &batches)?,
+    })
 }
 
 fn raw_size(batch: &RecordBatch) -> usize {
@@ -142,7 +280,12 @@ pub fn decode_view(
     projection: Option<Vec<usize>>,
 ) -> Result<(RecordBatch, std::ops::Range<usize>)> {
     let input = bytes.as_ptr() as usize..bytes.as_ptr() as usize + bytes.len();
-    Ok((decode_inner(key, bytes, projection)?, input))
+    let batch = if is_parquet(&bytes) {
+        decode_parquet(key, bytes, projection)?
+    } else {
+        decode_inner(key, bytes, projection)?
+    };
+    Ok((batch, input))
 }
 
 /// Rows `first..first + rows` of a decoded segment (all of it for `None`).
@@ -227,11 +370,7 @@ fn decode_inner(key: &str, bytes: Bytes, projection: Option<Vec<usize>>) -> Resu
             batches.push(batch);
         }
     }
-    match batches.len() {
-        0 => Ok(RecordBatch::new_empty(out_schema)),
-        1 => Ok(batches.pop().expect("one batch")),
-        _ => Ok(arrow_select::concat::concat_batches(&out_schema, &batches)?),
-    }
+    one_batch(&out_schema, batches)
 }
 
 fn aliases(data: &ArrayData, input: &std::ops::Range<usize>) -> bool {
@@ -358,7 +497,7 @@ mod adaptive_tests {
     #[test]
     fn compressible_segments_stay_compressed() {
         let b = batch(vec![7; 100_000]);
-        let bytes = encode_segment(&b, Compression::Lz4).unwrap();
+        let (bytes, _) = encode_segment(&b, Compression::Lz4).unwrap();
         assert!(bytes.len() < 100_000);
         assert_eq!(decode_batch("k", bytes, None, true, None).unwrap(), b);
     }
@@ -373,7 +512,8 @@ mod adaptive_tests {
             })
             .collect();
         let b = batch(noise);
-        let adaptive = encode_segment(&b, Compression::Lz4).unwrap();
+        let (adaptive, encoding) = encode_segment(&b, Compression::Lz4).unwrap();
+        assert_eq!(encoding, SegmentEncoding::Ipc);
         let raw = encode_batch(&b, Compression::None).unwrap();
         assert_eq!(adaptive.len(), raw.len());
         assert_eq!(decode_batch("k", adaptive, None, true, None).unwrap(), b);
@@ -394,5 +534,193 @@ mod footer_tests {
         );
         assert_eq!(block_length(-200, 100), None);
         assert_eq!(block_length(0, -1), None);
+    }
+}
+
+#[cfg(test)]
+mod parquet_tests {
+    use std::sync::Arc;
+
+    use arrow_array::builder::ListBuilder;
+    use arrow_array::*;
+    use arrow_schema::{DataType, Field, Fields};
+
+    use super::*;
+
+    const N: usize = 50_000;
+
+    fn single(name: &str, array: ArrayRef) -> RecordBatch {
+        let field = Field::new(name, array.data_type().clone(), true);
+        RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![array]).unwrap()
+    }
+
+    /// Low-cardinality data with nulls, which Parquet's dictionary encoding wins on.
+    fn cyclic(i: usize) -> Option<i64> {
+        (i % 7 != 3).then_some((i % 5) as i64)
+    }
+
+    fn arrays() -> Vec<ArrayRef> {
+        use arrow_schema::TimeUnit::*;
+        let words = ["alpha", "beta", "gamma", "delta", "epsilon"];
+        let ints: ArrayRef = Arc::new(Int64Array::from_iter((0..N).map(cyclic)));
+        let strs: ArrayRef = Arc::new(StringArray::from_iter(
+            (0..N).map(|i| cyclic(i).map(|v| words[v as usize])),
+        ));
+        let tz = |name: &str| Some(Arc::from(name));
+        let from_ints = [
+            DataType::Int8,
+            DataType::Int16,
+            DataType::Int32,
+            DataType::Int64,
+            DataType::UInt8,
+            DataType::UInt16,
+            DataType::UInt32,
+            DataType::UInt64,
+            DataType::Float32,
+            DataType::Boolean,
+            DataType::Date32,
+            DataType::Date64,
+            DataType::Timestamp(Nanosecond, tz("Europe/Sofia")),
+            DataType::Timestamp(Nanosecond, None),
+            DataType::Timestamp(Microsecond, None),
+            DataType::Timestamp(Second, tz("UTC")),
+            DataType::Time64(Nanosecond),
+            DataType::Duration(Nanosecond),
+            DataType::Duration(Second),
+            DataType::Decimal128(20, 4),
+        ];
+        let from_strs = [
+            DataType::Utf8,
+            DataType::LargeUtf8,
+            DataType::Binary,
+            DataType::LargeBinary,
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+        ];
+        let mut out: Vec<ArrayRef> = from_ints
+            .iter()
+            .map(|dt| arrow_cast::cast(&ints, dt).unwrap())
+            .chain(
+                from_strs
+                    .iter()
+                    .map(|dt| arrow_cast::cast(&strs, dt).unwrap()),
+            )
+            .collect();
+        let mut list = ListBuilder::new(arrow_array::builder::Int64Builder::new());
+        for i in 0..N {
+            list.append_option(cyclic(i).map(|v| [Some(v), None]));
+        }
+        let struct_fields = Fields::from(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Utf8, true),
+        ]);
+        let ints32 = arrow_cast::cast(&ints, &DataType::Int32).unwrap();
+        out.extend([
+            arrow_cast::cast(&ints32, &DataType::Time32(Millisecond)).unwrap(),
+            // NaN is a value, distinct from null, and must survive.
+            Arc::new(Float64Array::from_iter((0..N).map(|i| {
+                cyclic(i).map(|v| if v == 4 { f64::NAN } else { v as f64 })
+            }))),
+            Arc::new(IntervalMonthDayNanoArray::from_iter((0..N).map(|i| {
+                cyclic(i).map(|v| arrow_buffer::IntervalMonthDayNano::new(v as i32, 1, v))
+            }))),
+            Arc::new(NullArray::new(N)),
+            Arc::new(list.finish()),
+            Arc::new(StructArray::new(struct_fields, vec![ints, strs], None)),
+        ]);
+        out
+    }
+
+    #[test]
+    fn every_type_round_trips_through_either_container() {
+        for compression in [Compression::Lz4, Compression::Zstd] {
+            for array in arrays() {
+                let dt = array.data_type().clone();
+                let batch = single("x", array);
+                let (bytes, encoding) = encode_segment(&batch, compression).unwrap();
+                assert_eq!(is_parquet(&bytes), encoding == SegmentEncoding::Parquet);
+                let back = decode_batch("k", bytes, None, true, None).unwrap();
+                // Array equality ignores null slots and compares floats bitwise (NaN == NaN).
+                assert_eq!(back, batch, "{dt} via {encoding:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn low_cardinality_and_sparse_columns_use_parquet() {
+        let words = ["alpha", "beta", "gamma", "delta", "epsilon"];
+        let cases: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from_iter_values(
+                (0..N).map(|i| (i * 7 % 5) as i64),
+            )),
+            Arc::new(LargeStringArray::from_iter_values(
+                (0..N).map(|i| words[i * 7 % 5]),
+            )),
+            Arc::new(LargeStringArray::from_iter(
+                (0..N).map(|i| (i % 5 == 0).then_some(words[i % 3])),
+            )),
+        ];
+        for array in cases {
+            let dt = array.data_type().clone();
+            let batch = single("x", array);
+            let (bytes, encoding) = encode_segment(&batch, Compression::Lz4).unwrap();
+            let ipc = encode_ipc_segment(&batch, Compression::Lz4).unwrap();
+            assert_eq!(encoding, SegmentEncoding::Parquet, "{dt}");
+            assert!(
+                bytes.len() * 2 < ipc.len(),
+                "{dt}: {} vs {}",
+                bytes.len(),
+                ipc.len()
+            );
+        }
+    }
+
+    #[test]
+    fn uncompressed_libraries_stay_ipc() {
+        let batch = single("x", Arc::new(Int64Array::from(vec![1; N])));
+        let (bytes, encoding) = encode_segment(&batch, Compression::None).unwrap();
+        assert_eq!(encoding, SegmentEncoding::Ipc);
+        assert!(!is_parquet(&bytes));
+    }
+
+    #[test]
+    fn parquet_segments_decode_with_projection_and_window() {
+        let scramble = |i: usize| (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 62;
+        let a = Arc::new(Int64Array::from_iter_values(
+            (0..N).map(|i| scramble(i) as i64),
+        ));
+        let b = Arc::new(LargeStringArray::from_iter_values(
+            (0..N).map(|i| ["x", "y"][scramble(i + 1) as usize % 2]),
+        ));
+        let c = Arc::new(Float64Array::from_iter_values(
+            (0..N).map(|i| scramble(i + 2) as f64),
+        ));
+        let batch = RecordBatch::try_from_iter(vec![
+            ("a", a as ArrayRef),
+            ("b", b as ArrayRef),
+            ("c", c as ArrayRef),
+        ])
+        .unwrap();
+        let (bytes, encoding) = encode_segment(&batch, Compression::Lz4).unwrap();
+        assert_eq!(encoding, SegmentEncoding::Parquet);
+
+        let back =
+            decode_batch("k", bytes.clone(), Some(vec![0, 2]), true, Some((10, 20))).unwrap();
+        assert_eq!(back, batch.project(&[0, 2]).unwrap().slice(10, 20));
+        let back = decode_batch("k", bytes.clone(), Some(vec![]), true, None).unwrap();
+        assert_eq!(back.num_rows(), N);
+        assert_eq!(back.num_columns(), 0);
+        assert!(decode_batch("k", bytes.clone(), Some(vec![3]), true, None).is_err());
+        assert!(decode_batch("k", bytes, None, true, Some((N - 5, 10))).is_err());
+    }
+
+    #[test]
+    fn truncated_parquet_segments_are_corrupt() {
+        let batch = single("x", Arc::new(Int64Array::from(vec![1; N])));
+        let (bytes, encoding) = encode_segment(&batch, Compression::Lz4).unwrap();
+        assert_eq!(encoding, SegmentEncoding::Parquet);
+        let mut cut = bytes[..bytes.len() / 2].to_vec();
+        cut.extend_from_slice(b"PAR1");
+        let err = decode_batch("k", Bytes::from(cut), None, true, None).unwrap_err();
+        assert!(matches!(err, QdbError::Corrupt { .. }), "{err}");
     }
 }

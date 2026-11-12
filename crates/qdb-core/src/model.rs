@@ -5,11 +5,13 @@ use serde::{Deserialize, Serialize};
 use crate::error::{QdbError, Result};
 
 /// Newest format this build reads. Bumped on any change older readers cannot interpret.
-pub const FORMAT_VERSION: u32 = 2;
-/// Format written for objects that use no version-2 features, so older readers keep working.
+pub const FORMAT_VERSION: u32 = 3;
+/// Format written for objects that use no newer-version features, so older readers keep working.
 pub(crate) const BASE_FORMAT_VERSION: u32 = 1;
 /// Index objects with windowed segment references (`SegmentEntry::offset`).
 pub(crate) const WINDOWED_INDEX_FORMAT_VERSION: u32 = 2;
+/// Index objects referencing Parquet segments (`SegmentEntry::encoding`).
+pub(crate) const PARQUET_INDEX_FORMAT_VERSION: u32 = 3;
 
 pub const DEFAULT_ROWS_PER_SEGMENT: usize = 100_000;
 pub const DEFAULT_COLUMNS_PER_SEGMENT: usize = 127;
@@ -92,6 +94,24 @@ pub struct SegmentEntry {
     /// `update` keep the untouched rows of a segment without rewriting them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<u64>,
+    /// Container of the segment file. Absent means Arrow IPC (format version 3 adds Parquet).
+    #[serde(default, skip_serializing_if = "SegmentEncoding::is_ipc")]
+    pub encoding: SegmentEncoding,
+}
+
+/// File format of a data segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SegmentEncoding {
+    #[default]
+    Ipc,
+    Parquet,
+}
+
+impl SegmentEncoding {
+    fn is_ipc(&self) -> bool {
+        *self == SegmentEncoding::Ipc
+    }
 }
 
 /// Describes the physical layout of one version. Shared by versions whose data is equal.

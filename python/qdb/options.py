@@ -39,6 +39,9 @@ class LibraryOptions:
         rows_per_segment: Maximum rows stored in one segment (row slice).
         columns_per_segment: Maximum data columns stored in one segment (column group).
         compression: Segment compression: ``"lz4"`` (fast), ``"zstd"`` (smaller) or ``"none"``.
+            With ``"lz4"`` or ``"zstd"``, segments with low-cardinality, repetitive or
+            mostly-missing columns are stored as Parquet (dictionary and run-length encoded)
+            when that is at least 10% smaller; ``"none"`` always stores plain Arrow IPC.
     """
 
     rows_per_segment: int = 100_000

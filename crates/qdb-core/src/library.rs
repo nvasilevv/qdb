@@ -11,8 +11,9 @@ use crate::error::{QdbError, Result};
 use crate::frame::{self, Frame, InputTable};
 use crate::keys::{self, LibraryKeys};
 use crate::model::{
-    BASE_FORMAT_VERSION, IndexRecord, LibraryOptions, SegmentEntry, SnapshotRecord, VersionRecord,
-    WINDOWED_INDEX_FORMAT_VERSION, check_format, from_json, to_json,
+    BASE_FORMAT_VERSION, IndexRecord, LibraryOptions, PARQUET_INDEX_FORMAT_VERSION,
+    SegmentEncoding, SegmentEntry, SnapshotRecord, VersionRecord, WINDOWED_INDEX_FORMAT_VERSION,
+    check_format, from_json, to_json,
 };
 
 const IO_CONCURRENCY: usize = 16;
@@ -24,7 +25,8 @@ const BATCH_WRITE_BYTES: usize = 32 << 20;
 const FETCH_BATCH: usize = 64;
 /// Row slices per fetch of a [`Library::scan`]; the next chunk is prefetched.
 const SCAN_CHUNK: usize = 4;
-/// Segments smaller than this are decoded on the calling task rather than the blocking pool.
+/// IPC segments smaller than this are decoded on the calling task rather than the blocking
+/// pool.
 const INLINE_DECODE_BYTES: usize = 256 << 10;
 
 /// Which version of a symbol to read.
@@ -396,7 +398,8 @@ async fn decode_file(
     let (job, bytes) = item?;
     let FileJob { key, cols, uses } = job;
     let bytes = bytes.ok_or_else(|| QdbError::corrupt(&key, "segment is missing"))?;
-    let small = bytes.len() < INLINE_DECODE_BYTES;
+    // A few bytes of Parquet can decode to megabytes, so Parquet never decodes inline.
+    let small = !codec::is_parquet(&bytes) && bytes.len() < INLINE_DECODE_BYTES;
     let decode = move || -> Result<(Vec<Decoded>, Option<std::ops::Range<usize>>)> {
         let (batch, input) = codec::decode_view(&key, bytes, Some(cols.clone()))?;
         let parts = uses
@@ -434,6 +437,7 @@ fn windows(slice: &[SegmentEntry], from: usize, to: usize, ns: &[i64]) -> Vec<Se
             group: s.group,
             index_start: Some(ns[from]),
             index_end: Some(ns[to - 1]),
+            encoding: s.encoding,
             offset: Some(s.offset.unwrap_or(0) + from as u64),
         })
         .collect()
@@ -655,6 +659,7 @@ impl Library {
                     index_start,
                     index_end,
                     offset: None,
+                    encoding: SegmentEncoding::Ipc,
                 };
                 jobs.push((entry, batch));
             }
@@ -668,7 +673,8 @@ impl Library {
             .map(|(entry, batch)| {
                 let storage = storage.clone();
                 tokio::spawn(async move {
-                    let bytes = codec::encode_segment(&batch, compression)?;
+                    let (bytes, encoding) = codec::encode_segment(&batch, compression)?;
+                    let entry = SegmentEntry { encoding, ..entry };
                     if batched {
                         return Ok::<_, QdbError>((entry, Some(bytes)));
                     }
@@ -714,8 +720,13 @@ impl Library {
         unflushed: Vec<(String, bytes::Bytes, PutMode)>,
     ) -> Result<PendingIndex> {
         let windowed = segments.iter().any(|s| s.offset.is_some());
+        let parquet = segments
+            .iter()
+            .any(|s| s.encoding == SegmentEncoding::Parquet);
         let record = IndexRecord {
-            format_version: if windowed {
+            format_version: if parquet {
+                PARQUET_INDEX_FORMAT_VERSION
+            } else if windowed {
                 WINDOWED_INDEX_FORMAT_VERSION
             } else {
                 BASE_FORMAT_VERSION

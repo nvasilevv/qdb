@@ -1272,7 +1272,12 @@ async fn random_updates_match_a_reference_model() {
 #[tokio::test(flavor = "multi_thread")]
 async fn windowed_indexes_use_format_version_two_only() {
     let arctic = Arctic::open("mem://").unwrap();
-    let lib = library(&arctic, small_options()).await;
+    // Uncompressed: Parquet segments (format version 3) are only written with compression.
+    let options = LibraryOptions {
+        compression: Compression::None,
+        ..small_options()
+    };
+    let lib = library(&arctic, options).await;
     lib.write("sym", ts_frame(0, 10, 0), ts_options())
         .await
         .unwrap();
@@ -1608,4 +1613,150 @@ async fn scan_streams_the_same_rows_as_read() {
         assert!(scan.next_batch().await.unwrap().is_some());
         drop(scan);
     }
+}
+
+/// Pseudo-random in `0..5` (no short period for byte-level compression to find).
+fn scramble(day: i64) -> i64 {
+    ((day as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 59) as i64 % 5
+}
+
+/// Timeseries frame of low-cardinality columns, which segments store as Parquet: ts, k (i64
+/// in 0..5), s (one of five strings, every third null).
+fn low_cardinality_frame(start_day: i64, n: usize) -> InputTable {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ts", DataType::Timestamp(TimeUnit::Nanosecond, None), false),
+        Field::new("k", DataType::Int64, true),
+        Field::new("s", DataType::Utf8, true),
+    ]));
+    let cols: Vec<ArrayRef> = vec![
+        Arc::new(TimestampNanosecondArray::from_iter_values(
+            (0..n as i64).map(|i| (start_day + i) * DAY),
+        )),
+        Arc::new(Int64Array::from_iter_values(
+            (0..n as i64).map(|i| scramble(start_day + i)),
+        )),
+        Arc::new(StringArray::from_iter((0..n as i64).map(|i| {
+            let day = start_day + i;
+            (day % 3 != 0).then_some(words(scramble(day + 1)))
+        }))),
+    ];
+    InputTable::from_batch(RecordBatch::try_new(schema, cols).unwrap())
+}
+
+fn words(i: i64) -> &'static str {
+    ["alpha", "beta", "gamma", "delta", "epsilon"][i as usize]
+}
+
+async fn index_records(arctic: &Arctic) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    for key in arctic.storage().list("lib/index/").await.unwrap() {
+        let bytes = arctic.storage().get(&key).await.unwrap().unwrap();
+        out.push(serde_json::from_slice(&bytes).unwrap());
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repetitive_data_is_stored_as_parquet_segments() {
+    for (name, backend) in backends() {
+        let arctic = backend.arctic.clone();
+        let options = LibraryOptions {
+            rows_per_segment: 2_000,
+            columns_per_segment: 1,
+            compression: Compression::Lz4,
+        };
+        let lib = library(&arctic, options).await;
+        lib.write("sym", low_cardinality_frame(0, 5_000), ts_options())
+            .await
+            .unwrap();
+        let records = index_records(&arctic).await;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["format_version"], 3, "{name}");
+        let segments = records[0]["segments"].as_array().unwrap();
+        assert!(
+            segments.iter().all(|s| s["encoding"] == "parquet"),
+            "{name}: {segments:?}"
+        );
+
+        // Windows into Parquet segments (update), appends and projections read correctly.
+        lib.update(
+            "sym",
+            low_cardinality_frame(2_500, 10),
+            UpdateOptions::default(),
+        )
+        .await
+        .unwrap();
+        lib.append("sym", low_cardinality_frame(5_000, 1_000), ts_options())
+            .await
+            .unwrap();
+        let expected = low_cardinality_frame(0, 6_000);
+        let r = read_all(&lib, "sym").await;
+        let got = arrow_select::concat::concat_batches(&r.schema, &r.batches).unwrap();
+        let want = &expected.batches[0];
+        assert_eq!(
+            column_ts(&r.batches),
+            column_ts(&expected.batches),
+            "{name}"
+        );
+        assert_eq!(got.column(1), want.column(1), "{name}");
+        assert_eq!(
+            arrow_cast::cast(got.column(2), &DataType::Utf8)
+                .unwrap()
+                .as_ref(),
+            want.column(2).as_ref(),
+            "{name}"
+        );
+        let r = lib
+            .read(
+                "sym",
+                ReadOptions {
+                    columns: Some(vec!["s".into()]),
+                    date_range: Some((1_999 * DAY, 2_002 * DAY)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(column_names(&r.schema), vec!["ts", "s"], "{name}");
+        let s: Vec<Option<&str>> = r
+            .batches
+            .iter()
+            .flat_map(|b| b.column(1).as_string::<i64>().iter())
+            .collect();
+        let want: Vec<Option<&str>> = (1_999..=2_002)
+            .map(|day| (day % 3 != 0).then_some(words(scramble(day + 1))))
+            .collect();
+        assert_eq!(s, want, "{name}");
+        let mut versions: Vec<u64> = index_records(&arctic)
+            .await
+            .iter()
+            .map(|r| r["format_version"].as_u64().unwrap())
+            .collect();
+        versions.sort_unstable();
+        assert_eq!(versions, vec![3, 3, 3], "{name}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn incompressible_data_stays_ipc() {
+    let arctic = Arctic::open("mem://").unwrap();
+    let lib = library(&arctic, LibraryOptions::default()).await;
+    let mut state = 1u64;
+    let noise = Float64Array::from_iter_values((0..5_000).map(|_| {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        f64::from_bits(state >> 2)
+    }));
+    let batch = RecordBatch::try_from_iter(vec![("x", Arc::new(noise) as ArrayRef)]).unwrap();
+    lib.write(
+        "sym",
+        InputTable::from_batch(batch),
+        WriteOptions::default(),
+    )
+    .await
+    .unwrap();
+    let records = index_records(&arctic).await;
+    assert_eq!(records[0]["format_version"], 1);
+    assert!(records[0]["segments"][0].get("encoding").is_none());
 }

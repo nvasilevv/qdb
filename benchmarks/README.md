@@ -16,6 +16,13 @@ and resample with each aggregation (those plus first and last). QDB and ArcticDB
 every query returns the same frame on every engine (group-by output sorted first, since
 ArcticDB does not order it). The queries are defined once, in `make_queries()`.
 
+Storage is measured once per run, in its own process: every dataset in `STORAGE_DATASETS`
+(numeric 5Mx10, strings 1M, wide 10kx2000, and a 1M-row frame of low-cardinality, constant and
+mostly missing columns) is written alone into a fresh library of each engine, and as a Parquet
+file (`DataFrame.to_parquet`, pyarrow defaults) for reference. The reported size is the disk
+space actually allocated (blocks, after a DuckDB checkpoint), shown in the report's "Storage on
+disk" table.
+
 DuckDB stores each symbol as a table with the index in a `ts` column. It has no versions or
 per-symbol metadata, so `read_metadata` and `list_versions` are not measured for it.
 

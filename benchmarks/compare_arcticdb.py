@@ -11,6 +11,10 @@ repeated for several rounds, rotating the engine order, and the median across ro
 Query operations (filters, ``apply``, group-by and resample with each aggregation) are timed
 one at a time, through ``QueryBuilder`` on QDB and ArcticDB and the equivalent SQL on DuckDB.
 
+Storage is measured once, in its own process: each dataset in ``STORAGE_DATASETS`` is written
+alone into a fresh library of every engine, and as a Parquet file (pyarrow defaults) for
+reference, and the allocated disk blocks are summed.
+
 Usage:
     python benchmarks/compare_arcticdb.py --rounds 3 --out results.json
     python benchmarks/compare_arcticdb.py --verify --rounds 3 --out results.json
@@ -55,6 +59,7 @@ LONG_COLS = 10
 STRING_ROWS = 1_000_000
 WIDE_ROWS = 10_000
 WIDE_COLS = 2_000
+REPETITIVE_ROWS = 1_000_000
 SMALL_ROWS = 100
 SMALL_SYMBOLS = 300
 APPENDS = 30
@@ -97,6 +102,37 @@ def wide_frame() -> pd.DataFrame:
         index=idx,
         columns=[f"w{i}" for i in range(WIDE_COLS)],
     )
+
+
+def repetitive_frame() -> pd.DataFrame:
+    """Low-cardinality, constant and mostly missing columns, as in tick or reference data."""
+    rng = np.random.default_rng(11)
+    n = REPETITIVE_ROWS
+    idx = pd.date_range("2000-01-01", periods=n, freq="s", name="ts")
+    tickers = np.array([f"SYM{i:03d}" for i in range(100)], dtype=object)
+    venues = np.array(["XNYS", "XNAS", "ARCX", "BATS"], dtype=object)
+    bid = rng.normal(size=n)
+    bid[rng.random(n) < 0.9] = np.nan
+    return pd.DataFrame(
+        {
+            "ticker": tickers[rng.integers(0, 100, n)],
+            "side": np.array(["buy", "sell"], dtype=object)[rng.integers(0, 2, n)],
+            "venue": np.where(rng.random(n) < 0.8, None, venues[rng.integers(0, 4, n)]),
+            "currency": np.full(n, "USD", dtype=object),
+            "qty": rng.integers(1, 10, n) * 100,
+            "price": np.round(100 + np.cumsum(rng.normal(size=n)) * 0.01, 2),
+            "bid": bid,
+        },
+        index=idx,
+    )
+
+
+STORAGE_DATASETS = {
+    "numeric 5Mx10": long_frame,
+    "strings 1M": string_frame,
+    "wide 10kx2000": wide_frame,
+    "repetitive 1M": repetitive_frame,
+}
 
 
 def small_frame(seed: int) -> pd.DataFrame:
@@ -431,12 +467,6 @@ def run_suite(engine: str, workdir: Path) -> dict:
         lib.delete(f"w{i}")
     lib.write("long", df)
 
-    size_lib = open_library(engine, workdir / "size")
-    size_lib.write("long", df)
-    if engine == "duckdb":
-        size_lib.checkpoint()  # move the data out of the write-ahead log into the database file
-    results["disk numeric 5Mx10 (MB)"] = {"value": disk_bytes(workdir / "size") / 1e6}
-
     # Everything the later steps need from the source frame, so it can be freed before the
     # reads (identical for every engine; keeps memory pressure off the timed reads).
     mid = df.index[LONG_ROWS // 2]
@@ -575,6 +605,34 @@ def run_suite(engine: str, workdir: Path) -> dict:
     return results
 
 
+# --------------------------------------------------------------------------- storage
+
+
+def storage(workdir: Path, engines: list[str]) -> dict[str, dict[str, float]]:
+    """On-disk MB of each dataset per engine, plus ``parquet`` (pandas ``to_parquet``)."""
+    sizes: dict[str, dict[str, float]] = {e: {} for e in [*engines, "parquet"]}
+    for name, make in STORAGE_DATASETS.items():
+        df = make()
+        for engine in sizes:
+            path = workdir / engine
+            if engine == "parquet":
+                path.mkdir()
+                df.to_parquet(path / "data.parquet")
+            else:
+                lib = open_library(engine, path)
+                lib.write("data", df)
+                if engine == "duckdb":
+                    lib.checkpoint()  # move the data out of the write-ahead log into the file
+                del lib
+                gc.collect()
+            sizes[engine][name] = disk_bytes(path) / 1e6
+            print(f"storage {name}: {engine} {sizes[engine][name]:.1f} MB", file=sys.stderr)
+            shutil.rmtree(path)
+        del df
+        gc.collect()
+    return sizes
+
+
 # --------------------------------------------------------------------------- verify
 
 
@@ -652,6 +710,9 @@ def child(engine: str, out: Path, engines: list[str]) -> None:
         if engine == "verify":
             verify(workdir, engines)
             return
+        if engine == "storage":
+            out.write_text(json.dumps(storage(workdir, engines)))
+            return
         results = run_suite(engine, workdir)
         out.write_text(json.dumps({"build": extension_identity(engine), "results": results}))
     finally:
@@ -708,7 +769,7 @@ def environment(engines: list[str]) -> dict:
 def main() -> None:
     """Parse arguments and run the rounds (or, with ``--child``, one engine)."""
     parser = argparse.ArgumentParser()
-    parser.add_argument("--child", choices=[*ENGINES, "verify"])
+    parser.add_argument("--child", choices=[*ENGINES, "verify", "storage"])
     parser.add_argument(
         "--engines",
         default="qdb,arcticdb",
@@ -736,23 +797,29 @@ def main() -> None:
 
     base = Path(tempfile.mkdtemp(prefix="qdb-bench-", dir=args.workdir))
     try:
-        if args.verify:
-            # In its own process, so the timed runs share the memory cap with nothing else.
+        # Each in its own process, so the timed runs share the memory cap with nothing else.
+        def run_child(kind: str) -> Path:
+            out = base / kind
             subprocess.run(
                 [
                     sys.executable,
                     __file__,
                     "--child",
-                    "verify",
+                    kind,
                     "--engines",
                     ",".join(engines),
                     "--out",
-                    str(base / "verify"),
+                    str(out),
                 ],
                 check=True,
             )
+            return out
+
+        if args.verify:
+            run_child("verify")
         if args.rounds == 0:
             return
+        sizes = json.loads(run_child("storage").read_text())
         rounds: dict[str, list[dict]] = {e: [] for e in engines}
         builds: dict[str, list[dict]] = {e: [] for e in engines}
         orders: list[list[str]] = []
@@ -794,13 +861,24 @@ def main() -> None:
                     "orders": orders,
                     "rounds": rounds,
                     "summary": summary,
+                    # On-disk MB by engine (and "parquet") and dataset.
+                    "storage": sizes,
                 },
                 indent=1,
             )
         )
         print_table(summary)
+        print_storage(sizes)
     finally:
         shutil.rmtree(base, ignore_errors=True)
+
+
+def print_storage(sizes: dict) -> None:
+    """Print the on-disk sizes as a plain-text table, MB."""
+    columns = list(sizes)
+    print(f"\n{'disk (MB)':40}" + "".join(f" {c:>12}" for c in columns))
+    for name in STORAGE_DATASETS:
+        print(f"{name:40}" + "".join(f" {sizes[c][name]:>12.1f}" for c in columns))
 
 
 def print_table(summary: dict) -> None:
