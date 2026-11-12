@@ -10,7 +10,9 @@ publish = false
 repository = "https://github.com/nvasilevv/qdb"
 
 [workspace.dependencies]
-qdb-storage = { path = "crates/qdb-storage" }
+# Features are chosen by qdb-core's own lmdb/s3/azure/gcp features, so defaults stay off here:
+# a member cannot turn them off with `default-features = false` when the workspace has them on.
+qdb-storage = { path = "crates/qdb-storage", default-features = false }
 qdb-core = { path = "crates/qdb-core" }
 
 ahash = { version = "0.8", default-features = false, features = ["std", "runtime-rng"] }
