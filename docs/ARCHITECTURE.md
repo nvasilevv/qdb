@@ -130,12 +130,12 @@ its own slot rather than stalling the read behind it. A streaming `scan` fetches
 `Library.scan` returns a Polars `LazyFrame` whose source is a Polars IO plugin
 (`python/qdb/_scan.py`). Polars optimizes and runs the query; the source receives the
 projected columns, the filter predicate and a row limit, and reads through the engine's
-`Scan` (see "Queries") in chunks of 4 row slices, one Arrow batch per slice. The source
-applies the predicate to every batch, and derives a `date_range` from comparisons of the
-index column with datetime literals (read from Polars' JSON form of the expression) so only
-overlapping row slices are fetched. That JSON form is not a stable Polars interface: if a
-Polars release changes it, index filters still give correct results but read every row
-slice, and the pushdown tests in `tests/test_scan.py` fail.
+`Scan` (see "Queries") in chunks of row slices (size under "Threading"), one Arrow batch per
+slice. The source applies the predicate to every batch, and derives a `date_range` from
+comparisons of the index column with datetime literals (read from Polars' JSON form of the
+expression) so only overlapping row slices are fetched. That JSON form is not a stable
+Polars interface: if a Polars release changes it, index filters still give correct results
+but read every row slice, and the pushdown tests in `tests/test_scan.py` fail.
 
 ## Memory
 

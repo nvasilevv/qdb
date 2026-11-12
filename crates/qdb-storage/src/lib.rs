@@ -23,7 +23,7 @@ pub use object::ObjectStorage;
 pub use uri::{ParsedUri, open, open_uri, parse_size};
 
 /// Reads kept in flight by default: enough to keep a local disk busy.
-pub const DEFAULT_READ_CONCURRENCY: usize = 16;
+pub(crate) const DEFAULT_READ_CONCURRENCY: usize = 16;
 
 /// How [`Storage::put`] treats an existing object at the same key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
