@@ -39,8 +39,8 @@ numerically. The latest version is the highest-numbered version key.
 - An IPC segment uses it as Arrow IPC body compression, unless its compressed size would not
   be at least 10% smaller than its raw size; then it is stored uncompressed. Each IPC batch
   records its own codec, so readers handle both.
-- With `lz4` or `zstd`, a segment is stored as Parquet instead (`LZ4_RAW` or `ZSTD` pages)
-  when that is at least 10% smaller than the IPC file. Parquet is tried when a column has at
+- With `lz4` or `zstd`, a segment is stored as Parquet instead (`LZ4_RAW` or `ZSTD` pages;
+  writers use zstd level 3, as for IPC) when that is at least 10% smaller than the IPC file. Parquet is tried when a column has at
   most a quarter as many distinct values as non-null values, or a quarter or more nulls:
   its dictionary, run-length and bit-packed encodings store such columns far below what
   byte-level compression of Arrow buffers reaches. With `none`, segments are always IPC.
