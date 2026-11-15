@@ -92,10 +92,6 @@ can never both create version *N*.
   committed first they fail with `ConcurrentModification` (nothing is lost; retry) and the
   objects they uploaded are removed.
 
-The version record is the commit point. Uploaded objects are removed only when no version
-record was written: if a later step fails (the symbol registry entry), the call reports the
-error but the version exists and keeps its data.
-
 ### Lost responses
 
 An object store can apply a write and lose the response. The client then either retries the

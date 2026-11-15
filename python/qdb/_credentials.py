@@ -6,7 +6,7 @@ the expiry in seconds since the Unix epoch.
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 Fetched = tuple[str, str, str | None, float | None]
@@ -30,9 +30,13 @@ def _from_session(get_credentials: Callable[[], Any]) -> Fetched:
     provider = get_credentials()
     if provider is None:
         raise ValueError("the session found no AWS credentials")
-    # botocore renews refreshable credentials inside get_frozen_credentials(), from any
-    # thread. Read first, the expiry is never later than that of the credentials returned.
-    expiry = getattr(provider, "_expiry_time", None)
+    if hasattr(provider, "refresh_needed"):
+        # botocore renews refreshable credentials inside get_frozen_credentials(), from any
+        # thread. Read first, the expiry is never later than that of the credentials returned.
+        expiry = getattr(provider, "_expiry_time", None)
+    else:
+        # Static keys: asking again for every request would only return the same ones.
+        expiry = datetime.max.replace(tzinfo=UTC)
     frozen = provider.get_frozen_credentials()
     return (frozen.access_key, frozen.secret_key, frozen.token, _timestamp(expiry))
 

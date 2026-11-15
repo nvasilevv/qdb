@@ -61,7 +61,7 @@ static SECRET_PARAMS: LazyLock<Regex> = LazyLock::new(|| {
 
 /// AWS access key ids: `AKIA` (long-lived) and `ASIA` (temporary) followed by 16 characters.
 static ACCESS_KEY_IDS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?:AKIA|ASIA)[A-Z0-9]{16}").expect("valid pattern"));
+    LazyLock::new(|| Regex::new(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b").expect("valid pattern"));
 
 /// Replace the AWS credentials in an error message with `***`.
 pub(crate) fn redact(message: &str) -> String {
@@ -180,6 +180,7 @@ mod tests {
             "Object at location lib/data/sym/0af3 not found: No such file or directory",
             "Generic S3 error: connection refused (signature of the failure: timeout)",
             "<Error><Code>NoSuchBucket</Code><BucketName>b</BucketName></Error>",
+            "Object at location lib/data/ASIAPACIFICEQUITYINDEX/0af3 not found",
         ] {
             assert_eq!(redact(message), message);
         }

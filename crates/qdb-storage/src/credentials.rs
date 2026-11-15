@@ -9,7 +9,6 @@ use async_trait::async_trait;
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// One set of S3 credentials, as handed over by an [`S3CredentialSource`].
-#[derive(Clone, PartialEq, Eq)]
 pub struct S3Credentials {
     pub access_key_id: String,
     pub secret_access_key: String,
@@ -17,17 +16,6 @@ pub struct S3Credentials {
     /// When the credentials stop working. `None` when the source does not know: it is then
     /// asked again before every request.
     pub expires_at: Option<SystemTime>,
-}
-
-impl fmt::Debug for S3Credentials {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("S3Credentials")
-            .field("access_key_id", &"***")
-            .field("secret_access_key", &"***")
-            .field("session_token", &self.session_token.as_ref().map(|_| "***"))
-            .field("expires_at", &self.expires_at)
-            .finish()
-    }
 }
 
 /// Supplies S3 credentials on demand, for example from the AWS SDK of the host language.

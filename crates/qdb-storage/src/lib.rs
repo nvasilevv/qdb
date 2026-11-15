@@ -35,11 +35,6 @@ pub enum PutMode {
     /// Replace any existing object.
     Overwrite,
     /// Fail with [`StorageError::AlreadyExists`] if the key exists.
-    ///
-    /// On object stores this can fail for a write that did create the object: when the
-    /// response to the first attempt is lost, a retry of the request finds the object in
-    /// place. Writers whose payload is unique to them should use
-    /// [`PutMode::CreateIdempotent`], which recognises that case.
     CreateNew,
     /// Like [`PutMode::CreateNew`], but succeed if the key already holds exactly these bytes.
     ///

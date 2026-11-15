@@ -1,6 +1,5 @@
 //! S3 credentials supplied by Python (`qdb.Arctic(uri, credentials=...)`).
 
-use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -14,6 +13,7 @@ type Fetched = (String, String, Option<String>, Option<f64>);
 
 /// A Python callable as an S3 credential source. The storage keeps what it returns and
 /// calls it again shortly before the expiry (see `S3CredentialSource`).
+#[derive(Debug)]
 struct PythonCredentials {
     fetch: Arc<Py<PyAny>>,
 }
@@ -22,12 +22,6 @@ pub(crate) fn source(fetch: Py<PyAny>) -> Arc<dyn S3CredentialSource> {
     Arc::new(PythonCredentials {
         fetch: Arc::new(fetch),
     })
-}
-
-impl fmt::Debug for PythonCredentials {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("PythonCredentials")
-    }
 }
 
 #[async_trait]

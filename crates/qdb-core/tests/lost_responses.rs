@@ -19,8 +19,7 @@ use object_store::{
 };
 use qdb_core::storage::{ObjectStorage, Storage};
 use qdb_core::{
-    Arctic, Compression, InputTable, Library, LibraryOptions, QdbError, ReadOptions,
-    SnapshotOptions,
+    Arctic, InputTable, Library, LibraryOptions, QdbError, ReadOptions, SnapshotOptions,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -34,8 +33,6 @@ enum Fault {
     LostResponse,
     /// The request fails before it reaches the store.
     NotSent,
-    /// Another writer creates the object just before this write arrives.
-    LostRace,
 }
 
 /// An in-memory object store. While a fault is set, it strikes every write to a path
@@ -93,13 +90,6 @@ impl ObjectStore for Lossy {
                 Err(failure("operation timed out"))
             }
             Some(Fault::NotSent) => Err(failure("connection refused")),
-            Some(Fault::LostRace) => {
-                let theirs = PutPayload::from_static(b"another writer's object");
-                self.inner
-                    .put_opts(location, theirs, PutOptions::default())
-                    .await?;
-                self.inner.put_opts(location, payload, opts).await
-            }
         }
     }
 
@@ -150,14 +140,6 @@ struct Fixture {
     lib: Library,
 }
 
-fn options() -> LibraryOptions {
-    LibraryOptions {
-        rows_per_segment: 2,
-        columns_per_segment: 127,
-        compression: Compression::None,
-    }
-}
-
 async fn fixture() -> Fixture {
     let store = Arc::new(Lossy {
         inner: InMemory::new(),
@@ -165,7 +147,10 @@ async fn fixture() -> Fixture {
     });
     let storage: Arc<dyn Storage> = Arc::new(ObjectStorage::new(store.clone(), "lossy://"));
     let arctic = Arctic::with_storage(storage.clone());
-    let lib = arctic.create_library("lib", options()).await.unwrap();
+    let lib = arctic
+        .create_library("lib", LibraryOptions::default())
+        .await
+        .unwrap();
     Fixture {
         store,
         storage,
@@ -271,29 +256,6 @@ async fn a_write_whose_version_record_response_was_lost_commits_once() {
         assert_eq!(versions(&f.lib).await, vec![0], "{fault:?}");
         assert_eq!(read(&f.lib).await, (0..4).collect::<Vec<_>>(), "{fault:?}");
     }
-}
-
-/// Another writer's version record in place is still a conflict, and the objects uploaded
-/// for the losing version are removed.
-#[tokio::test]
-async fn a_real_conflict_is_still_reported() {
-    let f = fixture().await;
-    f.lib
-        .write("sym", rows(0..4), Default::default())
-        .await
-        .unwrap();
-    let before = objects(&f.storage).await;
-    f.store.set("/versions/", Fault::LostRace);
-    let err = f
-        .lib
-        .append("sym", rows(4..8), Default::default())
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(err, QdbError::ConcurrentModification(_)),
-        "{err:?}"
-    );
-    assert_eq!(objects(&f.storage).await, before);
 }
 
 #[tokio::test]

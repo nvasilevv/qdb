@@ -39,10 +39,6 @@ class Arctic:
     ``session_token`` may be ``None`` and ``expiry`` is a timezone-aware ``datetime`` or
     ``None``. The result is kept and the source is asked again five minutes before the
     expiry (before every request when the expiry is ``None``), from an engine thread.
-
-    Without ``credentials``, temporary keys in ``AWS_ACCESS_KEY_ID`` /
-    ``AWS_SECRET_ACCESS_KEY`` / ``AWS_SESSION_TOKEN`` are read once and never renewed:
-    requests fail with ``ExpiredToken`` once the session token expires.
     """
 
     def __init__(

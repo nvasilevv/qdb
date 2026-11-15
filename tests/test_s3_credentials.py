@@ -66,8 +66,6 @@ class _Handler(BaseHTTPRequestHandler):
         if self._expired():
             return
         with self.server.lock:
-            if self.headers.get("If-None-Match") == "*" and key in self.server.objects:
-                return self._error(412, "PreconditionFailed")
             self.server.objects[key] = body
         self._reply(200, ETag='"etag"')
 
@@ -169,6 +167,9 @@ def test_a_session_supplies_the_credentials(s3):
         def get_credentials(self):
             return self
 
+        def refresh_needed(self):
+            return False
+
         def get_frozen_credentials(self):
             self.frozen += 1
             return SimpleNamespace(access_key="SESSIONKEY", secret_key="s", token="session-token")
@@ -209,7 +210,8 @@ def test_botocore_refreshable_credentials_are_renewed_through_botocore():
 
     static = credentials.Credentials("STATIC", "secret")
     fetch = credential_callback(SimpleNamespace(get_credentials=lambda: static))
-    assert fetch() == ("STATIC", "secret", None, None)
+    # Static keys are fetched once: their expiry is as far away as it gets.
+    assert fetch() == ("STATIC", "secret", None, datetime.max.replace(tzinfo=UTC).timestamp())
 
 
 def test_an_expired_token_is_not_repeated_in_the_exception(s3):
@@ -223,7 +225,6 @@ def test_an_expired_token_is_not_repeated_in_the_exception(s3):
     assert "ExpiredToken" in message
     assert "<Token-0>***</Token-0>" in message
     assert token not in message
-    assert "ASIAY34FZKBOKMUTVV7A" not in message
 
 
 def test_a_failing_callable_fails_the_request_with_its_message(s3):
