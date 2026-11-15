@@ -142,13 +142,14 @@ pub fn open_uri(uri: &ParsedUri) -> Result<Arc<dyn Storage>> {
         "mem" | "memory" => Ok(Arc::new(MemoryStorage::new())),
         "file" => {
             let path = uri.local_path()?;
+            let read_memory = read_memory(uri)?;
             std::fs::create_dir_all(&path).map_err(StorageError::backend)?;
             let store = LocalFileSystem::new_with_prefix(&path)
                 .map_err(StorageError::backend)?
                 .with_automatic_cleanup(true);
             let mut storage =
                 ObjectStorage::new(Arc::new(store), format!("file://{}", path.display()));
-            if let Some(bytes) = read_memory(uri)? {
+            if let Some(bytes) = read_memory {
                 storage = storage.with_read_memory(bytes);
             }
             Ok(Arc::new(storage))
