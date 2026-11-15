@@ -100,6 +100,8 @@ through that `Arctic` may hold beyond their results. Segment downloads in flight
 it, so large segments wait for room instead of all arriving at once. Streaming reads (`scan` and
 `QueryBuilder` queries) hold two chunks of decoded row slices, each sized to a quarter of it.
 Lower it on small machines, e.g. `s3://bucket/prefix?region=us-east-1&read_memory=512MB`.
+On object stores, a read of a few columns of a large segment (1 MB or more) fetches only the
+byte ranges of those columns.
 
 Cloud credentials may also come from each provider's standard environment variables. For R2,
 create an R2 API token in the Cloudflare dashboard and either pass its access key in the URI or

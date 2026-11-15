@@ -54,6 +54,42 @@ impl Storage for ObjectStorage {
         }
     }
 
+    async fn get_ranges(
+        &self,
+        key: &str,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Option<Vec<Bytes>>> {
+        // Empty ranges are answered here: an HTTP range header cannot express one.
+        let wanted: Vec<std::ops::Range<u64>> =
+            ranges.iter().filter(|r| r.end > r.start).cloned().collect();
+        let fetched = if wanted.is_empty() {
+            Vec::new()
+        } else {
+            match self.store.get_ranges(&path(key)?, &wanted).await {
+                Ok(values) => values,
+                Err(object_store::Error::NotFound { .. }) => return Ok(None),
+                Err(e) => return Err(StorageError::backend(e)),
+            }
+        };
+        let mut fetched = fetched.into_iter();
+        Ok(Some(
+            ranges
+                .iter()
+                .map(|r| {
+                    if r.end > r.start {
+                        fetched.next().unwrap_or_default()
+                    } else {
+                        Bytes::new()
+                    }
+                })
+                .collect(),
+        ))
+    }
+
+    fn prefers_range_reads(&self) -> bool {
+        true
+    }
+
     async fn put(&self, key: &str, value: Bytes, mode: PutMode) -> Result<()> {
         let location = path(key)?;
         let opts = PutOptions {

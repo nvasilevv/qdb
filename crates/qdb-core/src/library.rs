@@ -15,6 +15,7 @@ use crate::model::{
     SegmentEncoding, SegmentEntry, SnapshotRecord, VersionRecord, WINDOWED_INDEX_FORMAT_VERSION,
     check_format, from_json, to_json,
 };
+use crate::partial;
 
 const IO_CONCURRENCY: usize = 16;
 const MAX_COMMIT_ATTEMPTS: usize = 32;
@@ -29,6 +30,11 @@ const SCAN_CHUNK: usize = 4;
 /// IPC segments smaller than this are decoded on the calling task rather than the blocking
 /// pool.
 const INLINE_DECODE_BYTES: usize = 256 << 10;
+/// On stores that prefer range reads, IPC segments at least this large are read as byte
+/// ranges of the columns needed (two round trips: the head, then the columns) rather than
+/// whole, when those columns are at most [`RANGE_READ_MAX_SHARE`] of the segment.
+const RANGE_READ_MIN_BYTES: u64 = 1 << 20;
+const RANGE_READ_MAX_SHARE: f64 = 0.5;
 
 /// Which version of a symbol to read.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -438,13 +444,57 @@ struct FileJob {
     key: String,
     cols: Vec<usize>,
     uses: Vec<FileUse>,
-    /// Bytes the fetch will hold: the file's size, or an estimate for index objects written
-    /// before sizes were recorded.
+    /// Bytes the fetch will hold: the file's size (or, for range reads, the share of it the
+    /// columns take), or an estimate for index objects written before sizes were recorded.
     estimate: usize,
+    /// Read only the byte ranges of `cols` from this file of the given size.
+    ranged: Option<u64>,
+}
+
+/// What was fetched for a [`FileJob`].
+enum Payload {
+    /// The whole file, or `None` if it is missing.
+    Whole(Option<bytes::Bytes>),
+    /// The layout of an IPC file and the byte ranges of the columns needed.
+    Ranges(partial::Layout, Vec<bytes::Bytes>),
 }
 
 /// A fetched file, with the read memory it reserved (released once it is decoded).
-type FetchedFile = (FileJob, Option<bytes::Bytes>, Option<ReadReservation>);
+type FetchedFile = (FileJob, Payload, Option<ReadReservation>);
+
+/// Fetch columns `cols` of the IPC segment `key` (of `size` bytes) as byte ranges: its head,
+/// then the columns' spans. Segments this cannot read from ranges are fetched whole.
+async fn fetch_ranges(
+    storage: &dyn Storage,
+    key: &str,
+    cols: &[usize],
+    size: u64,
+) -> Result<Payload> {
+    let mut want = partial::HEAD_BYTES.min(size);
+    loop {
+        let head_range = 0..want;
+        let Some(head) = storage
+            .get_ranges(key, std::slice::from_ref(&head_range))
+            .await?
+        else {
+            return Ok(Payload::Whole(None));
+        };
+        match partial::parse_head(key, &head[0])? {
+            partial::Head::Layout(layout) => {
+                let spans = layout.spans(key, cols)?;
+                let pieces = storage
+                    .get_ranges(key, &spans)
+                    .await?
+                    .ok_or_else(|| QdbError::corrupt(key, "segment is missing"))?;
+                return Ok(Payload::Ranges(layout, pieces));
+            }
+            partial::Head::NeedMore(n) if want < size => want = n.min(size),
+            partial::Head::NeedMore(_) | partial::Head::Unsupported => {
+                return Ok(Payload::Whole(storage.get(key).await?));
+            }
+        }
+    }
+}
 
 /// Bytes assumed per value of a variable-width column when nothing better is known.
 const ASSUMED_VALUE_BYTES: usize = 32;
@@ -494,15 +544,28 @@ async fn decode_file(
     item: Result<FetchedFile>,
     views: Views,
 ) -> Result<(Vec<Decoded>, Option<std::ops::Range<usize>>)> {
-    let (job, bytes, reservation) = item?;
+    let (job, payload, reservation) = item?;
     let FileJob {
         key, cols, uses, ..
     } = job;
-    let bytes = bytes.ok_or_else(|| QdbError::corrupt(&key, "segment is missing"))?;
     // A few bytes of Parquet can decode to megabytes, so Parquet never decodes inline.
-    let small = !codec::is_parquet(&bytes) && bytes.len() < INLINE_DECODE_BYTES;
+    let small = match &payload {
+        Payload::Whole(Some(bytes)) => {
+            !codec::is_parquet(bytes) && bytes.len() < INLINE_DECODE_BYTES
+        }
+        Payload::Whole(None) => true,
+        Payload::Ranges(_, pieces) => {
+            pieces.iter().map(bytes::Bytes::len).sum::<usize>() < INLINE_DECODE_BYTES
+        }
+    };
     let decode = move || -> Result<(Vec<Decoded>, Option<std::ops::Range<usize>>)> {
-        let (batch, input) = codec::decode_view(&key, bytes, Some(cols.clone()))?;
+        let (batch, input) = match payload {
+            Payload::Whole(bytes) => {
+                let bytes = bytes.ok_or_else(|| QdbError::corrupt(&key, "segment is missing"))?;
+                codec::decode_view(&key, bytes, Some(cols.clone()))?
+            }
+            Payload::Ranges(layout, pieces) => layout.decode(&key, &cols, pieces)?,
+        };
         let mut parts = uses
             .into_iter()
             .map(|(slice, group, window)| {
@@ -1364,10 +1427,13 @@ impl Library {
             }
         };
         let mut per_group: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        // Schema positions read from each group, for estimating their share of its files.
+        let mut group_fields: HashMap<usize, Vec<usize>> = HashMap::new();
         for &f in fields {
             let (g, col) = locate(f)
                 .ok_or_else(|| QdbError::corrupt("index", "column missing from layout"))?;
             per_group.entry(g).or_default().push(col);
+            group_fields.entry(g).or_default().push(f);
         }
         for cols in per_group.values_mut() {
             cols.sort_unstable();
@@ -1376,14 +1442,36 @@ impl Library {
 
         // Estimated bytes per row of each group's whole file, for fetches of index objects
         // that do not record file sizes.
-        let file_row_width: HashMap<usize, usize> = per_group
+        let group_files: HashMap<usize, Vec<usize>> = per_group
             .keys()
             .map(|&g| {
                 let stored = index.column_groups.get(g).into_iter().flatten().copied();
-                let fields = has_index.then_some(0).into_iter().chain(stored);
-                (g, row_width(schema, fields))
+                (
+                    g,
+                    has_index.then_some(0).into_iter().chain(stored).collect(),
+                )
             })
             .collect();
+        let file_row_width: HashMap<usize, usize> = group_files
+            .iter()
+            .map(|(&g, fields)| (g, row_width(schema, fields.iter().copied())))
+            .collect();
+        // Groups whose files can be read as byte ranges of the columns needed, with the share
+        // of each file those columns are estimated to take.
+        let pinned = self.storage.values_pin_storage();
+        let range_share: HashMap<usize, f64> = if pinned || !self.storage.prefers_range_reads() {
+            HashMap::new()
+        } else {
+            group_files
+                .iter()
+                .filter(|(_, fs)| fs.iter().all(|&f| partial::laid_out(&schema.fields()[f])))
+                .map(|(&g, _)| {
+                    let read = row_width(schema, group_fields[&g].iter().copied());
+                    (g, read as f64 / file_row_width[&g] as f64)
+                })
+                .filter(|(_, share)| *share <= RANGE_READ_MAX_SHARE)
+                .collect()
+        };
         let mut files: Vec<FileJob> = Vec::new();
         let mut by_file: HashMap<(String, Vec<usize>), usize> = HashMap::new();
         for (i, slice) in slices.iter().enumerate() {
@@ -1397,15 +1485,26 @@ impl Library {
                     .entry((segment.key.clone(), cols.clone()))
                     .or_insert_with(|| {
                         let file_rows = segment.offset.unwrap_or(0) as usize + rows;
-                        let estimate = segment.size.map_or_else(
-                            || file_rows.saturating_mul(file_row_width[&g]),
-                            |size| size as usize,
-                        );
+                        let share = range_share.get(&g).copied();
+                        let ranged = segment.size.filter(|&size| {
+                            share.is_some()
+                                && segment.encoding == SegmentEncoding::Ipc
+                                && size >= RANGE_READ_MIN_BYTES
+                        });
+                        let estimate = match (ranged, segment.size) {
+                            (Some(size), _) => {
+                                (size as f64 * share.unwrap_or(1.0)) as usize
+                                    + partial::HEAD_BYTES as usize
+                            }
+                            (None, Some(size)) => size as usize,
+                            (None, None) => file_rows.saturating_mul(file_row_width[&g]),
+                        };
                         files.push(FileJob {
                             key: segment.key.clone(),
                             cols: cols.clone(),
                             uses: Vec::new(),
                             estimate,
+                            ranged,
                         });
                         files.len() - 1
                     });
@@ -1418,7 +1517,6 @@ impl Library {
         // Fetches and decodes complete in any order (results are keyed by slice and group),
         // so a slow request holds only its own slot: an ordered pipeline would stall every
         // other slot behind it once they finished.
-        let pinned = self.storage.values_pin_storage();
         let view_mode = match (pinned, views) {
             (true, false) => Views::Copy,
             (true, true) => Views::Keep,
@@ -1458,12 +1556,21 @@ impl Library {
                     Some(b) => Some(b.reserve(batch.iter().map(|j| j.estimate).sum()).await),
                     None => None,
                 };
-                let keys: Vec<String> = batch.iter().map(|j| j.key.clone()).collect();
-                let values = storage.get_many(&keys).await?;
+                let payloads = match batch.as_slice() {
+                    [job] if job.ranged.is_some() => {
+                        let size = job.ranged.unwrap_or_default();
+                        vec![fetch_ranges(storage.as_ref(), &job.key, &job.cols, size).await?]
+                    }
+                    _ => {
+                        let keys: Vec<String> = batch.iter().map(|j| j.key.clone()).collect();
+                        let values = storage.get_many(&keys).await?;
+                        values.into_iter().map(Payload::Whole).collect()
+                    }
+                };
                 let files: Vec<FetchedFile> = batch
                     .into_iter()
-                    .zip(values)
-                    .map(|(job, value)| (job, value, reservation.take()))
+                    .zip(payloads)
+                    .map(|(job, payload)| (job, payload, reservation.take()))
                     .collect();
                 Ok::<_, QdbError>(futures::stream::iter(
                     files.into_iter().map(Ok::<_, QdbError>),

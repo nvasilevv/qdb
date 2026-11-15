@@ -124,6 +124,17 @@ chunks fetched so far), up to `max(4, read_concurrency / 4)` slices for `scan` a
 queries. LMDB and in-memory stores have no budget (their values are not fresh memory); their
 streaming reads size chunks from the default.
 
+On object stores (`Storage::prefers_range_reads`), a read of a few columns of a large Arrow IPC
+segment fetches byte ranges instead of the whole object (`src/partial.rs`): first the head of
+the file (magic, schema and record batch metadata, 64 KB), then the span of each column it needs
+(object_store merges nearby spans into one request). The spans are packed into a compact body
+and a copy of the batch metadata is patched to point at them, so Arrow decodes them as usual and
+skips the columns left out. This applies to IPC segments of at least 1 MB whose index entry
+records their size, when the columns needed are estimated at no more than half of the segment
+and every column of the segment has a type laid out in fixed buffers (not dictionaries or view
+types). It costs a second round trip per segment, so small segments and reads of most columns
+fetch whole objects. Parquet segments are always fetched whole.
+
 - **LMDB reads run inline on the async worker.** They are zero-copy lookups in the memory
   map (no data is copied), and a hop to the blocking pool cost more than the lookup itself:
   running them inline halved per-call operations such as `read_metadata` and `list_symbols`.

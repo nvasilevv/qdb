@@ -11,6 +11,7 @@ mod frame;
 mod keys;
 mod library;
 mod model;
+mod partial;
 mod query;
 
 pub use arctic::Arctic;
