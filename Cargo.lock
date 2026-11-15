@@ -1728,6 +1728,7 @@ dependencies = [
  "bytes",
  "futures",
  "lz4_flex",
+ "object_store",
  "parquet",
  "qdb-storage",
  "regex",
