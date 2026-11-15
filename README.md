@@ -93,8 +93,13 @@ Storage URIs:
 | `gs://bucket[/prefix]` | Google Cloud Storage |
 
 Cloud URIs also accept `read_concurrency=N`: how many segment fetches a read keeps in flight
-(default 64). Raise it when reading from far away, where each request is a slow round trip; a
-streaming scan holds about `read_concurrency / 2` row slices in memory.
+(default 64). Raise it when reading from far away, where each request is a slow round trip.
+
+Cloud and `file://` URIs also accept `read_memory=SIZE` (default `1GB`): how much memory reads
+through that `Arctic` may hold beyond their results. Segment downloads in flight share half of
+it, so large segments wait for room instead of all arriving at once. Streaming reads (`scan` and
+`QueryBuilder` queries) hold two chunks of decoded row slices, each sized to a quarter of it.
+Lower it on small machines, e.g. `s3://bucket/prefix?region=us-east-1&read_memory=512MB`.
 
 Cloud credentials may also come from each provider's standard environment variables. For R2,
 create an R2 API token in the Cloudflare dashboard and either pass its access key in the URI or

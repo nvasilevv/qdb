@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use arrow_array::{RecordBatch, RecordBatchOptions};
-use arrow_schema::{FieldRef, Schema, SchemaRef};
+use arrow_schema::{DataType, FieldRef, Schema, SchemaRef};
 use futures::{StreamExt, TryStreamExt};
-use qdb_storage::{PutMode, Storage, StorageError};
+use qdb_storage::{PutMode, ReadReservation, Storage, StorageError};
 
 use crate::codec;
 use crate::error::{QdbError, Result};
@@ -298,11 +298,20 @@ pub(crate) struct Fetched {
 /// A streaming read from [`Library::scan`]: the selected row slices in order, fetched a
 /// chunk of slices at a time while the next chunk is prefetched. Dropping it aborts the
 /// prefetch; batches are always owned (no LMDB pinning).
+///
+/// A chunk holds as many slices as fit a quarter of the store's read memory budget once
+/// decoded, up to a maximum: the scan holds two chunks (the one being consumed and the one
+/// being fetched), and downloads in flight take the other half of the budget. Decoded sizes are
+/// estimated from the schema until the first chunk arrives, then measured.
 pub struct Scan {
     library: Library,
     plan: Arc<ReadPlan>,
-    /// Row slices per fetch.
-    chunk: usize,
+    /// Most row slices per fetch.
+    max_chunk: usize,
+    /// Decoded bytes one chunk may hold.
+    chunk_bytes: usize,
+    /// Decoded bytes per row, estimated and then measured.
+    row_bytes: f64,
     /// Next slice to fetch.
     next: usize,
     pending: Option<tokio::task::JoinHandle<Result<Fetched>>>,
@@ -310,15 +319,60 @@ pub struct Scan {
     ready: VecDeque<RecordBatch>,
 }
 
+/// Share of the read memory budget one scan chunk may hold (see [`Scan`]).
+const CHUNK_SHARE: usize = 4;
+
+/// Bytes of the rows `batches` hold (excluding unused parts of shared buffers).
+fn decoded_bytes(batches: &[RecordBatch]) -> usize {
+    batches
+        .iter()
+        .flat_map(|b| b.columns())
+        .map(|c| c.to_data().get_slice_memory_size().unwrap_or(0))
+        .sum()
+}
+
 impl Scan {
-    pub(crate) fn new(library: Library, plan: ReadPlan, chunk: usize) -> Self {
+    pub(crate) fn new(library: Library, plan: ReadPlan, max_chunk: usize) -> Self {
+        let memory = library
+            .storage
+            .read_budget()
+            .map_or(qdb_storage::DEFAULT_READ_MEMORY, |b| b.bytes());
+        let row_bytes = row_width(&plan.stored, plan.fields.iter().copied()) as f64;
         Scan {
             library,
             plan: Arc::new(plan),
-            chunk: chunk.max(1),
+            max_chunk: max_chunk.max(1),
+            chunk_bytes: memory / CHUNK_SHARE,
+            row_bytes,
             next: 0,
             pending: None,
             ready: VecDeque::new(),
+        }
+    }
+
+    /// End of the chunk starting at `self.next`: at least one slice, then as many as fit
+    /// `chunk_bytes`, up to `max_chunk`.
+    fn chunk_end(&self) -> usize {
+        let total = self.plan.slices.len();
+        let mut end = self.next;
+        let mut bytes = 0.0;
+        while end < total && end - self.next < self.max_chunk {
+            let s = &self.plan.slice(end)[0];
+            let add = (s.row_end - s.row_start) as f64 * self.row_bytes;
+            if end > self.next && bytes + add > self.chunk_bytes as f64 {
+                break;
+            }
+            bytes += add;
+            end += 1;
+        }
+        end
+    }
+
+    /// Measure the decoded size of a fetched chunk, for sizing the next ones.
+    fn observe(&mut self, batches: &[RecordBatch]) {
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        if rows > 0 {
+            self.row_bytes = (decoded_bytes(batches) as f64 / rows as f64).max(1.0);
         }
     }
 
@@ -332,7 +386,7 @@ impl Scan {
     }
 
     fn prefetch(&mut self) -> Option<tokio::task::JoinHandle<Result<Fetched>>> {
-        let end = (self.next + self.chunk).min(self.plan.slices.len());
+        let end = self.chunk_end();
         if self.next == end {
             return None;
         }
@@ -350,7 +404,9 @@ impl Scan {
             return Ok(None);
         };
         self.pending = self.prefetch();
-        Ok(Some(task.await.map_err(join_error)??))
+        let fetched = task.await.map_err(join_error)??;
+        self.observe(&fetched.batches);
+        Ok(Some(fetched))
     }
 
     /// The next non-empty batch, or `None` once the scan is exhausted. Must be called
@@ -382,6 +438,38 @@ struct FileJob {
     key: String,
     cols: Vec<usize>,
     uses: Vec<FileUse>,
+    /// Bytes the fetch will hold: the file's size, or an estimate for index objects written
+    /// before sizes were recorded.
+    estimate: usize,
+}
+
+/// A fetched file, with the read memory it reserved (released once it is decoded).
+type FetchedFile = (FileJob, Option<bytes::Bytes>, Option<ReadReservation>);
+
+/// Bytes assumed per value of a variable-width column when nothing better is known.
+const ASSUMED_VALUE_BYTES: usize = 32;
+
+/// Estimated bytes per value of a column of type `dt` once decoded.
+fn value_width(dt: &DataType) -> usize {
+    match dt {
+        DataType::Null => 0,
+        DataType::Boolean => 1,
+        DataType::Utf8 | DataType::Binary => 4 + ASSUMED_VALUE_BYTES,
+        DataType::LargeUtf8 | DataType::LargeBinary => 8 + ASSUMED_VALUE_BYTES,
+        DataType::Utf8View | DataType::BinaryView => 16 + ASSUMED_VALUE_BYTES,
+        DataType::FixedSizeBinary(n) => usize::try_from(*n).unwrap_or(0),
+        DataType::Dictionary(key, _) => value_width(key),
+        dt => dt.primitive_width().unwrap_or(ASSUMED_VALUE_BYTES),
+    }
+}
+
+/// Estimated bytes per row of the schema positions `fields` once decoded.
+fn row_width(schema: &Schema, fields: impl IntoIterator<Item = usize>) -> usize {
+    fields
+        .into_iter()
+        .map(|f| value_width(schema.fields()[f].data_type()))
+        .sum::<usize>()
+        .max(1)
 }
 
 /// `(slice, group, window)`: one row slice's use of a file.
@@ -389,33 +477,56 @@ type FileUse = (usize, usize, Option<(usize, usize)>);
 
 type Decoded = (usize, usize, Vec<usize>, RecordBatch);
 
-/// Decode one file for all its uses. With `copy`, views of the stored bytes are copied out;
-/// with `keep_range`, the bytes' address range is returned so the caller can do it later.
+/// How [`decode_file`] treats columns that view the fetched bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Views {
+    /// Copy them out: the bytes pin storage (an LMDB transaction).
+    Copy,
+    /// Keep them, and return the bytes' address range so the caller can copy later.
+    Keep,
+    /// Copy them out only when they use a small part of the bytes (a projection or a small
+    /// window), so the rest of the fetched object is freed rather than kept alive.
+    Trim,
+}
+
+/// Decode one file for all its uses, handling views of the fetched bytes as `views` says.
 async fn decode_file(
-    item: Result<(FileJob, Option<bytes::Bytes>)>,
-    copy: bool,
-    keep_range: bool,
+    item: Result<FetchedFile>,
+    views: Views,
 ) -> Result<(Vec<Decoded>, Option<std::ops::Range<usize>>)> {
-    let (job, bytes) = item?;
-    let FileJob { key, cols, uses } = job;
+    let (job, bytes, reservation) = item?;
+    let FileJob {
+        key, cols, uses, ..
+    } = job;
     let bytes = bytes.ok_or_else(|| QdbError::corrupt(&key, "segment is missing"))?;
     // A few bytes of Parquet can decode to megabytes, so Parquet never decodes inline.
     let small = !codec::is_parquet(&bytes) && bytes.len() < INLINE_DECODE_BYTES;
     let decode = move || -> Result<(Vec<Decoded>, Option<std::ops::Range<usize>>)> {
         let (batch, input) = codec::decode_view(&key, bytes, Some(cols.clone()))?;
-        let parts = uses
+        let mut parts = uses
             .into_iter()
             .map(|(slice, group, window)| {
                 let part = codec::apply_window(&key, &batch, window)?;
-                let part = if copy {
-                    codec::copy_aliased(part, &input)?
-                } else {
-                    part
-                };
                 Ok((slice, group, cols.clone(), part))
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok((parts, keep_range.then_some(input)))
+        drop(batch);
+        let copy = match views {
+            Views::Copy => true,
+            Views::Keep => false,
+            Views::Trim => {
+                let batches: Vec<RecordBatch> = parts.iter().map(|p| p.3.clone()).collect();
+                codec::copy_pays(&batches, &input)
+            }
+        };
+        if copy {
+            for part in &mut parts {
+                part.3 = codec::copy_aliased(part.3.clone(), &input)?;
+            }
+        }
+        // The fetched bytes are now freed, or kept as (part of) the decoded result.
+        drop(reservation);
+        Ok((parts, (views == Views::Keep).then_some(input)))
     };
     if small {
         decode()
@@ -440,6 +551,7 @@ fn windows(slice: &[SegmentEntry], from: usize, to: usize, ns: &[i64]) -> Vec<Se
             index_end: Some(ns[to - 1]),
             encoding: s.encoding,
             offset: Some(s.offset.unwrap_or(0) + from as u64),
+            size: s.size,
         })
         .collect()
 }
@@ -661,6 +773,7 @@ impl Library {
                     index_end,
                     offset: None,
                     encoding: SegmentEncoding::Ipc,
+                    size: None,
                 };
                 jobs.push((entry, batch));
             }
@@ -675,7 +788,11 @@ impl Library {
                 let storage = storage.clone();
                 tokio::spawn(async move {
                     let (bytes, encoding) = codec::encode_segment(&batch, compression)?;
-                    let entry = SegmentEntry { encoding, ..entry };
+                    let entry = SegmentEntry {
+                        encoding,
+                        size: Some(bytes.len() as u64),
+                        ..entry
+                    };
                     if batched {
                         return Ok::<_, QdbError>((entry, Some(bytes)));
                     }
@@ -1257,6 +1374,16 @@ impl Library {
             cols.dedup();
         }
 
+        // Estimated bytes per row of each group's whole file, for fetches of index objects
+        // that do not record file sizes.
+        let file_row_width: HashMap<usize, usize> = per_group
+            .keys()
+            .map(|&g| {
+                let stored = index.column_groups.get(g).into_iter().flatten().copied();
+                let fields = has_index.then_some(0).into_iter().chain(stored);
+                (g, row_width(schema, fields))
+            })
+            .collect();
         let mut files: Vec<FileJob> = Vec::new();
         let mut by_file: HashMap<(String, Vec<usize>), usize> = HashMap::new();
         for (i, slice) in slices.iter().enumerate() {
@@ -1269,10 +1396,16 @@ impl Library {
                 let at = *by_file
                     .entry((segment.key.clone(), cols.clone()))
                     .or_insert_with(|| {
+                        let file_rows = segment.offset.unwrap_or(0) as usize + rows;
+                        let estimate = segment.size.map_or_else(
+                            || file_rows.saturating_mul(file_row_width[&g]),
+                            |size| size as usize,
+                        );
                         files.push(FileJob {
                             key: segment.key.clone(),
                             cols: cols.clone(),
                             uses: Vec::new(),
+                            estimate,
                         });
                         files.len() - 1
                     });
@@ -1286,7 +1419,11 @@ impl Library {
         // so a slow request holds only its own slot: an ordered pipeline would stall every
         // other slot behind it once they finished.
         let pinned = self.storage.values_pin_storage();
-        let (copy, keep_range) = (pinned && !views, pinned && views);
+        let view_mode = match (pinned, views) {
+            (true, false) => Views::Copy,
+            (true, true) => Views::Keep,
+            (false, _) => Views::Trim,
+        };
         // View-mode results keep every fetched value pinned until the read returns. A second
         // transaction opened while one is held can wait behind a map resize, while that
         // resize waits for the held one, so view-mode reads fetch everything in a single
@@ -1306,13 +1443,30 @@ impl Library {
                 _ => batches.push(vec![file]),
             }
         }
+        // Fetched objects count against the store's read memory budget until decoded. Values
+        // that pin storage (LMDB) are views of a memory map, not fresh memory.
+        let budget = if pinned {
+            None
+        } else {
+            self.storage.read_budget().cloned()
+        };
         let fetches = batches.into_iter().map(|batch| {
             let storage = self.storage.clone();
+            let budget = budget.clone();
             async move {
+                let mut reservation = match &budget {
+                    Some(b) => Some(b.reserve(batch.iter().map(|j| j.estimate).sum()).await),
+                    None => None,
+                };
                 let keys: Vec<String> = batch.iter().map(|j| j.key.clone()).collect();
                 let values = storage.get_many(&keys).await?;
+                let files: Vec<FetchedFile> = batch
+                    .into_iter()
+                    .zip(values)
+                    .map(|(job, value)| (job, value, reservation.take()))
+                    .collect();
                 Ok::<_, QdbError>(futures::stream::iter(
-                    batch.into_iter().zip(values).map(Ok::<_, QdbError>),
+                    files.into_iter().map(Ok::<_, QdbError>),
                 ))
             }
         });
@@ -1320,9 +1474,7 @@ impl Library {
             futures::stream::iter(fetches)
                 .buffer_unordered(in_flight)
                 .try_flatten()
-                .map(move |item: Result<(FileJob, Option<bytes::Bytes>)>| {
-                    decode_file(item, copy, keep_range)
-                })
+                .map(move |item: Result<FetchedFile>| decode_file(item, view_mode))
                 .buffer_unordered(decode_concurrency)
                 .try_collect()
                 .await?;

@@ -3,6 +3,7 @@
 //! The engine only needs a flat key space with atomic single-object writes, an atomic
 //! "create if absent" write and prefix listing. Every backend implements [`Storage`].
 
+mod budget;
 mod error;
 #[cfg(feature = "lmdb")]
 mod lmdb;
@@ -15,6 +16,7 @@ use std::fmt::Debug;
 use async_trait::async_trait;
 use bytes::Bytes;
 
+pub use budget::{DEFAULT_READ_MEMORY, ReadBudget, ReadReservation};
 pub use error::{Result, StorageError};
 #[cfg(feature = "lmdb")]
 pub use lmdb::LmdbStorage;
@@ -76,6 +78,13 @@ pub trait Storage: Send + Sync + Debug {
     /// at least 1.
     fn read_concurrency(&self) -> usize {
         DEFAULT_READ_CONCURRENCY
+    }
+
+    /// The memory budget readers of this store share (see [`ReadBudget`]). Stores whose values
+    /// are not fetched into fresh memory (LMDB maps them, memory shares them) have none, and
+    /// streaming reads then size their chunks from [`DEFAULT_READ_MEMORY`].
+    fn read_budget(&self) -> Option<&ReadBudget> {
+        None
     }
 
     /// Write several objects, applied in order. Backends that can (LMDB, memory) apply the

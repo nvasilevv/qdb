@@ -88,6 +88,11 @@ numerically. The latest version is the highest-numbered version key.
   Absent means Arrow IPC. An index object with any Parquet segment has `format_version: 3`
   (it may also contain windows); older readers reject it. Readers identify the container by
   the file's magic bytes (`PAR1` / `ARROW1`).
+- `size` (optional, any format version): the size of the segment file in bytes. Readers use
+  it to budget memory for fetches and to decide whether to fetch only the byte ranges of the
+  columns a read needs. Writers record it on every new segment; windows carry the size of the
+  file they view. Absent in index objects written before it was added, which readers handle
+  by estimating. It does not change `format_version`: older readers ignore unknown fields.
 
 Variable-width types are widened in the schema: `utf8`/`utf8_view` as `large_utf8`, `binary`/
 `binary_view` as `large_binary`. Inside a segment such a column may be stored with 32-bit

@@ -21,6 +21,8 @@ class Arctic:
     * ``gs://bucket/prefix`` - Google Cloud Storage
 
     Cloud URIs also take ``read_concurrency=N``: segment fetches kept in flight (default 64).
+    Cloud and ``file://`` URIs take ``read_memory=SIZE`` (default ``1GB``): memory reads may
+    hold beyond their results (downloads in flight, and chunks of streaming reads).
 
     Cloud credentials can come from the URI or the provider's standard environment
     variables (``AWS_*``, ``AZURE_*``, ``GOOGLE_*``; for R2 ``R2_ACCOUNT_ID``,
