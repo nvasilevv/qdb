@@ -2,8 +2,16 @@
 //!
 //! The engine only needs a flat key space with atomic single-object writes, an atomic
 //! "create if absent" write and prefix listing. Every backend implements [`Storage`].
+//!
+//! Errors are text by the time they leave this crate ([`StorageError::Backend`]), with AWS
+//! credentials removed: object stores echo session tokens and key ids in their responses.
 
+#[cfg(feature = "s3")]
+mod aws;
+mod credentials;
 mod error;
+#[cfg(all(test, feature = "s3"))]
+mod http_stub;
 #[cfg(feature = "lmdb")]
 mod lmdb;
 mod memory;
@@ -15,12 +23,13 @@ use std::fmt::Debug;
 use async_trait::async_trait;
 use bytes::Bytes;
 
+pub use credentials::{BoxError, OpenOptions, S3CredentialSource, S3Credentials};
 pub use error::{Result, StorageError};
 #[cfg(feature = "lmdb")]
 pub use lmdb::LmdbStorage;
 pub use memory::MemoryStorage;
 pub use object::ObjectStorage;
-pub use uri::{ParsedUri, open, open_uri, parse_size};
+pub use uri::{ParsedUri, open, open_uri, open_with, parse_size};
 
 /// Reads kept in flight by default: enough to keep a local disk busy.
 pub(crate) const DEFAULT_READ_CONCURRENCY: usize = 16;
@@ -31,7 +40,30 @@ pub enum PutMode {
     /// Replace any existing object.
     Overwrite,
     /// Fail with [`StorageError::AlreadyExists`] if the key exists.
+    ///
+    /// On object stores this can fail for a write that did create the object: when the
+    /// response to the first attempt is lost, a retry of the request finds the object in
+    /// place. Writers whose payload is unique to them should use
+    /// [`PutMode::CreateIdempotent`], which recognises that case.
     CreateNew,
+    /// Like [`PutMode::CreateNew`], but succeed if the key already holds exactly these bytes.
+    ///
+    /// For payloads that no other writer can produce (they embed a random id or the like):
+    /// an identical object can then only be an earlier attempt of this same write, so
+    /// repeating the write is safe. Never use it for a payload two writers could both
+    /// produce, where it would hide a real conflict.
+    CreateIdempotent,
+}
+
+impl PutMode {
+    /// Whether a write of `value` in this mode must fail, given the object now at the key.
+    pub(crate) fn conflicts(self, existing: Option<&[u8]>, value: &[u8]) -> bool {
+        match (self, existing) {
+            (Self::Overwrite, _) | (_, None) => false,
+            (Self::CreateNew, Some(_)) => true,
+            (Self::CreateIdempotent, Some(existing)) => existing != value,
+        }
+    }
 }
 
 /// A flat, ordered key space.

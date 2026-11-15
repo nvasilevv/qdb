@@ -8,21 +8,27 @@ publish.workspace = true
 [features]
 default = ["lmdb", "s3", "azure", "gcp"]
 lmdb = ["dep:heed"]
-s3 = ["object_store/aws"]
+s3 = ["object_store/aws", "dep:chrono", "dep:http", "dep:serde", "dep:serde_json"]
 azure = ["object_store/azure"]
 gcp = ["object_store/gcp"]
 
 [dependencies]
 async-trait.workspace = true
 bytes.workspace = true
+chrono = { workspace = true, optional = true }
 futures.workspace = true
 heed = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
 object_store = { workspace = true, features = ["fs"] }
 percent-encoding.workspace = true
+regex.workspace = true
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs"] }
 url.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 tempfile.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "time"] }

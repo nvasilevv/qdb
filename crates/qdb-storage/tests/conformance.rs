@@ -128,6 +128,62 @@ async fn check_backend(storage: Arc<dyn Storage>) {
         .await
         .unwrap();
 
+    // CreateIdempotent creates like CreateNew, and may be repeated with the same bytes.
+    for _ in 0..2 {
+        storage
+            .put(
+                "idem/a",
+                Bytes::from_static(b"A"),
+                PutMode::CreateIdempotent,
+            )
+            .await
+            .unwrap();
+        storage
+            .put_many(vec![(
+                "idem/b".into(),
+                Bytes::from_static(b"B"),
+                PutMode::CreateIdempotent,
+            )])
+            .await
+            .unwrap();
+    }
+    let err = storage
+        .put(
+            "idem/a",
+            Bytes::from_static(b"A2"),
+            PutMode::CreateIdempotent,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StorageError::AlreadyExists(_)), "{err:?}");
+    let err = storage
+        .put_many(vec![(
+            "idem/b".into(),
+            Bytes::from_static(b"B2"),
+            PutMode::CreateIdempotent,
+        )])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StorageError::AlreadyExists(_)), "{err:?}");
+    // CreateNew stays strict: identical bytes are still a conflict.
+    let err = storage
+        .put("idem/a", Bytes::from_static(b"A"), PutMode::CreateNew)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StorageError::AlreadyExists(_)), "{err:?}");
+    assert_eq!(
+        storage.get("idem/a").await.unwrap().as_deref(),
+        Some(&b"A"[..])
+    );
+    assert_eq!(
+        storage.get("idem/b").await.unwrap().as_deref(),
+        Some(&b"B"[..])
+    );
+    storage
+        .delete_many(&["idem/a".into(), "idem/b".into()])
+        .await
+        .unwrap();
+
     let big = Bytes::from(vec![7u8; 3 << 20]);
     storage
         .put("big/obj", big.clone(), PutMode::Overwrite)
