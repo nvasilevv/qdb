@@ -109,10 +109,6 @@ place and is told it already exists. The three `PutMode`s say what each write ne
 | `CreateIdempotent` | version records, snapshots | succeeds: the key holds exactly the bytes being written, which no other writer can produce (they name this writer's index object or carry its timestamp), so it is this write. Any other content is a conflict |
 | `CreateNew` | library configurations | may be reported as a conflict: the bytes are the same for every caller, so "already exists" cannot be told from another caller creating the same library |
 
-Without this a retried version record looked like another writer: `append` failed with
-`ConcurrentModification` and removed the segments of a version that existed, and `write`
-committed the same data again under the next version number.
-
 Readers never block writers: everything except version and symbol-registry entries is
 immutable once written.
 
@@ -148,9 +144,7 @@ its own slot rather than stalling the read behind it. A streaming `scan` fetches
 - **Query evaluation** (filters, projections, aggregation) runs on the blocking pool.
 - **Python credential callables** (`qdb.Arctic(uri, credentials=...)`) run on the blocking
   pool, where they take the GIL: they may block on the network. Python threads inside the
-  engine have released the GIL, so the callable cannot deadlock with its caller. One call
-  serves all concurrent requests, and its result is kept until five minutes before it
-  expires (`crates/qdb-storage/src/aws.rs`).
+  engine have released the GIL, so the callable cannot deadlock with its caller.
 
 ## Lazy queries
 

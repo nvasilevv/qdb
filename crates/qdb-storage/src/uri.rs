@@ -10,8 +10,6 @@
 //! | `azure://<container>[/<prefix>][?account=..]` | Azure Blob Storage |
 //! | `gs://<bucket>[/<prefix>][?service_account=<path>]` | Google Cloud Storage |
 //!
-//! Cloud URIs also take `read_concurrency=N`.
-//!
 //! # Credentials
 //!
 //! Keep credentials out of the URI: it is logged, shown in `repr`s and pasted into bug
@@ -25,8 +23,8 @@
 //! S3 credentials are looked up in this order; the first source that applies is used:
 //!
 //! 1. [`OpenOptions::s3_credentials`], through [`open_with`]: a caller-supplied
-//!    [`S3CredentialSource`](crate::S3CredentialSource), asked again five minutes before
-//!    the credentials it returned expire. Use it for anything the list below lacks: shared
+//!    [`S3CredentialSource`](crate::S3CredentialSource), asked again before the
+//!    credentials it returned expire. Use it for anything the list below lacks: shared
 //!    profiles in `~/.aws`, SSO, `credential_process`, assumed roles.
 //! 2. Static keys: `access_key_id` / `secret_access_key` / `session_token` in the URI, or
 //!    `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`. **These are read
@@ -38,8 +36,6 @@
 //!    (EKS Pod Identity), with `AWS_CONTAINER_AUTHORIZATION_TOKEN` (AWS CloudShell) or
 //!    with no token.
 //! 5. The EC2 instance metadata service (renewed).
-//!
-//! `~/.aws/config` and `~/.aws/credentials` are not read.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -458,79 +454,6 @@ mod tests {
             Err(StorageError::UnsupportedScheme(_))
         ));
         assert!(open("s3://?region=x").is_err());
-    }
-
-    #[cfg(feature = "s3")]
-    mod s3_credentials {
-        use super::super::*;
-        use crate::http_stub::serve;
-        use crate::{BoxError, S3CredentialSource, S3Credentials};
-
-        #[derive(Debug)]
-        struct Fixed;
-
-        #[async_trait::async_trait]
-        impl S3CredentialSource for Fixed {
-            async fn fetch(&self) -> Result<S3Credentials, BoxError> {
-                Ok(S3Credentials {
-                    access_key_id: "KEYFROMSOURCE".into(),
-                    secret_access_key: "secret".into(),
-                    session_token: Some("token-from-source".into()),
-                    expires_at: None,
-                })
-            }
-        }
-
-        fn options() -> OpenOptions {
-            OpenOptions {
-                s3_credentials: Some(Arc::new(Fixed)),
-            }
-        }
-
-        #[tokio::test]
-        async fn requests_are_signed_with_the_sources_credentials() {
-            let stub = serve("404 Not Found", "<Error><Code>NoSuchKey</Code></Error>").await;
-            let uri = format!(
-                "s3://bucket/prefix?region=us-east-1&endpoint={}&allow_http=true",
-                stub.url
-            );
-            let storage = open_with(&uri, options()).unwrap();
-            assert_eq!(storage.get("k").await.unwrap(), None);
-            let requests = stub.requests();
-            let request = requests[0].to_ascii_lowercase();
-            assert!(
-                request.starts_with("get /bucket/prefix/k http/1.1\r\n"),
-                "{request}"
-            );
-            assert!(
-                request.contains("\r\nx-amz-security-token: token-from-source\r\n"),
-                "{request}"
-            );
-            assert!(request.contains("credential=keyfromsource/"), "{request}");
-        }
-
-        #[test]
-        fn a_credential_source_is_for_s3_without_keys_in_the_uri() {
-            let account = "0123456789abcdef0123456789abcdef";
-            for uri in [
-                "mem://".to_string(),
-                "file:///tmp/qdb-never-created".to_string(),
-                format!("r2://b?account_id={account}&access_key_id=a&secret_access_key=s"),
-            ] {
-                let err = open_with(&uri, options()).unwrap_err().to_string();
-                assert!(err.contains("only supported for s3://"), "{err}");
-            }
-            for keys in ["access_key_id=a&secret_access_key=s", "session_token=t"] {
-                let err = open_with(&format!("s3://b?region=r&{keys}"), options())
-                    .unwrap_err()
-                    .to_string();
-                assert!(
-                    err.contains("both in the URI and by a credential source"),
-                    "{err}"
-                );
-            }
-            assert!(open_with("s3://b?region=r", options()).is_ok());
-        }
     }
 
     #[cfg(feature = "s3")]

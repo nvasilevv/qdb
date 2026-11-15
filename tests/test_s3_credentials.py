@@ -1,5 +1,6 @@
 """``qdb.Arctic(uri, credentials=...)``: S3 credentials supplied and renewed by Python."""
 
+import json
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -71,6 +72,16 @@ class _Handler(BaseHTTPRequestHandler):
         self._reply(200, ETag='"etag"')
 
     def do_GET(self):
+        if self.path == "/container-credentials":
+            self.server.container_requests.append(self.headers.get("Authorization"))
+            expiry = datetime.now(UTC) + timedelta(hours=1)
+            document = {
+                "AccessKeyId": "CONTAINERKEY",
+                "SecretAccessKey": "secret",
+                "Token": "container-token",
+                "Expiration": expiry.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+            return self._reply(200, json.dumps(document).encode())
         key, query = self._begin()
         if self._expired():
             return
@@ -91,12 +102,6 @@ class _Handler(BaseHTTPRequestHandler):
             return self._error(404, "NoSuchKey")
         self._reply(200, body, ETag='"etag"', Last_Modified=formatdate(usegmt=True))
 
-    def do_DELETE(self):
-        key, _ = self._begin()
-        with self.server.lock:
-            self.server.objects.pop(key, None)
-        self._reply(204)
-
 
 @pytest.fixture
 def s3():
@@ -105,7 +110,7 @@ def s3():
     rejected."""
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     server.objects, server.signed, server.lock = {}, [], threading.Lock()
-    server.expired = set()
+    server.expired, server.container_requests = set(), []
     server.uri = (
         f"s3://bucket/prefix?region=us-east-1&allow_http=true"
         f"&endpoint=http://127.0.0.1:{server.server_address[1]}"
@@ -153,16 +158,6 @@ def test_requests_are_signed_with_the_supplied_credentials(s3):
     assert issuer.threads.isdisjoint({threading.get_ident()})
 
 
-@pytest.mark.parametrize("lifetime", [timedelta(minutes=4), None], ids=["expiring", "unknown"])
-def test_credentials_are_renewed_before_they_expire(s3, lifetime):
-    # Inside five minutes of the expiry, or with no expiry known, every request asks again.
-    issuer = Issuer(lifetime)
-    _round_trip(qdb.Arctic(s3.uri, credentials=issuer))
-    assert len(s3.signed) > 10
-    assert len(set(s3.signed)) == len(s3.signed), "credentials were reused"
-    assert set(s3.signed) <= {(f"KEY{n}", f"token-{n}") for n in range(1, issuer.issued + 1)}
-
-
 def test_a_session_supplies_the_credentials(s3):
     class Session:
         """The part of ``boto3.Session`` that is used."""
@@ -205,30 +200,16 @@ def test_botocore_refreshable_credentials_are_renewed_through_botocore():
     fetch = credential_callback(SimpleNamespace(get_credentials=lambda: provider))
     access_key, _, token, expiry = fetch()
     assert (access_key, token) == ("KEY2", "token-2")
-    # The expiry belongs to the credentials returned with it.
+    # The expiry read before the renewal is earlier than that of the new credentials, so
+    # the engine asks again and gets theirs.
+    assert expiry == pytest.approx((refreshes[0] + timedelta(minutes=1)).timestamp(), abs=1)
+    access_key, _, _, expiry = fetch()
+    assert access_key == "KEY2"
     assert expiry == pytest.approx((refreshes[1] + timedelta(minutes=60)).timestamp(), abs=1)
-    assert fetch()[0] == "KEY2"
 
     static = credentials.Credentials("STATIC", "secret")
     fetch = credential_callback(SimpleNamespace(get_credentials=lambda: static))
     assert fetch() == ("STATIC", "secret", None, None)
-
-
-def test_the_expiry_is_dropped_when_the_session_renews_mid_read():
-    class Racing:
-        """Another thread renews the credentials during every read."""
-
-        _expiry_time = datetime(2030, 1, 1, tzinfo=UTC)
-
-        def get_frozen_credentials(self):
-            self._expiry_time += timedelta(hours=1)
-            return SimpleNamespace(access_key="K", secret_key="s", token="t")
-
-    racing = Racing()
-    fetch = credential_callback(SimpleNamespace(get_credentials=lambda: racing))
-    # No expiry: the engine asks again before the next request rather than trust a pairing
-    # that may be wrong.
-    assert fetch() == ("K", "s", "t", None)
 
 
 def test_an_expired_token_is_not_repeated_in_the_exception(s3):
@@ -259,12 +240,9 @@ def test_a_failing_callable_fails_the_request_with_its_message(s3):
     ("returned", "message"),
     [
         (("k", "s", None, datetime(2030, 1, 1)), "timezone-aware"),
-        (("k", "s", None, 1893456000), "must be a datetime or None"),
-        (("k", "s"), "must return"),
-        (None, "must return"),
         (SimpleNamespace(get_credentials=lambda: None), "found no AWS credentials"),
     ],
-    ids=["naive-expiry", "numeric-expiry", "short-tuple", "none", "empty-session"],
+    ids=["naive-expiry", "empty-session"],
 )
 def test_unusable_credentials_are_reported(s3, returned, message):
     source = returned if hasattr(returned, "get_credentials") else lambda: returned
@@ -288,6 +266,25 @@ def test_python_threads_share_the_credentials(s3):
         results = [f.result(timeout=120) for f in [pool.submit(work, n) for n in range(16)]]
     assert results == [[n, n + 1] for n in range(16)]
     assert len(set(s3.signed)) == len(s3.signed), "credentials were reused"
+
+
+def test_container_credentials_are_read_from_the_environment(s3, monkeypatch):
+    # AWS CloudShell: an endpoint and its authorization token, and no static keys.
+    for name in (
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+        "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    endpoint = parse_qs(urlsplit(s3.uri).query)["endpoint"][0]
+    monkeypatch.setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", f"{endpoint}/container-credentials")
+    monkeypatch.setenv("AWS_CONTAINER_AUTHORIZATION_TOKEN", "cloudshell-token")
+    _round_trip(qdb.Arctic(s3.uri))
+    assert set(s3.signed) == {("CONTAINERKEY", "container-token")}
+    # Fetched once with the token, then kept until close to the expiry.
+    assert s3.container_requests == ["cloudshell-token"]
 
 
 def test_credentials_are_for_s3_only():

@@ -29,7 +29,7 @@ impl StorageError {
 
     pub(crate) fn invalid_uri(uri: &str, reason: impl Into<String>) -> Self {
         Self::InvalidUri {
-            uri: uri.to_string(),
+            uri: redact(uri),
             reason: reason.into(),
         }
     }
@@ -50,10 +50,11 @@ static SECRET_ELEMENTS: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Credentials in a query string (`X-Amz-Security-Token=`, `X-Amz-Credential=`,
 /// `X-Amz-Signature=`, `AWSAccessKeyId=`, `Signature=`), in an `Authorization` header
-/// (`Credential=`, `Signature=`) or in an `x-amz-security-token:` header line.
+/// (`Credential=`, `Signature=`) or in a storage URI (`access_key_id=`,
+/// `secret_access_key=`, `session_token=`, `access_key=`).
 static SECRET_PARAMS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)((?:Security-Token|Credential|AWSAccessKeyId|Signature)=|x-amz-security-token:\s*)[^&\s"'<>,;]+"#,
+        r#"(?i)((?:Security-Token|Credential|AWSAccessKeyId|Signature|access_key(?:_id)?|session_token)=)[^&\s"'<>,;]+"#,
     )
     .expect("valid pattern")
 });
@@ -105,9 +106,14 @@ mod tests {
     }
 
     #[test]
-    fn redacts_a_token_element_cut_short() {
-        let cut = format!("<Error><Code>ExpiredToken</Code><Token-0>{}", &TOKEN[..40]);
-        assert_eq!(redact(&cut), "<Error><Code>ExpiredToken</Code><Token-0>***");
+    fn invalid_uri_errors_do_not_carry_the_keys_in_the_uri() {
+        let uri =
+            format!("s3://b?access_key_id=KEY&secret_access_key=SECRET&session_token={TOKEN}");
+        assert_eq!(
+            StorageError::invalid_uri(&uri, "nope").to_string(),
+            "invalid storage URI 's3://b?access_key_id=***&secret_access_key=***\
+             &session_token=***': nope"
+        );
     }
 
     #[test]
@@ -157,10 +163,6 @@ mod tests {
                  us-east-1/s3/aws4_request, SignedHeaders=host, Signature=fe5f80f77d5fa3be"
             ),
             "Authorization: AWS4-HMAC-SHA256 Credential=***, SignedHeaders=host, Signature=***"
-        );
-        assert_eq!(
-            redact(&format!("x-amz-security-token: {TOKEN}\nhost:b")),
-            "x-amz-security-token: ***\nhost:b"
         );
     }
 

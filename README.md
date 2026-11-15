@@ -122,23 +122,16 @@ expiry)`, with `session_token` possibly `None` and `expiry` a timezone-aware `da
 `None`. QDB keeps what it is given and asks again five minutes before the expiry (before every
 request when the expiry is `None`), from an engine thread.
 
-Without `credentials=`, S3 credentials come from the first of these that applies:
+Without `credentials=`, keys in `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` /
+`AWS_SESSION_TOKEN` are **read once and never renewed**: with temporary keys, every request
+fails with `ExpiredToken` once the session token expires, even if the variables are updated.
+Use `credentials=` for long jobs. Without those variables QDB uses a web identity token,
+container credentials (ECS, EKS Pod Identity, AWS CloudShell) or the EC2 instance metadata
+service, all renewed. `~/.aws/config` and `~/.aws/credentials` are not read.
 
-1. `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`. **These are read once
-   and never renewed.** With temporary keys, every request fails with `ExpiredToken` once the
-   session token expires, even if the variables are updated; use `credentials=` for long jobs.
-2. A web identity token (`AWS_WEB_IDENTITY_TOKEN_FILE` with `AWS_ROLE_ARN`), renewed.
-3. Container credentials (`AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`, or
-   `AWS_CONTAINER_CREDENTIALS_FULL_URI` with or without an authorization token), renewed:
-   ECS, EKS Pod Identity and AWS CloudShell.
-4. The EC2 instance metadata service, renewed.
-
-`~/.aws/config` and `~/.aws/credentials` are not read without `credentials=`. The URI
-parameters `access_key_id`, `secret_access_key` and `session_token` still work for existing
-callers; they cannot be combined with `credentials=`.
-
-Error messages have AWS credentials removed (session tokens, access key ids, signatures), so
-an exception can be logged or pasted as it is.
+The URI parameters `access_key_id`, `secret_access_key` and `session_token` still work for
+existing callers; they cannot be combined with `credentials=`. Session tokens, access key
+ids and signatures are removed from error messages.
 
 ## Development
 

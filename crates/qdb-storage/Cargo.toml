@@ -29,6 +29,5 @@ tokio = { workspace = true, features = ["fs"] }
 url.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["io-util", "net", "time"] }
+tokio = { workspace = true, features = ["time"] }

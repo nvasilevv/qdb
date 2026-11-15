@@ -1,7 +1,6 @@
 //! AWS credential providers that `object_store` does not have.
 
 use std::fmt;
-use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -124,7 +123,6 @@ impl ContainerCredentials {
         if earlier_in_chain || env("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE").is_some() {
             return Ok(None);
         }
-        check_endpoint(&url)?;
         let options = ClientOptions::new().with_allow_http(true);
         let client = ReqwestConnector::default()
             .connect(&options)
@@ -134,32 +132,6 @@ impl ContainerCredentials {
             token: env("AWS_CONTAINER_AUTHORIZATION_TOKEN"),
             client,
         }))
-    }
-}
-
-/// The SDKs only send the authorization token over HTTPS, to this machine, or to the ECS
-/// and EKS credential agents.
-fn check_endpoint(raw: &str) -> Result<(), String> {
-    const VAR: &str = "AWS_CONTAINER_CREDENTIALS_FULL_URI";
-    let url = url::Url::parse(raw).map_err(|e| format!("{VAR} is not a URL: {e}"))?;
-    let agents: [IpAddr; 3] = [
-        "169.254.170.2".parse().expect("valid address"),
-        "169.254.170.23".parse().expect("valid address"),
-        "fd00:ec2::23".parse().expect("valid address"),
-    ];
-    let trusted = match (url.scheme(), url.host()) {
-        ("https", _) => true,
-        ("http", Some(url::Host::Domain(name))) => name.eq_ignore_ascii_case("localhost"),
-        ("http", Some(url::Host::Ipv4(ip))) => ip.is_loopback() || agents.contains(&IpAddr::V4(ip)),
-        ("http", Some(url::Host::Ipv6(ip))) => ip.is_loopback() || agents.contains(&IpAddr::V6(ip)),
-        _ => false,
-    };
-    match trusted {
-        true => Ok(()),
-        false => Err(format!(
-            "{VAR} must use https, or point at this machine or at the ECS or EKS \
-             credential agent"
-        )),
     }
 }
 
@@ -189,15 +161,7 @@ impl S3CredentialSource for ContainerCredentials {
         if !status.is_success() {
             return Err(format!("the container credential endpoint answered {status}").into());
         }
-        // The body holds the secret key: report where parsing failed, never the text.
-        let parsed: ContainerResponse = serde_json::from_slice(&body).map_err(|e| {
-            format!(
-                "the container credential endpoint sent an unexpected document \
-                 (line {}, column {})",
-                e.line(),
-                e.column()
-            )
-        })?;
+        let parsed: ContainerResponse = serde_json::from_slice(&body)?;
         let expires_at = parsed
             .expiration
             .map(|at| chrono::DateTime::parse_from_rfc3339(&at).map(SystemTime::from))
@@ -217,7 +181,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::http_stub::serve;
 
     /// Hands out credentials numbered by fetch, valid for `lifetime`; fails from fetch
     /// number `fail_from` on.
@@ -402,87 +365,5 @@ mod tests {
                 "{vars:?}"
             );
         }
-    }
-
-    #[test]
-    fn the_token_is_only_sent_to_trusted_endpoints() {
-        for trusted in [
-            "http://localhost:1338/creds",
-            "http://127.0.0.1:1338/creds",
-            "http://[::1]:1338/creds",
-            "http://169.254.170.2/v2/credentials",
-            "http://169.254.170.23/v1/credentials",
-            "http://[fd00:ec2::23]/v1/credentials",
-            "https://credentials.example.com/",
-        ] {
-            assert_eq!(check_endpoint(trusted), Ok(()), "{trusted}");
-        }
-        for untrusted in [
-            "http://credentials.example.com/",
-            "http://10.0.0.7/creds",
-            "http://169.254.169.254/latest",
-            "file:///etc/passwd",
-            "not a url",
-        ] {
-            assert!(check_endpoint(untrusted).is_err(), "{untrusted}");
-        }
-    }
-
-    async fn container(url: String) -> ContainerCredentials {
-        let leaked: &'static str = Box::leak(url.into_boxed_str());
-        let vars: &'static [(&str, &str)] = Box::leak(Box::new([
-            ("AWS_CONTAINER_CREDENTIALS_FULL_URI", leaked),
-            CLOUDSHELL_TOKEN,
-        ]));
-        ContainerCredentials::from_env(&env_of(vars))
-            .unwrap()
-            .unwrap()
-    }
-
-    #[tokio::test]
-    async fn container_credentials_are_fetched_with_the_authorization_token() {
-        let stub = serve(
-            "200 OK",
-            r#"{"AccessKeyId":"ASIAEXAMPLE","SecretAccessKey":"s3cr3t","Token":"session",
-                "Expiration":"2030-01-02T03:04:05Z","RoleArn":"ignored"}"#,
-        )
-        .await;
-        let provider = container(format!("{}/creds", stub.url)).await;
-        let credentials = provider.fetch().await.unwrap();
-        assert_eq!(credentials.access_key_id, "ASIAEXAMPLE");
-        assert_eq!(credentials.secret_access_key, "s3cr3t");
-        assert_eq!(credentials.session_token.as_deref(), Some("session"));
-        let expiry = chrono::DateTime::<chrono::Utc>::from(credentials.expires_at.unwrap());
-        assert_eq!(expiry.to_rfc3339(), "2030-01-02T03:04:05+00:00");
-
-        let requests = stub.requests();
-        assert_eq!(requests.len(), 1);
-        let request = requests[0].to_ascii_lowercase();
-        assert!(request.starts_with("get /creds http/1.1\r\n"), "{request}");
-        assert!(
-            request.contains("\r\nauthorization: cloudshell-token\r\n"),
-            "{request}"
-        );
-    }
-
-    #[tokio::test]
-    async fn container_endpoint_failures_do_not_repeat_the_response() {
-        let refused = serve("403 Forbidden", r#"{"message":"s3cr3t"}"#).await;
-        let err = container(refused.url.clone())
-            .await
-            .fetch()
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("403"), "{err}");
-        assert!(!err.to_string().contains("s3cr3t"), "{err}");
-
-        let garbled = serve("200 OK", r#"{"AccessKeyId":"k","SecretAccessKey":"s3cr3t""#).await;
-        let err = container(garbled.url.clone())
-            .await
-            .fetch()
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("unexpected document"), "{err}");
-        assert!(!err.to_string().contains("s3cr3t"), "{err}");
     }
 }

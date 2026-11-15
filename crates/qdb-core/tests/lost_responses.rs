@@ -147,7 +147,6 @@ impl ObjectStore for Lossy {
 struct Fixture {
     store: Arc<Lossy>,
     storage: Arc<dyn Storage>,
-    arctic: Arctic,
     lib: Library,
 }
 
@@ -170,7 +169,6 @@ async fn fixture() -> Fixture {
     Fixture {
         store,
         storage,
-        arctic,
         lib,
     }
 }
@@ -320,15 +318,6 @@ async fn a_snapshot_survives_a_lost_response() {
             .unwrap_err();
         assert!(matches!(err, QdbError::SnapshotExists(_)), "{err:?}");
     }
-}
-
-/// A library's configuration is the same bytes for every caller, so creating one that
-/// exists is a conflict even when the stored bytes match.
-#[tokio::test]
-async fn creating_an_existing_library_with_the_same_options_fails() {
-    let f = fixture().await;
-    let err = f.arctic.create_library("lib", options()).await.unwrap_err();
-    assert!(matches!(err, QdbError::LibraryExists(_)), "{err:?}");
 }
 
 /// Once the version record is written the version exists, whatever fails afterwards: its

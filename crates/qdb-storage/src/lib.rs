@@ -2,16 +2,11 @@
 //!
 //! The engine only needs a flat key space with atomic single-object writes, an atomic
 //! "create if absent" write and prefix listing. Every backend implements [`Storage`].
-//!
-//! Errors are text by the time they leave this crate ([`StorageError::Backend`]), with AWS
-//! credentials removed: object stores echo session tokens and key ids in their responses.
 
 #[cfg(feature = "s3")]
 mod aws;
 mod credentials;
 mod error;
-#[cfg(all(test, feature = "s3"))]
-mod http_stub;
 #[cfg(feature = "lmdb")]
 mod lmdb;
 mod memory;
