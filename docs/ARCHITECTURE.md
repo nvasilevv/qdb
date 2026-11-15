@@ -92,6 +92,9 @@ can never both create version *N*.
   committed first they fail with `ConcurrentModification` (nothing is lost; retry) and the
   objects they uploaded are removed.
 
+Readers never block writers: everything except version and symbol-registry entries is
+immutable once written.
+
 ### Lost responses
 
 An object store can apply a write and lose the response. The client then either retries the
@@ -102,11 +105,8 @@ place and is told it already exists. The three `PutMode`s say what each write ne
 | Mode | Used for | A write whose response was lost |
 |---|---|---|
 | `Overwrite` | segments and index objects (fresh random keys, nothing to guard), symbol registry entries | retried freely |
-| `CreateIdempotent` | version records, snapshots | succeeds: the key holds exactly the bytes being written, which no other writer can produce (they name this writer's index object or carry its timestamp), so it is this write. Any other content is a conflict |
+| `CreateIdempotent` | version records, snapshots | succeeds: the key is read back and holds exactly the bytes being written, which no other writer can produce (they name this writer's index object or carry its timestamp), so it is this write. Any other content is a conflict |
 | `CreateNew` | library configurations | may be reported as a conflict: the bytes are the same for every caller, so "already exists" cannot be told from another caller creating the same library |
-
-Readers never block writers: everything except version and symbol-registry entries is
-immutable once written.
 
 ## Deletion and garbage collection
 

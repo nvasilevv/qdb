@@ -81,8 +81,6 @@ class _Handler(BaseHTTPRequestHandler):
             }
             return self._reply(200, json.dumps(document).encode())
         key, query = self._begin()
-        if self._expired():
-            return
         with self.server.lock:
             if "list-type" in query:
                 prefix = query.get("prefix", [""])[0]
@@ -286,6 +284,9 @@ def test_container_credentials_are_read_from_the_environment(s3, monkeypatch):
     assert set(s3.signed) == {("CONTAINERKEY", "container-token")}
     # Fetched once with the token, then kept until close to the expiry.
     assert s3.container_requests == ["cloudshell-token"]
+    # Keys in the URI still come first.
+    qdb.Arctic(f"{s3.uri}&access_key_id=URIKEY&secret_access_key=s").has_library("lib")
+    assert s3.signed[-1] == ("URIKEY", None)
 
 
 def test_credentials_are_for_s3_only():

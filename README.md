@@ -125,9 +125,13 @@ request when the expiry is `None`), from an engine thread.
 Without `credentials=`, keys in `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` /
 `AWS_SESSION_TOKEN` are **read once and never renewed**: with temporary keys, every request
 fails with `ExpiredToken` once the session token expires, even if the variables are updated.
-Use `credentials=` for long jobs. Without those variables QDB uses a web identity token,
-container credentials (ECS, EKS Pod Identity, AWS CloudShell) or the EC2 instance metadata
-service, all renewed. `~/.aws/config` and `~/.aws/credentials` are not read.
+Use `credentials=` for long jobs, with a session that can renew (a profile, SSO, an assumed
+role): a session that itself finds static keys, in those variables or in
+`~/.aws/credentials`, is asked once and is just as static.
+
+Without those variables QDB uses a web identity token, container credentials (ECS, EKS Pod
+Identity, AWS CloudShell) or the EC2 instance metadata service, all renewed. `~/.aws/config`
+and `~/.aws/credentials` are not read.
 
 The URI parameters `access_key_id`, `secret_access_key` and `session_token` still work for
 existing callers; they cannot be combined with `credentials=`. Session tokens, access key

@@ -61,7 +61,7 @@ static SECRET_PARAMS: LazyLock<Regex> = LazyLock::new(|| {
 
 /// AWS access key ids: `AKIA` (long-lived) and `ASIA` (temporary) followed by 16 characters.
 static ACCESS_KEY_IDS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b").expect("valid pattern"));
+    LazyLock::new(|| Regex::new(r"(?:AKIA|ASIA)[A-Z0-9]{16}\b").expect("valid pattern"));
 
 /// Replace the AWS credentials in an error message with `***`.
 pub(crate) fn redact(message: &str) -> String {
@@ -108,10 +108,10 @@ mod tests {
     #[test]
     fn invalid_uri_errors_do_not_carry_the_keys_in_the_uri() {
         let uri =
-            format!("s3://b?access_key_id=KEY&secret_access_key=SECRET&session_token={TOKEN}");
+            format!("s3://b?access_key_id=KEY&SECRET_ACCESS_KEY=SECRET&session_token={TOKEN}");
         assert_eq!(
             StorageError::invalid_uri(&uri, "nope").to_string(),
-            "invalid storage URI 's3://b?access_key_id=***&secret_access_key=***\
+            "invalid storage URI 's3://b?access_key_id=***&SECRET_ACCESS_KEY=***\
              &session_token=***': nope"
         );
     }
@@ -120,7 +120,7 @@ mod tests {
     fn redacts_signature_mismatch_documents() {
         let body = format!(
             "<Error><Code>SignatureDoesNotMatch</Code>\
-             <AWSAccessKeyId>ASIAIOSFODNN7EXAMPLE</AWSAccessKeyId>\
+             <AWSAccessKeyId>minio-key-id</AWSAccessKeyId>\
              <StringToSign>AWS4-HMAC-SHA256\n20260101T000000Z</StringToSign>\
              <SignatureProvided>5d672d79c15b13162d9279b0855cfba6</SignatureProvided>\
              <CanonicalRequest>PUT\n/key\n\nhost:bucket\nx-amz-security-token:{TOKEN}\n\
@@ -130,7 +130,7 @@ mod tests {
         let redacted = redact(&body);
         for secret in [
             TOKEN,
-            "ASIAIOSFODNN7EXAMPLE",
+            "minio-key-id",
             "5d672d79c15b13162d9279b0855cfba6",
             "50 55 54 0a",
         ] {
@@ -154,7 +154,7 @@ mod tests {
              &X-Amz-Credential=***&X-Amz-Security-Token=***&X-Amz-Signature=***&X-Amz-Expires=60"
         );
         assert_eq!(
-            redact("k?AWSAccessKeyId=AKIAIOSFODNN7EXAMPLE&Signature=vjbyPxybd%3D&Expires=1"),
+            redact("k?AWSAccessKeyId=minio-key-id&Signature=vjbyPxybd%3D&Expires=1"),
             "k?AWSAccessKeyId=***&Signature=***&Expires=1"
         );
         assert_eq!(

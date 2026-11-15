@@ -215,46 +215,28 @@ async fn retried_segment_and_index_writes_succeed() {
     }
 }
 
-/// `append` derives from a specific version. Its own version record found in place is a
-/// success, not another writer: reporting a conflict would delete the segments of a version
-/// that exists.
+/// A version record found in place with this write's own bytes is a success, not another
+/// writer. Reporting a conflict would make `append` delete the segments of a version that
+/// exists, and send `write` on to commit the same data again under the next number.
 #[tokio::test]
-async fn an_append_survives_a_lost_response_to_its_version_record() {
+async fn writes_survive_a_lost_response_to_their_version_record() {
     for fault in LOST {
         let f = fixture().await;
-        f.lib
+        f.store.set("/versions/", fault);
+        let written = f
+            .lib
             .write("sym", rows(0..4), Default::default())
             .await
             .unwrap();
-        f.store.set("/versions/", fault);
-        let record = f
+        let appended = f
             .lib
             .append("sym", rows(4..8), Default::default())
             .await
             .unwrap();
         f.store.clear();
-        assert_eq!(record.version, 1, "{fault:?}");
+        assert_eq!((written.version, appended.version), (0, 1), "{fault:?}");
         assert_eq!(versions(&f.lib).await, vec![0, 1], "{fault:?}");
         assert_eq!(read(&f.lib).await, (0..8).collect::<Vec<_>>(), "{fault:?}");
-    }
-}
-
-/// `write` moves to the next version number on a conflict. Its own version record found in
-/// place must not send it there: the data would be committed a second time.
-#[tokio::test]
-async fn a_write_whose_version_record_response_was_lost_commits_once() {
-    for fault in LOST {
-        let f = fixture().await;
-        f.store.set("/versions/", fault);
-        let record = f
-            .lib
-            .write("sym", rows(0..4), Default::default())
-            .await
-            .unwrap();
-        f.store.clear();
-        assert_eq!(record.version, 0, "{fault:?}");
-        assert_eq!(versions(&f.lib).await, vec![0], "{fault:?}");
-        assert_eq!(read(&f.lib).await, (0..4).collect::<Vec<_>>(), "{fault:?}");
     }
 }
 
