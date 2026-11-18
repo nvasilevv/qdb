@@ -8,13 +8,16 @@ on:
     types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
 
-# macOS minutes bill at 10x and Windows at 2x, so pull requests test Ubuntu only. The macOS and
-# Windows jobs run on pushes to main, manual runs, and pull requests labelled `ci:full`; that
-# condition is repeated in each matrix because `strategy` cannot read `env`.
+# A Windows minute bills at 2x a 2-vCPU Linux minute, so pull requests test Ubuntu only. The Windows
+# jobs run on pushes to main, manual runs, and pull requests labelled `ci:full`; that condition is
+# repeated in each matrix because `strategy` cannot read `env`.
 #
-# Linux jobs run on Blacksmith runners (the Blacksmith GitHub App is installed on the org). The
-# matrices keep the logical `ubuntu-latest` name, so job names, cache keys and artifact names stay
-# stable, and `runs-on` maps it to the Blacksmith label. macOS and Windows stay on GitHub's runners.
+# macOS is not tested: it is dropped for budget reasons (a macOS minute bills at 20x a 2-vCPU Linux
+# minute on Blacksmith, and GitHub's runners are no longer available to us).
+#
+# Every job runs on Blacksmith runners (the Blacksmith GitHub App is installed on the org). The
+# matrices keep the logical `ubuntu-latest`/`windows-latest` names, so job names, cache keys and
+# artifact names stay stable, and `runs-on` maps each to its Blacksmith label.
 # `actions/cache` (and so `Swatinem/rust-cache`) is served by Blacksmith's cache on its runners.
 
 concurrency:
@@ -55,8 +58,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && '["ubuntu-latest", "macos-latest", "windows-latest"]' || '["ubuntu-latest"]') }}
-    runs-on: ${{ matrix.os == 'ubuntu-latest' && 'blacksmith-4vcpu-ubuntu-2404' || matrix.os }}
+        os: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest"]') }}
+    runs-on: ${{ matrix.os == 'ubuntu-latest' && 'blacksmith-4vcpu-ubuntu-2404' || 'blacksmith-4vcpu-windows-2025' }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -69,11 +72,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Every supported Python on Ubuntu; only the oldest and newest on macOS and Windows.
+        # Every supported Python on Ubuntu; only the oldest and newest on Windows.
         os: [ubuntu-latest]
         python: ["3.11", "3.12", "3.13", "3.14"]
-        include: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && '[{"os":"macos-latest","python":"3.11"}, {"os":"macos-latest","python":"3.14"}, {"os":"windows-latest","python":"3.11"}, {"os":"windows-latest","python":"3.14"}]' || '[]') }}
-    runs-on: ${{ matrix.os == 'ubuntu-latest' && 'blacksmith-4vcpu-ubuntu-2404' || matrix.os }}
+        include: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && '[{"os":"windows-latest","python":"3.11"}, {"os":"windows-latest","python":"3.14"}]' || '[]') }}
+    runs-on: ${{ matrix.os == 'ubuntu-latest' && 'blacksmith-4vcpu-ubuntu-2404' || 'blacksmith-4vcpu-windows-2025' }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -135,7 +138,7 @@ jobs:
       fail-fast: false
       matrix:
         os: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest"]') }}
-    runs-on: ${{ matrix.os == 'ubuntu-latest' && 'blacksmith-4vcpu-ubuntu-2404' || matrix.os }}
+    runs-on: ${{ matrix.os == 'ubuntu-latest' && 'blacksmith-4vcpu-ubuntu-2404' || 'blacksmith-4vcpu-windows-2025' }}
     env:
       QDB_TEST_S3_URI: s3://qdb-test/ci?endpoint=http://127.0.0.1:5000&allow_http=true&region=us-east-1&access_key_id=test&secret_access_key=test
       # The r2:// scheme's code path, pointed at the same emulator.

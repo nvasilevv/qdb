@@ -12,7 +12,8 @@ and Arrow-native storage.
   **Polars** or **pyarrow** objects, mixed freely.
 - **Built for timeseries**: a sorted timestamp index enables fast `date_range` reads,
   `append` and `update`.
-- **Cross-platform**: Linux, macOS and Windows, Python 3.11+, NumPy 2.
+- **Cross-platform**: Linux and Windows wheels, Python 3.11+, NumPy 2. macOS builds from the sdist
+  (needs a Rust toolchain) but is not tested in CI.
 
 QDB's data model and Python API are modelled on [ArcticDB](https://github.com/man-group/ArcticDB)
 5.0 (Apache 2.0). It is an independent implementation with its own storage format; it does not
