@@ -14,7 +14,8 @@
   Polars API (joins, window functions, ...) works on stored data. Projections, filters on
   the timeseries index and `head` are pushed down to the engine's streaming scan.
 - Optimistic concurrency for version commits.
-- abi3 wheels for Linux (x86_64, aarch64), macOS (arm64, x86_64) and Windows (x64).
+- abi3 wheels for Linux (x86_64, aarch64) and Windows (x64). macOS wheels and CI are paused for
+  budget reasons.
 
 ## Next
 

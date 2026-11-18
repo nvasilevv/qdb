@@ -19,13 +19,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # All wheels build on Blacksmith runners. Blacksmith macOS is Apple Silicon only, so the x86_64
-        # wheel is cross-compiled there and not tested.
+        # All wheels build on Blacksmith runners. macOS wheels are dropped for budget reasons (a macOS
+        # minute bills at 20x a 2-vCPU Linux minute); macOS users install from the sdist.
         include:
           - { platform: linux-x86_64, os: blacksmith-8vcpu-ubuntu-2404, target: x86_64, manylinux: "2_28", test: true }
           - { platform: linux-aarch64, os: blacksmith-8vcpu-ubuntu-2404-arm, target: aarch64, manylinux: "2_28", test: true }
-          - { platform: macos-arm64, os: blacksmith-6vcpu-macos-latest, target: aarch64, test: true }
-          - { platform: macos-x86_64, os: blacksmith-6vcpu-macos-latest, target: x86_64, test: false }
           - { platform: windows-x64, os: blacksmith-4vcpu-windows-2025, target: x64, test: true }
     runs-on: ${{ matrix.os }}
     steps:
