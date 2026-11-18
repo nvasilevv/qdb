@@ -218,6 +218,25 @@ struct WrittenSegments {
     unflushed: Vec<(String, bytes::Bytes, PutMode)>,
 }
 
+impl WrittenSegments {
+    fn keys(&self) -> Vec<String> {
+        self.segments.iter().map(|s| s.key.clone()).collect()
+    }
+}
+
+/// What a new version written from segments records, besides the segments themselves.
+struct Draft<'a> {
+    base: Base,
+    schema: &'a Schema,
+    index_column: Option<String>,
+    num_rows: u64,
+    column_groups: Vec<Vec<usize>>,
+    segments: Vec<SegmentEntry>,
+    metadata: Option<Vec<u8>>,
+    normalization: Option<String>,
+    prune_previous_versions: bool,
+}
+
 enum Base {
     /// Plain write: take the next free version number.
     Any,
@@ -467,6 +486,135 @@ struct FileJob {
     ranged: Option<u64>,
 }
 
+impl FileJob {
+    /// The job for `segment` of `group`, a row slice of `rows` rows.
+    fn new(segment: &SegmentEntry, group: &GroupRead, rows: usize) -> Self {
+        let ranged = segment.size.filter(|&size| {
+            group.range_share.is_some()
+                && segment.encoding == SegmentEncoding::Ipc
+                && size >= RANGE_READ_MIN_BYTES
+        });
+        let estimate = match (ranged, segment.size) {
+            (Some(size), _) => {
+                (size as f64 * group.range_share.unwrap_or(1.0)) as usize
+                    + partial::HEAD_BYTES as usize
+            }
+            (None, Some(size)) => size as usize,
+            (None, None) => {
+                let file_rows = segment.offset.unwrap_or(0) as usize + rows;
+                file_rows.saturating_mul(group.row_bytes)
+            }
+        };
+        Self {
+            key: segment.key.clone(),
+            cols: group.cols.clone(),
+            uses: Vec::new(),
+            estimate,
+            ranged,
+        }
+    }
+}
+
+/// What a fetch reads from the files of one column group, and what that costs.
+struct GroupRead {
+    /// The segment columns read, sorted.
+    cols: Vec<usize>,
+    /// Estimated bytes per row of a whole file, for index objects that do not record sizes.
+    row_bytes: usize,
+    /// When the columns can be read as byte ranges, the share of each file they take.
+    range_share: Option<f64>,
+}
+
+/// Where the schema positions a fetch reads live in an index's segment files.
+struct ColumnPlan {
+    /// `(group, column within the segment)` of each requested position, in request order.
+    located: Vec<(usize, usize)>,
+    groups: BTreeMap<usize, GroupRead>,
+}
+
+impl ColumnPlan {
+    /// `range_reads`: whether the store would rather read byte ranges of files than whole ones.
+    fn new(
+        index: &IndexRecord,
+        schema: &Schema,
+        fields: &[usize],
+        range_reads: bool,
+    ) -> Result<Self> {
+        let has_index = index.index_column.is_some();
+        let mut location: HashMap<usize, (usize, usize)> = HashMap::new();
+        for (g, positions) in index.column_groups.iter().enumerate() {
+            for (j, &p) in positions.iter().enumerate() {
+                location.insert(p, (g, j + usize::from(has_index)));
+            }
+        }
+        if has_index {
+            // The index column is repeated in every segment; read it from group 0.
+            location.insert(0, (0, 0));
+        }
+        let mut located = Vec::with_capacity(fields.len());
+        let mut read: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for &f in fields {
+            let (g, col) = *location
+                .get(&f)
+                .ok_or_else(|| QdbError::corrupt("index", "column missing from layout"))?;
+            located.push((g, col));
+            read.entry(g).or_default().push(f);
+        }
+        let groups = read
+            .into_iter()
+            .map(|(g, read)| {
+                let mut cols: Vec<usize> = read.iter().map(|f| location[f].1).collect();
+                cols.sort_unstable();
+                cols.dedup();
+                let stored = index.column_groups.get(g).into_iter().flatten().copied();
+                let file_fields: Vec<usize> =
+                    has_index.then_some(0).into_iter().chain(stored).collect();
+                let row_bytes = row_width(schema, file_fields.iter().copied());
+                let range_share = range_reads
+                    .then(|| row_width(schema, read.iter().copied()) as f64 / row_bytes as f64)
+                    .filter(|share| {
+                        *share <= RANGE_READ_MAX_SHARE
+                            && file_fields
+                                .iter()
+                                .all(|&f| partial::laid_out(&schema.fields()[f]))
+                    });
+                let group = GroupRead {
+                    cols,
+                    row_bytes,
+                    range_share,
+                };
+                (g, group)
+            })
+            .collect();
+        Ok(Self { located, groups })
+    }
+}
+
+/// The files to fetch for `slices`, one job per file and set of columns, each listing the
+/// slices that use it.
+fn file_jobs(slices: &[&[SegmentEntry]], columns: &ColumnPlan) -> Result<Vec<FileJob>> {
+    let mut files: Vec<FileJob> = Vec::new();
+    let mut by_file: HashMap<(String, Vec<usize>), usize> = HashMap::new();
+    for (i, slice) in slices.iter().enumerate() {
+        let rows = (slice[0].row_end - slice[0].row_start) as usize;
+        for (&g, group) in &columns.groups {
+            let segment = slice
+                .iter()
+                .find(|s| s.group == g)
+                .ok_or_else(|| QdbError::corrupt(&slice[0].key, format!("missing group {g}")))?;
+            let at = *by_file
+                .entry((segment.key.clone(), group.cols.clone()))
+                .or_insert_with(|| {
+                    files.push(FileJob::new(segment, group, rows));
+                    files.len() - 1
+                });
+            let window = segment.offset.map(|o| (o as usize, rows));
+            files[at].uses.push((i, g, window));
+        }
+    }
+    Ok(files)
+}
+
 /// What was fetched for a [`FileJob`].
 enum Payload {
     /// The whole file, or `None` if it is missing.
@@ -633,6 +781,49 @@ fn windows(slice: &[SegmentEntry], from: usize, to: usize, ns: &[i64]) -> Vec<Se
             size: s.size,
         })
         .collect()
+}
+
+/// The stored rows of an update before and after the range it replaces. Index order puts
+/// the slices entirely outside the range first and last, so each side stays in row order.
+#[derive(Default)]
+struct UpdateSplit {
+    before: UpdateSide,
+    after: UpdateSide,
+}
+
+/// Stored rows on one side of an update: row slices kept (whole or as windows of the same
+/// files) and small leftovers to rewrite with the new rows.
+#[derive(Default)]
+struct UpdateSide {
+    kept: Vec<Vec<SegmentEntry>>,
+    rows: Vec<RecordBatch>,
+}
+
+/// The index range `[start, end]` an update replaces: `date_range`, which must contain the
+/// new rows, or else the span of the new rows (an empty range when there are none).
+fn update_range(frame: &Frame, date_range: Option<(i64, i64)>) -> Result<(i64, i64)> {
+    let mut data_min = None;
+    let mut data_max = None;
+    for batch in &frame.batches {
+        let ns = frame::index_ns(batch.column(0).as_ref())?;
+        data_min = data_min.or(ns.first().copied());
+        data_max = ns.last().copied().or(data_max);
+    }
+    match (date_range, data_min, data_max) {
+        (Some((s, e)), _, _) if s > e => {
+            Err(QdbError::invalid("date_range start is after its end"))
+        }
+        (Some((s, e)), lo, hi) => {
+            if lo.is_some_and(|lo| lo < s) || hi.is_some_and(|hi| hi > e) {
+                return Err(QdbError::invalid(
+                    "update data has index values outside date_range",
+                ));
+            }
+            Ok((s, e))
+        }
+        (None, Some(lo), Some(hi)) => Ok((lo, hi)),
+        (None, _, _) => Ok((i64::MAX, i64::MIN)),
+    }
 }
 
 /// Concatenate row slices, assigning consecutive row numbers.
@@ -905,19 +1096,52 @@ impl Library {
         })
     }
 
-    /// Serialize an index object. It is written immediately on stores without batched
-    /// writes, otherwise together with the version record in [`Library::commit`].
-    #[allow(clippy::too_many_arguments)]
+    /// Write the index of a new version and commit it. `new_keys` are the objects written
+    /// for it (the segments not shared with earlier versions), removed if no version is
+    /// created. They are kept once the version record is written, whatever fails afterwards:
+    /// deleting them would leave a version that cannot be read.
+    async fn commit_segments(
+        &self,
+        symbol: &str,
+        mut draft: Draft<'_>,
+        mut new_keys: Vec<String>,
+        unflushed: Vec<(String, bytes::Bytes, PutMode)>,
+    ) -> Result<VersionRecord> {
+        let index = self.put_index(symbol, &mut draft, unflushed).await?;
+        new_keys.push(index.key.clone());
+        let make = self.version_template(
+            symbol,
+            &index.key,
+            draft.num_rows,
+            draft.index_column,
+            draft.metadata,
+            draft.normalization,
+        );
+        let record = match self.commit(symbol, draft.base, Some(&index), make).await {
+            Ok(record) => record,
+            Err(CommitError { error, committed }) => {
+                if !committed {
+                    let _ = self.storage.delete_many(&new_keys).await;
+                }
+                return Err(error);
+            }
+        };
+        if draft.prune_previous_versions {
+            self.prune_previous_versions(symbol).await?;
+        }
+        Ok(record)
+    }
+
+    /// Serialize the index object of `draft` (taking its segments and column groups). It is
+    /// written immediately on stores without batched writes, otherwise together with the
+    /// version record in [`Library::commit`].
     async fn put_index(
         &self,
         symbol: &str,
-        schema: &Schema,
-        index_column: Option<String>,
-        num_rows: u64,
-        column_groups: Vec<Vec<usize>>,
-        segments: Vec<SegmentEntry>,
+        draft: &mut Draft<'_>,
         unflushed: Vec<(String, bytes::Bytes, PutMode)>,
     ) -> Result<PendingIndex> {
+        let segments = std::mem::take(&mut draft.segments);
         let windowed = segments.iter().any(|s| s.offset.is_some());
         let parquet = segments
             .iter()
@@ -930,10 +1154,10 @@ impl Library {
             } else {
                 BASE_FORMAT_VERSION
             },
-            schema: codec::encode_schema(schema)?,
-            index_column,
-            num_rows,
-            column_groups,
+            schema: codec::encode_schema(draft.schema)?,
+            index_column: draft.index_column.clone(),
+            num_rows: draft.num_rows,
+            column_groups: std::mem::take(&mut draft.column_groups),
             segments,
         };
         let pending = PendingIndex {
@@ -1027,28 +1251,6 @@ impl Library {
         .into())
     }
 
-    /// Commit, deleting the freshly written objects if no version was created. They are
-    /// kept when the version record was written, whatever failed afterwards: deleting them
-    /// would leave a version that cannot be read.
-    async fn commit_or_cleanup(
-        &self,
-        symbol: &str,
-        base: Base,
-        new_keys: Vec<String>,
-        index: &PendingIndex,
-        make: impl Fn(u64) -> VersionRecord,
-    ) -> Result<VersionRecord> {
-        match self.commit(symbol, base, Some(index), make).await {
-            Ok(record) => Ok(record),
-            Err(CommitError { error, committed }) => {
-                if !committed {
-                    let _ = self.storage.delete_many(&new_keys).await;
-                }
-                Err(error)
-            }
-        }
-    }
-
     fn version_template(
         &self,
         symbol: &str,
@@ -1088,34 +1290,20 @@ impl Library {
             self.options.columns_per_segment,
         );
         let written = self.write_segments(symbol, &frame, &groups, 0).await?;
-        let mut new_keys: Vec<String> = written.segments.iter().map(|s| s.key.clone()).collect();
-        let index = self
-            .put_index(
-                symbol,
-                &frame.schema,
-                options.index_column.clone(),
-                frame.num_rows as u64,
-                groups,
-                written.segments,
-                written.unflushed,
-            )
-            .await?;
-        new_keys.push(index.key.clone());
-        let make = self.version_template(
-            symbol,
-            &index.key,
-            frame.num_rows as u64,
-            options.index_column.clone(),
-            options.metadata,
-            options.normalization,
-        );
-        let record = self
-            .commit_or_cleanup(symbol, Base::Any, new_keys, &index, make)
-            .await?;
-        if options.prune_previous_versions {
-            self.prune_previous_versions(symbol).await?;
-        }
-        Ok(record)
+        let new_keys = written.keys();
+        let draft = Draft {
+            base: Base::Any,
+            schema: &frame.schema,
+            index_column: options.index_column,
+            num_rows: frame.num_rows as u64,
+            column_groups: groups,
+            segments: written.segments,
+            metadata: options.metadata,
+            normalization: options.normalization,
+            prune_previous_versions: options.prune_previous_versions,
+        };
+        self.commit_segments(symbol, draft, new_keys, written.unflushed)
+            .await
     }
 
     /// Add rows to the end of a symbol, creating it if needed.
@@ -1156,43 +1344,22 @@ impl Library {
         let written = self
             .write_segments(symbol, &frame, &index.column_groups, index.num_rows)
             .await?;
-        let mut new_keys: Vec<String> = written.segments.iter().map(|s| s.key.clone()).collect();
-        let num_rows = index.num_rows + frame.num_rows as u64;
+        let new_keys = written.keys();
         let mut segments = index.segments;
         segments.extend(written.segments);
-        let index = self
-            .put_index(
-                symbol,
-                &schema,
-                index_column.clone(),
-                num_rows,
-                index.column_groups,
-                segments,
-                written.unflushed,
-            )
-            .await?;
-        new_keys.push(index.key.clone());
-        let make = self.version_template(
-            symbol,
-            &index.key,
-            num_rows,
+        let draft = Draft {
+            base: Base::Exactly(Some(prev.version)),
+            schema: &schema,
             index_column,
-            options.metadata,
-            prev.normalization.clone().or(options.normalization),
-        );
-        let record = self
-            .commit_or_cleanup(
-                symbol,
-                Base::Exactly(Some(prev.version)),
-                new_keys,
-                &index,
-                make,
-            )
-            .await?;
-        if options.prune_previous_versions {
-            self.prune_previous_versions(symbol).await?;
-        }
-        Ok(record)
+            num_rows: index.num_rows + frame.num_rows as u64,
+            column_groups: index.column_groups,
+            segments,
+            metadata: options.metadata,
+            normalization: prev.normalization.or(options.normalization),
+            prune_previous_versions: options.prune_previous_versions,
+        };
+        self.commit_segments(symbol, draft, new_keys, written.unflushed)
+            .await
     }
 
     /// Replace the rows of a timeseries symbol within a date range with `data`.
@@ -1249,149 +1416,107 @@ impl Library {
         let (index, schema) = self.load_index(&prev.index_key).await?;
         let frame = frame::normalize(data, Some(&index_column))?;
         let (schema, frame) = frame::reconcile(&schema, frame)?;
+        let range = update_range(&frame, options.date_range)?;
 
-        let mut data_min = None;
-        let mut data_max = None;
-        for batch in &frame.batches {
-            let ns = frame::index_ns(batch.column(0).as_ref())?;
-            data_min = data_min.or(ns.first().copied());
-            data_max = ns.last().copied().or(data_max);
-        }
-        let (start, end) = match (options.date_range, data_min, data_max) {
-            (Some((s, e)), lo, hi) => {
-                if s > e {
-                    return Err(QdbError::invalid("date_range start is after its end"));
-                }
-                if lo.is_some_and(|lo| lo < s) || hi.is_some_and(|hi| hi > e) {
-                    return Err(QdbError::invalid(
-                        "update data has index values outside date_range",
-                    ));
-                }
-                (s, e)
-            }
-            (None, Some(lo), Some(hi)) => (lo, hi),
-            (None, _, _) => (i64::MAX, i64::MIN), // empty data, no range: nothing replaced
-        };
-
-        // Slices entirely before/after the range are kept. Overlapping slices keep their
-        // untouched rows in place as windows of the same segment files; only the index column
-        // is read to find the window boundaries, and only the new rows are written.
+        // Untouched rows are kept in place; only the new rows (and small leftovers of the
+        // stored ones) are written.
         let bare = frame::bare_schema(schema.fields().iter().cloned());
-        let small_window = (self.options.rows_per_segment / 8).max(1);
-        let all_fields: Vec<usize> = (0..schema.fields().len()).collect();
-        let mut head_rows: Vec<RecordBatch> = Vec::new();
-        let mut tail_rows: Vec<RecordBatch> = Vec::new();
-        let mut before: Vec<Vec<SegmentEntry>> = Vec::new();
-        let mut head: Vec<Vec<SegmentEntry>> = Vec::new();
-        let mut tail: Vec<Vec<SegmentEntry>> = Vec::new();
-        let mut after: Vec<Vec<SegmentEntry>> = Vec::new();
-        for slice in row_slices(&index) {
-            let first = &slice[0];
-            let (lo, hi) = (
-                first.index_start.unwrap_or(i64::MIN),
-                first.index_end.unwrap_or(i64::MAX),
-            );
-            if hi < start {
-                before.push(slice.to_vec());
-            } else if lo > end {
-                after.push(slice.to_vec());
-            } else {
-                let idx = self.fetch_slice(&index, &schema, slice, &[0]).await?;
-                let ns = frame::index_ns(idx.column(0).as_ref())?;
-                let keep_head = ns.partition_point(|v| *v < start);
-                let keep_tail_from = ns.partition_point(|v| *v <= end);
-                let tail_len = ns.len() - keep_tail_from;
-                // Small leftovers are rewritten with the new rows rather than kept as windows,
-                // which bounds fragmentation from repeated small updates.
-                let small_head = keep_head > 0 && keep_head < small_window;
-                let small_tail = tail_len > 0 && tail_len < small_window;
-                let full = if small_head || small_tail {
-                    let batch = self
-                        .fetch_slice(&index, &schema, slice, &all_fields)
-                        .await?;
-                    Some(frame::with_schema(&batch, &bare)?)
-                } else {
-                    None
-                };
-                if keep_head > 0 {
-                    match &full {
-                        Some(batch) if small_head => head_rows.push(batch.slice(0, keep_head)),
-                        _ => head.push(windows(slice, 0, keep_head, &ns)),
-                    }
-                }
-                if tail_len > 0 {
-                    match &full {
-                        Some(batch) if small_tail => {
-                            tail_rows.push(batch.slice(keep_tail_from, tail_len));
-                        }
-                        _ => tail.push(windows(slice, keep_tail_from, ns.len(), &ns)),
-                    }
-                }
-            }
-        }
-
-        let mut middle = head_rows;
+        let split = self.split_for_update(&index, &schema, &bare, range).await?;
+        let mut middle = split.before.rows;
         for batch in &frame.batches {
             middle.push(frame::with_schema(batch, &bare)?);
         }
-        middle.extend(tail_rows);
+        middle.extend(split.after.rows);
         let data = Frame {
             num_rows: middle.iter().map(RecordBatch::num_rows).sum(),
             batches: middle,
-            schema: bare.clone(),
+            schema: bare,
             has_index: true,
         };
         let written = self
             .write_segments(symbol, &data, &index.column_groups, 0)
             .await?;
-        let mut new_keys: Vec<String> = written.segments.iter().map(|s| s.key.clone()).collect();
-        let data_slices: Vec<Vec<SegmentEntry>> = written
+        let new_keys = written.keys();
+        let data_slices = written
             .segments
             .chunk_by(|a, b| a.row_start == b.row_start)
-            .map(<[SegmentEntry]>::to_vec)
-            .collect();
+            .map(<[SegmentEntry]>::to_vec);
         let segments = renumber(
-            before
+            split
+                .before
+                .kept
                 .into_iter()
-                .chain(head)
                 .chain(data_slices)
-                .chain(tail)
-                .chain(after),
+                .chain(split.after.kept),
         );
-        let num_rows = segments.last().map_or(0, |s| s.row_end);
-        let index = self
-            .put_index(
-                symbol,
-                &schema,
-                Some(index_column.clone()),
-                num_rows,
-                index.column_groups,
-                segments,
-                written.unflushed,
-            )
-            .await?;
-        new_keys.push(index.key.clone());
-        let make = self.version_template(
-            symbol,
-            &index.key,
-            num_rows,
-            Some(index_column),
-            options.metadata,
-            prev.normalization.clone().or(options.normalization),
-        );
-        let record = self
-            .commit_or_cleanup(
-                symbol,
-                Base::Exactly(Some(prev.version)),
-                new_keys,
-                &index,
-                make,
-            )
-            .await?;
-        if options.prune_previous_versions {
-            self.prune_previous_versions(symbol).await?;
+        let draft = Draft {
+            base: Base::Exactly(Some(prev.version)),
+            schema: &schema,
+            index_column: Some(index_column),
+            num_rows: segments.last().map_or(0, |s| s.row_end),
+            column_groups: index.column_groups,
+            segments,
+            metadata: options.metadata,
+            normalization: prev.normalization.or(options.normalization),
+            prune_previous_versions: options.prune_previous_versions,
+        };
+        self.commit_segments(symbol, draft, new_keys, written.unflushed)
+            .await
+    }
+
+    /// Split the stored row slices around the index range `[start, end]` an update replaces.
+    /// Slices entirely outside it are kept. Overlapping slices keep their untouched rows as
+    /// windows of the same segment files (only the index column is read to find them), except
+    /// leftovers smaller than an eighth of a segment, which are read (with schema `bare`) to
+    /// be rewritten with the new rows: that bounds fragmentation from repeated small updates.
+    async fn split_for_update(
+        &self,
+        index: &IndexRecord,
+        schema: &SchemaRef,
+        bare: &SchemaRef,
+        (start, end): (i64, i64),
+    ) -> Result<UpdateSplit> {
+        let small_window = (self.options.rows_per_segment / 8).max(1);
+        let all_fields: Vec<usize> = (0..schema.fields().len()).collect();
+        let mut split = UpdateSplit::default();
+        for slice in row_slices(index) {
+            let first = &slice[0];
+            if first.index_end.is_some_and(|hi| hi < start) {
+                split.before.kept.push(slice.to_vec());
+                continue;
+            }
+            if first.index_start.is_some_and(|lo| lo > end) {
+                split.after.kept.push(slice.to_vec());
+                continue;
+            }
+            let idx = self.fetch_slice(index, schema, slice, &[0]).await?;
+            let ns = frame::index_ns(idx.column(0).as_ref())?;
+            let small = |from: usize, to: usize| from < to && to - from < small_window;
+            let parts = [
+                (0, ns.partition_point(|v| *v < start), &mut split.before),
+                (
+                    ns.partition_point(|v| *v <= end),
+                    ns.len(),
+                    &mut split.after,
+                ),
+            ];
+            let full = if parts.iter().any(|(from, to, _)| small(*from, *to)) {
+                let batch = self.fetch_slice(index, schema, slice, &all_fields).await?;
+                Some(frame::with_schema(&batch, bare)?)
+            } else {
+                None
+            };
+            for (from, to, side) in parts {
+                if from == to {
+                    continue;
+                }
+                match &full {
+                    Some(batch) if small(from, to) => side.rows.push(batch.slice(from, to - from)),
+                    _ => side.kept.push(windows(slice, from, to, &ns)),
+                }
+            }
         }
-        Ok(record)
+        Ok(split)
     }
 
     /// Create a new version with the same data and new metadata.
@@ -1445,112 +1570,68 @@ impl Library {
         fields: &[usize],
         views: bool,
     ) -> Result<(Vec<RecordBatch>, Vec<std::ops::Range<usize>>)> {
-        let has_index = index.index_column.is_some();
-        // Where each schema position lives: (group, column within the segment).
-        let mut location: HashMap<usize, (usize, usize)> = HashMap::new();
-        for (g, positions) in index.column_groups.iter().enumerate() {
-            for (j, &p) in positions.iter().enumerate() {
-                location.insert(p, (g, j + usize::from(has_index)));
+        let range_reads = !self.storage.values_pin_storage() && self.storage.prefers_range_reads();
+        let columns = ColumnPlan::new(index, schema, fields, range_reads)?;
+        let files = file_jobs(slices, &columns)?;
+        let decoded = self.fetch_files(files, views).await?;
+        let mut ranges: Vec<std::ops::Range<usize>> =
+            decoded.iter().filter_map(|(_, r)| r.clone()).collect();
+        ranges.sort_by_key(|r| r.start);
+
+        let mut arrays: HashMap<(usize, usize, usize), arrow_array::ArrayRef> = HashMap::new();
+        for (slice, group, cols, batch) in decoded.into_iter().flat_map(|(parts, _)| parts) {
+            for (k, col) in cols.into_iter().enumerate() {
+                arrays.insert((slice, group, col), batch.column(k).clone());
             }
-        }
-        let locate = |f: usize| -> Option<(usize, usize)> {
-            if has_index && f == 0 {
-                Some((0, 0))
-            } else {
-                location.get(&f).copied()
-            }
-        };
-        let mut per_group: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        // Schema positions read from each group, for estimating their share of its files.
-        let mut group_fields: HashMap<usize, Vec<usize>> = HashMap::new();
-        for &f in fields {
-            let (g, col) = locate(f)
-                .ok_or_else(|| QdbError::corrupt("index", "column missing from layout"))?;
-            per_group.entry(g).or_default().push(col);
-            group_fields.entry(g).or_default().push(f);
-        }
-        for cols in per_group.values_mut() {
-            cols.sort_unstable();
-            cols.dedup();
         }
 
-        // Estimated bytes per row of each group's whole file, for fetches of index objects
-        // that do not record file sizes.
-        let group_files: HashMap<usize, Vec<usize>> = per_group
-            .keys()
-            .map(|&g| {
-                let stored = index.column_groups.get(g).into_iter().flatten().copied();
-                (
-                    g,
-                    has_index.then_some(0).into_iter().chain(stored).collect(),
-                )
-            })
-            .collect();
-        let file_row_width: HashMap<usize, usize> = group_files
+        let out_fields: Vec<FieldRef> =
+            fields.iter().map(|&f| schema.fields()[f].clone()).collect();
+        let out_schema = frame::bare_schema(out_fields.clone());
+        let batches = slices
             .iter()
-            .map(|(&g, fields)| (g, row_width(schema, fields.iter().copied())))
-            .collect();
-        // Groups whose files can be read as byte ranges of the columns needed, with the share
-        // of each file those columns are estimated to take.
-        let pinned = self.storage.values_pin_storage();
-        let range_share: HashMap<usize, f64> = if pinned || !self.storage.prefers_range_reads() {
-            HashMap::new()
-        } else {
-            group_files
-                .iter()
-                .filter(|(_, fs)| fs.iter().all(|&f| partial::laid_out(&schema.fields()[f])))
-                .map(|(&g, _)| {
-                    let read = row_width(schema, group_fields[&g].iter().copied());
-                    (g, read as f64 / file_row_width[&g] as f64)
-                })
-                .filter(|(_, share)| *share <= RANGE_READ_MAX_SHARE)
-                .collect()
-        };
-        let mut files: Vec<FileJob> = Vec::new();
-        let mut by_file: HashMap<(String, Vec<usize>), usize> = HashMap::new();
-        for (i, slice) in slices.iter().enumerate() {
-            let rows = (slice[0].row_end - slice[0].row_start) as usize;
-            for (&g, cols) in &per_group {
-                let segment = slice.iter().find(|s| s.group == g).ok_or_else(|| {
-                    QdbError::corrupt(&slice[0].key, format!("missing group {g}"))
-                })?;
-                let window = segment.offset.map(|o| (o as usize, rows));
-                let at = *by_file
-                    .entry((segment.key.clone(), cols.clone()))
-                    .or_insert_with(|| {
-                        let file_rows = segment.offset.unwrap_or(0) as usize + rows;
-                        let share = range_share.get(&g).copied();
-                        let ranged = segment.size.filter(|&size| {
-                            share.is_some()
-                                && segment.encoding == SegmentEncoding::Ipc
-                                && size >= RANGE_READ_MIN_BYTES
-                        });
-                        let estimate = match (ranged, segment.size) {
-                            (Some(size), _) => {
-                                (size as f64 * share.unwrap_or(1.0)) as usize
-                                    + partial::HEAD_BYTES as usize
-                            }
-                            (None, Some(size)) => size as usize,
-                            (None, None) => file_rows.saturating_mul(file_row_width[&g]),
-                        };
-                        files.push(FileJob {
-                            key: segment.key.clone(),
-                            cols: cols.clone(),
-                            uses: Vec::new(),
-                            estimate,
-                            ranged,
-                        });
-                        files.len() - 1
-                    });
-                files[at].uses.push((i, g, window));
-            }
-        }
+            .enumerate()
+            .map(|(i, slice)| {
+                let rows = (slice[0].row_end - slice[0].row_start) as usize;
+                let slice_arrays = columns
+                    .located
+                    .iter()
+                    .zip(&out_fields)
+                    .map(|(&(g, col), field)| {
+                        let array = arrays.get(&(i, g, col)).cloned().ok_or_else(|| {
+                            QdbError::corrupt(&slice[0].key, "decoded column missing")
+                        })?;
+                        // Older segments may hold a column as Null before its type was known.
+                        if array.data_type() == field.data_type() {
+                            Ok(array)
+                        } else {
+                            Ok(arrow_cast::cast(&array, field.data_type())?)
+                        }
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(RecordBatch::try_new_with_options(
+                    out_schema.clone(),
+                    slice_arrays,
+                    &RecordBatchOptions::new().with_row_count(Some(rows)),
+                )?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok((batches, ranges))
+    }
 
-        // LMDB: zero-copy batched fetches in one transaction each, one batch prefetched.
-        // Other stores: independent fetches, as many in flight as the store asks for.
-        // Fetches and decodes complete in any order (results are keyed by slice and group),
-        // so a slow request holds only its own slot: an ordered pipeline would stall every
-        // other slot behind it once they finished.
+    /// Fetch and decode `files`.
+    ///
+    /// LMDB: zero-copy batched fetches in one transaction each, one batch prefetched.
+    /// Other stores: independent fetches, as many in flight as the store asks for.
+    /// Fetches and decodes complete in any order (results are keyed by slice and group),
+    /// so a slow request holds only its own slot: an ordered pipeline would stall every
+    /// other slot behind it once they finished.
+    async fn fetch_files(
+        &self,
+        files: Vec<FileJob>,
+        views: bool,
+    ) -> Result<Vec<(Vec<Decoded>, Option<std::ops::Range<usize>>)>> {
+        let pinned = self.storage.values_pin_storage();
         let view_mode = match (pinned, views) {
             (true, false) => Views::Copy,
             (true, true) => Views::Keep,
@@ -1611,57 +1692,13 @@ impl Library {
                 ))
             }
         });
-        let decoded: Vec<(Vec<Decoded>, Option<std::ops::Range<usize>>)> =
-            futures::stream::iter(fetches)
-                .buffer_unordered(in_flight)
-                .try_flatten()
-                .map(move |item: Result<FetchedFile>| decode_file(item, view_mode))
-                .buffer_unordered(decode_concurrency)
-                .try_collect()
-                .await?;
-        let mut ranges: Vec<std::ops::Range<usize>> =
-            decoded.iter().filter_map(|(_, r)| r.clone()).collect();
-        ranges.sort_by_key(|r| r.start);
-
-        let mut columns: HashMap<(usize, usize, usize), arrow_array::ArrayRef> = HashMap::new();
-        for (slice, group, cols, batch) in decoded.into_iter().flat_map(|(parts, _)| parts) {
-            for (k, col) in cols.into_iter().enumerate() {
-                columns.insert((slice, group, col), batch.column(k).clone());
-            }
-        }
-
-        let out_fields: Vec<FieldRef> =
-            fields.iter().map(|&f| schema.fields()[f].clone()).collect();
-        let out_schema = frame::bare_schema(out_fields.clone());
-        slices
-            .iter()
-            .enumerate()
-            .map(|(i, slice)| {
-                let rows = (slice[0].row_end - slice[0].row_start) as usize;
-                let arrays = fields
-                    .iter()
-                    .zip(&out_fields)
-                    .map(|(&f, field)| {
-                        let (g, col) = locate(f).expect("located above");
-                        let array = columns.get(&(i, g, col)).cloned().ok_or_else(|| {
-                            QdbError::corrupt(&slice[0].key, "decoded column missing")
-                        })?;
-                        // Older segments may hold a column as Null before its type was known.
-                        if array.data_type() == field.data_type() {
-                            Ok(array)
-                        } else {
-                            Ok(arrow_cast::cast(&array, field.data_type())?)
-                        }
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                Ok(RecordBatch::try_new_with_options(
-                    out_schema.clone(),
-                    arrays,
-                    &RecordBatchOptions::new().with_row_count(Some(rows)),
-                )?)
-            })
-            .collect::<Result<Vec<_>>>()
-            .map(|batches| (batches, ranges))
+        futures::stream::iter(fetches)
+            .buffer_unordered(in_flight)
+            .try_flatten()
+            .map(move |item: Result<FetchedFile>| decode_file(item, view_mode))
+            .buffer_unordered(decode_concurrency)
+            .try_collect()
+            .await
     }
 
     /// Resolve a read to its version, columns and the row slices it touches.

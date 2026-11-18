@@ -131,6 +131,20 @@ impl ParsedUri {
         ))
     }
 
+    /// A positive size such as `512MB` (see [`parse_size`]).
+    fn size_param(&self, key: &str) -> Result<Option<usize>> {
+        self.param(key)
+            .map(|v| {
+                parse_size(v).filter(|n| *n > 0).ok_or_else(|| {
+                    StorageError::invalid_uri(
+                        &self.raw,
+                        format!("'{key}' must be a size such as 512MB, got '{v}'"),
+                    )
+                })
+            })
+            .transpose()
+    }
+
     fn local_path(&self) -> Result<std::path::PathBuf> {
         if self.location.is_empty() {
             return Err(StorageError::invalid_uri(&self.raw, "missing path"));
@@ -178,7 +192,7 @@ fn open_parsed(uri: &ParsedUri, options: &OpenOptions) -> Result<Arc<dyn Storage
         "mem" | "memory" => Ok(Arc::new(MemoryStorage::new())),
         "file" => {
             let path = uri.local_path()?;
-            let read_memory = read_memory(uri)?;
+            let read_memory = uri.size_param("read_memory")?;
             std::fs::create_dir_all(&path).map_err(StorageError::backend)?;
             let store = LocalFileSystem::new_with_prefix(&path)
                 .map_err(StorageError::backend)?
@@ -191,73 +205,16 @@ fn open_parsed(uri: &ParsedUri, options: &OpenOptions) -> Result<Arc<dyn Storage
             Ok(Arc::new(storage))
         }
         #[cfg(feature = "lmdb")]
-        "lmdb" => {
-            let map_size = uri
-                .param("map_size")
-                .map(|v| {
-                    parse_size(v).ok_or_else(|| {
-                        StorageError::invalid_uri(&uri.raw, format!("invalid map_size '{v}'"))
-                    })
-                })
-                .transpose()?;
-            Ok(Arc::new(crate::LmdbStorage::open(
-                uri.local_path()?,
-                map_size,
-            )?))
-        }
+        "lmdb" => Ok(Arc::new(crate::LmdbStorage::open(
+            uri.local_path()?,
+            uri.size_param("map_size")?,
+        )?)),
         #[cfg(feature = "s3")]
-        "s3" => {
-            use object_store::aws::AmazonS3Builder;
-            let (bucket, prefix) = uri.bucket_and_prefix()?;
-            let mut builder = AmazonS3Builder::from_env().with_bucket_name(&bucket);
-            if let Some(v) = uri.param("region") {
-                builder = builder.with_region(v);
-            }
-            if let Some(v) = uri.param("endpoint") {
-                builder = builder.with_endpoint(v);
-            }
-            if let Some(v) = uri.param("access_key_id") {
-                builder = builder.with_access_key_id(v);
-            }
-            if let Some(v) = uri.param("secret_access_key") {
-                builder = builder.with_secret_access_key(v);
-            }
-            if let Some(v) = uri.param("session_token") {
-                builder = builder.with_token(v);
-            }
-            if let Some(v) = uri.bool_param("allow_http")? {
-                builder = builder.with_allow_http(v);
-            }
-            if let Some(v) = uri.bool_param("virtual_hosted_style")? {
-                builder = builder.with_virtual_hosted_style_request(v);
-            }
-            let keys_in_uri = ["access_key_id", "secret_access_key", "session_token"]
-                .iter()
-                .any(|key| uri.param(key).is_some());
-            if let Some(source) = &options.s3_credentials {
-                if keys_in_uri {
-                    return Err(StorageError::invalid_uri(
-                        &uri.raw,
-                        "credentials are given both in the URI and by a credential source",
-                    ));
-                }
-                builder = builder.with_credentials(crate::aws::refreshing(source.clone()));
-            } else if !keys_in_uri {
-                let env = |key: &str| std::env::var(key).ok().filter(|v| !v.is_empty());
-                let container = crate::aws::ContainerCredentials::from_env(&env)
-                    .map_err(StorageError::backend)?;
-                if let Some(container) = container {
-                    builder = builder.with_credentials(crate::aws::refreshing(Arc::new(container)));
-                }
-            }
-            let store = builder.build().map_err(StorageError::backend)?;
-            cloud(store, prefix, format!("s3://{bucket}"), uri)
-        }
+        "s3" => open_s3(uri, options),
         #[cfg(feature = "s3")]
         "r2" => {
             let (bucket, prefix) = uri.bucket_and_prefix()?;
-            let env = |key: &str| std::env::var(key).ok().filter(|v| !v.is_empty());
-            let settings = R2Settings::resolve(uri, &env)?;
+            let settings = R2Settings::resolve(uri, &env_var)?;
             let store = settings
                 .builder(&bucket)
                 .build()
@@ -293,6 +250,71 @@ fn open_parsed(uri: &ParsedUri, options: &OpenOptions) -> Result<Arc<dyn Storage
             cloud(store, prefix, format!("gs://{bucket}"), uri)
         }
         other => Err(StorageError::UnsupportedScheme(other.to_string())),
+    }
+}
+
+/// A process environment variable, with empty values treated as unset.
+#[cfg(feature = "s3")]
+fn env_var(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|v| !v.is_empty())
+}
+
+#[cfg(feature = "s3")]
+fn open_s3(uri: &ParsedUri, options: &OpenOptions) -> Result<Arc<dyn Storage>> {
+    use object_store::aws::AmazonS3Builder;
+    let (bucket, prefix) = uri.bucket_and_prefix()?;
+    let mut builder = AmazonS3Builder::from_env().with_bucket_name(&bucket);
+    if let Some(v) = uri.param("region") {
+        builder = builder.with_region(v);
+    }
+    if let Some(v) = uri.param("endpoint") {
+        builder = builder.with_endpoint(v);
+    }
+    if let Some(v) = uri.param("access_key_id") {
+        builder = builder.with_access_key_id(v);
+    }
+    if let Some(v) = uri.param("secret_access_key") {
+        builder = builder.with_secret_access_key(v);
+    }
+    if let Some(v) = uri.param("session_token") {
+        builder = builder.with_token(v);
+    }
+    if let Some(v) = uri.bool_param("allow_http")? {
+        builder = builder.with_allow_http(v);
+    }
+    if let Some(v) = uri.bool_param("virtual_hosted_style")? {
+        builder = builder.with_virtual_hosted_style_request(v);
+    }
+    if let Some(provider) = s3_credentials(uri, options)? {
+        builder = builder.with_credentials(provider);
+    }
+    let store = builder.build().map_err(StorageError::backend)?;
+    cloud(store, prefix, format!("s3://{bucket}"), uri)
+}
+
+/// The renewing S3 credential provider to use instead of `object_store`'s own chain: the
+/// caller's credential source, or else container credentials, unless keys are in the URI
+/// (see the module docs for the order).
+#[cfg(feature = "s3")]
+fn s3_credentials(
+    uri: &ParsedUri,
+    options: &OpenOptions,
+) -> Result<Option<object_store::aws::AwsCredentialProvider>> {
+    let keys_in_uri = ["access_key_id", "secret_access_key", "session_token"]
+        .iter()
+        .any(|key| uri.param(key).is_some());
+    match &options.s3_credentials {
+        Some(_) if keys_in_uri => Err(StorageError::invalid_uri(
+            &uri.raw,
+            "credentials are given both in the URI and by a credential source",
+        )),
+        Some(source) => Ok(Some(crate::aws::refreshing(source.clone()))),
+        None if keys_in_uri => Ok(None),
+        None => {
+            let container = crate::aws::ContainerCredentials::from_env(&env_var)
+                .map_err(StorageError::backend)?;
+            Ok(container.map(|c| crate::aws::refreshing(Arc::new(c))))
+        }
     }
 }
 
@@ -422,24 +444,11 @@ fn cloud<S: ObjectStore>(
         None => ObjectStorage::new(Arc::new(store), base),
     };
     let mut storage = storage.with_read_concurrency(read_concurrency);
-    if let Some(bytes) = read_memory(uri)? {
+    // The store's read memory budget (see [`crate::ReadBudget`]).
+    if let Some(bytes) = uri.size_param("read_memory")? {
         storage = storage.with_read_memory(bytes);
     }
     Ok(Arc::new(storage))
-}
-
-/// The `read_memory` parameter: the store's read memory budget (see [`crate::ReadBudget`]).
-fn read_memory(uri: &ParsedUri) -> Result<Option<usize>> {
-    uri.param("read_memory")
-        .map(|v| {
-            parse_size(v).filter(|n| *n > 0).ok_or_else(|| {
-                StorageError::invalid_uri(
-                    &uri.raw,
-                    format!("'read_memory' must be a size such as 512MB, got '{v}'"),
-                )
-            })
-        })
-        .transpose()
 }
 
 #[cfg(test)]
@@ -485,6 +494,18 @@ mod tests {
             Err(StorageError::UnsupportedScheme(_))
         ));
         assert!(open("s3://?region=x").is_err());
+    }
+
+    #[cfg(feature = "lmdb")]
+    #[test]
+    fn rejects_a_zero_map_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = format!("lmdb://{}?map_size=0", dir.path().display());
+        let Err(err) = open(&uri) else {
+            panic!("map_size=0 is accepted")
+        };
+        let err = err.to_string();
+        assert!(err.contains("'map_size' must be a size"), "{err}");
     }
 
     #[cfg(feature = "s3")]

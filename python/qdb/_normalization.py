@@ -141,6 +141,16 @@ def _object_strings(values: pd.Series | pd.Index) -> pa.Array | None:
     return None if converted is None else pa.array(converted)
 
 
+def _column_array(values: pd.Series | pd.Index) -> pa.Array:
+    """One column as Arrow, by the fastest conversion that applies."""
+    array = _fast_array(values)
+    if array is None:
+        array = _object_strings(values)
+    if array is None:
+        array = pa.array(values, from_pandas=True)
+    return array
+
+
 def _table_from_pandas(df: pd.DataFrame, preserve_index: bool) -> pa.Table:
     """``pa.Table.from_pandas`` without its per-value and per-column overheads where possible.
 
@@ -154,22 +164,8 @@ def _table_from_pandas(df: pd.DataFrame, preserve_index: bool) -> pa.Table:
         return pa.Table.from_pandas(df, preserve_index=preserve_index)
     data_arrays = _matrix_columns(df)
     if data_arrays is None:
-        data_arrays = []
-        for _, values in df.items():
-            array = _fast_array(values)
-            if array is None:
-                array = _object_strings(values)
-            if array is None:
-                array = pa.array(values, from_pandas=True)
-            data_arrays.append(array)
-    arrays = list(data_arrays)
-    for values in index_levels:
-        array = _fast_array(values)
-        if array is None:
-            array = _object_strings(values)
-        if array is None:
-            array = pa.array(values, from_pandas=True)
-        arrays.append(array)
+        data_arrays = [_column_array(values) for _, values in df.items()]
+    arrays = [*data_arrays, *map(_column_array, index_levels)]
     fields = [pa.field(name, array.type) for name, array in zip(names, arrays, strict=True)]
     return pa.Table.from_arrays(arrays, schema=pa.schema(fields, metadata=metadata))
 
@@ -291,6 +287,28 @@ def _is_low_cardinality(column: pa.ChunkedArray) -> bool:
     return pc.count_distinct(sample).as_py() <= len(sample) * _LOW_CARDINALITY
 
 
+def _shared_strings(
+    table: pa.Table, pandas_meta: dict[str, Any], index_columns: set[str]
+) -> dict[str, np.ndarray]:
+    """Low-cardinality string data columns as object arrays, with one Python object per
+    distinct value shared by its rows.
+
+    Only columns pandas would rebuild as plain object strings: extension dtypes such as
+    pd.StringDtype must go through pyarrow so their dtype is restored.
+    """
+    numpy_types = {c.get("field_name"): c.get("numpy_type") for c in pandas_meta.get("columns", [])}
+    shared = {}
+    for field in table.schema:
+        if (
+            field.name not in index_columns
+            and numpy_types.get(field.name, "object") == "object"
+            and (pa.types.is_large_string(field.type) or pa.types.is_string(field.type))
+            and _is_low_cardinality(column := table.column(field.name))
+        ):
+            shared[field.name] = column.to_pandas(deduplicate_objects=True).to_numpy()
+    return shared
+
+
 def _table_to_pandas(table: pa.Table) -> pd.DataFrame:
     """``table.to_pandas()``, faster for string columns before pandas 3.
 
@@ -307,20 +325,7 @@ def _table_to_pandas(table: pa.Table) -> pd.DataFrame:
         return table.to_pandas(deduplicate_objects=False)
     pandas_meta = table.schema.pandas_metadata or {}
     index_columns = {c for c in pandas_meta.get("index_columns", []) if isinstance(c, str)}
-    # Only columns pandas would rebuild as plain object strings: extension dtypes such as
-    # pd.StringDtype must go through pyarrow so their dtype is restored.
-    numpy_types = {c.get("field_name"): c.get("numpy_type") for c in pandas_meta.get("columns", [])}
-    special = {}
-    for field in table.schema:
-        if field.name in index_columns or field.name in special:
-            continue
-        if numpy_types.get(field.name, "object") != "object":
-            continue
-        if pa.types.is_large_string(field.type) or pa.types.is_string(field.type):
-            column = table.column(field.name)
-            if _is_low_cardinality(column):
-                # One Python object per distinct value, shared by its rows.
-                special[field.name] = column.to_pandas(deduplicate_objects=True).to_numpy()
+    special = _shared_strings(table, pandas_meta, index_columns)
     if not special:
         return table.to_pandas(deduplicate_objects=False)
     df = table.drop_columns(list(special)).to_pandas(deduplicate_objects=False)
@@ -329,6 +334,13 @@ def _table_to_pandas(table: pa.Table) -> pd.DataFrame:
         if name in special:
             df.insert(loc, name, special[name])
     return df
+
+
+def _range_index(info: dict[str, Any], first_row: int, rows: int) -> pd.RangeIndex:
+    """The stored RangeIndex ``info`` for ``rows`` rows starting at row ``first_row``."""
+    step = info.get("step", 1)
+    start = info.get("start", 0) + step * first_row
+    return pd.RangeIndex(start, start + step * rows, step, name=info.get("name"))
 
 
 def _to_pandas(
@@ -340,11 +352,7 @@ def _to_pandas(
 
     if kind.startswith("pandas"):
         if index_info.get("type") == "range":
-            start = index_info.get("start", 0) + index_info.get("step", 1) * first_row
-            step = index_info.get("step", 1)
-            df.index = pd.RangeIndex(
-                start, start + step * len(df), step, name=index_info.get("name")
-            )
+            df.index = _range_index(index_info, first_row, len(df))
     elif index_column is not None and index_column in df.columns:
         df = df.set_index(index_column)
     else:
@@ -395,10 +403,7 @@ def block_to_pandas(
             values = np.frombuffer(index_values, dtype=f"datetime64[{result.index_unit}]")
             index = pd.DatetimeIndex(values, name=name, copy=False)
     elif norm.get("kind") == "pandas_df" and (norm.get("index") or {}).get("type") == "range":
-        info = norm["index"]
-        step = info.get("step", 1)
-        start = info.get("start", 0) + step * first_row
-        index = pd.RangeIndex(start, start + step * rows, step, name=info.get("name"))
+        index = _range_index(norm["index"], first_row, rows)
     else:
         index = pd.RangeIndex(first_row, first_row + rows)
     return pd.DataFrame(block.T, index=index, columns=columns, copy=False)

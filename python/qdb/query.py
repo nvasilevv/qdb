@@ -318,21 +318,7 @@ class QueryBuilder:
             raise InvalidInput("agg only makes sense right after groupby or resample")
         if not aggregations:
             raise InvalidInput("agg needs at least one aggregation")
-        specs = []
-        for out, spec in aggregations.items():
-            if isinstance(spec, str):
-                column, fn = out, spec
-            elif (
-                isinstance(spec, tuple) and len(spec) == 2 and all(isinstance(s, str) for s in spec)
-            ):
-                column, fn = spec
-            else:
-                raise InvalidInput(f"aggregation for {out!r} must be 'fn' or ('column', 'fn')")
-            fn = fn.lower()
-            if fn not in _AGGREGATIONS:
-                raise InvalidInput(f"unknown aggregation {fn!r}; expected one of {_AGGREGATIONS}")
-            specs.append([out, column, fn])
-        last["aggs"] = specs
+        last["aggs"] = [_agg_spec(out, spec) for out, spec in aggregations.items()]
         return self
 
     def head(self, n: int = 5) -> QueryBuilder:
@@ -393,6 +379,20 @@ class QueryBuilder:
 
     def __repr__(self) -> str:
         return f"QueryBuilder({json.dumps(self._clauses)})"
+
+
+def _agg_spec(out: str, spec: str | tuple[str, str]) -> list[str]:
+    """One ``agg`` entry as the engine's ``[out, column, fn]``."""
+    if isinstance(spec, str):
+        column, fn = out, spec
+    elif isinstance(spec, tuple) and len(spec) == 2 and all(isinstance(s, str) for s in spec):
+        column, fn = spec
+    else:
+        raise InvalidInput(f"aggregation for {out!r} must be 'fn' or ('column', 'fn')")
+    fn = fn.lower()
+    if fn not in _AGGREGATIONS:
+        raise InvalidInput(f"unknown aggregation {fn!r}; expected one of {_AGGREGATIONS}")
+    return [out, column, fn]
 
 
 def _wire(clauses: list[dict[str, Any]]) -> str:

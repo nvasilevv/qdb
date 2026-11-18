@@ -134,6 +134,28 @@ def _query_output(table: pa.Table, index: str | None, fmt: OutputFormat) -> Any:
     return df
 
 
+def _query_data(result: Any, fmt: OutputFormat) -> Any:
+    """The data of an engine query result in the requested format."""
+    out = result.data
+    info = out.version
+    if out.has_block:
+        # Data columns over the stored index, built like a plain read. `first_row` is the
+        # engine's position of the first row when only positional clauses selected the
+        # rows, else 0.
+        return block_to_pandas(out, info.normalization, info.index_column, out.first_row)
+    table = pa.table(out.take_table())
+    if result.preserves_schema:
+        # Only rows were dropped: the stored normalization still applies. A RangeIndex keeps
+        # the labels of a plain read for positional selections; filters renumber from the
+        # start, as ArcticDB does.
+        return denormalize(table, info.normalization, info.index_column, out.first_row, fmt)
+    if result.index is None and result.first_row is not None:
+        # apply on a symbol without a timeseries index: the rows are still a contiguous
+        # window of it, so it keeps the stored RangeIndex labels, like a plain read.
+        return denormalize(table, info.normalization, None, result.first_row, fmt)
+    return _query_output(table, result.index, fmt)
+
+
 class Library:
     """A namespace of versioned symbols. Get one from :class:`qdb.Arctic`."""
 
@@ -355,27 +377,7 @@ class Library:
             pandas_block=fmt is OutputFormat.PANDAS,
             **version,
         )
-        out = result.data
-        info = out.version
-        if out.has_block:
-            # Data columns over the stored index, built like a plain read. `first_row` is
-            # the engine's position of the first row when only positional clauses selected
-            # the rows, else 0.
-            data = block_to_pandas(out, info.normalization, info.index_column, out.first_row)
-            return self._item(info, data)
-        table = pa.table(out.take_table())
-        if result.preserves_schema:
-            # Only rows were dropped: the stored normalization still applies. A RangeIndex keeps
-            # the labels of a plain read for positional selections; filters renumber from the
-            # start, as ArcticDB does.
-            data = denormalize(table, info.normalization, info.index_column, out.first_row, fmt)
-        elif result.index is None and result.first_row is not None:
-            # apply on a symbol without a timeseries index: the rows are still a contiguous
-            # window of it, so it keeps the stored RangeIndex labels, like a plain read.
-            data = denormalize(table, info.normalization, None, result.first_row, fmt)
-        else:
-            data = _query_output(table, result.index, fmt)
-        return self._item(info, data)
+        return self._item(result.data.version, _query_data(result, fmt))
 
     def scan(self, symbol: str, as_of: AsOf = None) -> pl.LazyFrame:
         """A Polars ``LazyFrame`` over ``symbol``: query it with the Polars API, then collect.
