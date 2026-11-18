@@ -26,8 +26,9 @@
  └─────┬──────────────────────────────────────────────┘
  ┌─────▼──────────────────────────────────────────────┐
  │ qdb-storage                    crates/qdb-storage  │
- │  trait Storage { get, put(Overwrite|CreateNew),    │
- │                  delete, delete_many, list }       │
+ │  trait Storage { get, put(Overwrite | CreateNew |  │
+ │                  CreateIdempotent), delete,        │
+ │                  delete_many, list }               │
  │  MemoryStorage · LmdbStorage (heed) ·              │
  │  ObjectStorage (object_store: fs, S3, Azure, GCS)  │
  └────────────────────────────────────────────────────┘
@@ -82,9 +83,9 @@ so no LMDB transaction is held between chunks.
 
 ## Concurrency
 
-Version records are created with an atomic create-if-absent write (`PutMode::CreateNew`):
-conditional PUT on S3/GCS/Azure, `O_EXCL`-style creation on the filesystem, a transaction on
-LMDB. Two writers can never both create version *N*.
+Version records are created with an atomic create-if-absent write: conditional PUT on
+S3/GCS/Azure, `O_EXCL`-style creation on the filesystem, a transaction on LMDB. Two writers
+can never both create version *N*.
 
 - `write` retries on the next version number, so concurrent writes all succeed.
 - `append`, `update` and `write_metadata` derive from a specific version. If another writer
@@ -93,6 +94,19 @@ LMDB. Two writers can never both create version *N*.
 
 Readers never block writers: everything except version and symbol-registry entries is
 immutable once written.
+
+### Lost responses
+
+An object store can apply a write and lose the response. The client then either retries the
+request itself (`object_store` does after a 5xx answer) or reports the transport error (it
+does not retry a create after a timeout). A create that was retried finds its own object in
+place and is told it already exists. The three `PutMode`s say what each write needs:
+
+| Mode | Used for | A write whose response was lost |
+|---|---|---|
+| `Overwrite` | segments and index objects (fresh random keys, nothing to guard), symbol registry entries | retried freely |
+| `CreateIdempotent` | version records, snapshots | succeeds: the key is read back and holds exactly the bytes being written, which no other writer can produce (they name this writer's index object or carry its timestamp), so it is this write. Any other content is a conflict |
+| `CreateNew` | library configurations | may be reported as a conflict: the bytes are the same for every caller, so "already exists" cannot be told from another caller creating the same library |
 
 ## Deletion and garbage collection
 
@@ -124,6 +138,9 @@ its own slot rather than stalling the read behind it. A streaming `scan` fetches
   segments are decoded on the calling task, where the hop would cost more than the work.
   Parquet segments always decode on the blocking pool: a few bytes can expand to megabytes.
 - **Query evaluation** (filters, projections, aggregation) runs on the blocking pool.
+- **Python credential callables** (`qdb.Arctic(uri, credentials=...)`) run on the blocking
+  pool, where they take the GIL: they may block on the network. Python threads inside the
+  engine have released the GIL, so the callable cannot deadlock with its caller.
 
 ## Lazy queries
 

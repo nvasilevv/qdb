@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from typing import Any
+
 from qdb import _qdb
+from qdb._credentials import credential_callback
 from qdb.library import Library
 from qdb.options import LibraryOptions, OutputFormat
 
@@ -15,20 +18,37 @@ class Arctic:
     * ``mem://`` - in-memory, per ``Arctic`` instance (tests, scratch work)
     * ``s3://bucket/prefix?region=...&endpoint=...`` - S3 or S3-compatible
     * ``r2://bucket/prefix?account_id=...`` - Cloudflare R2 (``jurisdiction=eu``/``fedramp``
-      optional); credentials from ``access_key_id``/``secret_access_key`` or the
-      ``R2_ACCESS_KEY_ID``/``R2_SECRET_ACCESS_KEY`` environment variables
+      optional)
     * ``azure://container/prefix?account=...`` - Azure Blob Storage
     * ``gs://bucket/prefix`` - Google Cloud Storage
 
     Cloud URIs also take ``read_concurrency=N``: segment fetches kept in flight (default 64).
 
-    Cloud credentials can come from the URI or the provider's standard environment
+    Keep credentials out of the URI. Cloud backends read the provider's standard environment
     variables (``AWS_*``, ``AZURE_*``, ``GOOGLE_*``; for R2 ``R2_ACCOUNT_ID``,
     ``R2_ACCESS_KEY_ID``, ``R2_SECRET_ACCESS_KEY``, ``R2_JURISDICTION``).
+
+    For S3, ``credentials`` supplies credentials that are renewed while the connection is
+    open. Pass a ``boto3.Session`` (or any object whose ``get_credentials()`` returns
+    botocore credentials) to use everything boto3 supports: profiles, SSO, assumed roles,
+    ``credential_process``::
+
+        ac = qdb.Arctic("s3://bucket/prefix?region=us-east-1", credentials=boto3.Session())
+
+    or a callable returning ``(access_key, secret_key, session_token, expiry)``, where
+    ``session_token`` may be ``None`` and ``expiry`` is a timezone-aware ``datetime`` or
+    ``None``. The result is kept and the source is asked again five minutes before the
+    expiry (before every request when the expiry is ``None``), from an engine thread.
     """
 
-    def __init__(self, uri: str, output_format: OutputFormat | str = OutputFormat.PANDAS):
-        self._inner = _qdb.Arctic(uri)
+    def __init__(
+        self,
+        uri: str,
+        output_format: OutputFormat | str = OutputFormat.PANDAS,
+        credentials: Any = None,
+    ):
+        callback = None if credentials is None else credential_callback(credentials)
+        self._inner = _qdb.Arctic(uri, callback)
         self._output_format = OutputFormat.resolve(output_format, OutputFormat.PANDAS)
 
     def __repr__(self) -> str:

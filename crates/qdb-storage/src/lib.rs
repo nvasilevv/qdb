@@ -3,6 +3,9 @@
 //! The engine only needs a flat key space with atomic single-object writes, an atomic
 //! "create if absent" write and prefix listing. Every backend implements [`Storage`].
 
+#[cfg(feature = "s3")]
+mod aws;
+mod credentials;
 mod error;
 #[cfg(feature = "lmdb")]
 mod lmdb;
@@ -15,12 +18,13 @@ use std::fmt::Debug;
 use async_trait::async_trait;
 use bytes::Bytes;
 
+pub use credentials::{BoxError, OpenOptions, S3CredentialSource, S3Credentials};
 pub use error::{Result, StorageError};
 #[cfg(feature = "lmdb")]
 pub use lmdb::LmdbStorage;
 pub use memory::MemoryStorage;
 pub use object::ObjectStorage;
-pub use uri::{ParsedUri, open, open_uri, parse_size};
+pub use uri::{ParsedUri, open, open_uri, open_with, parse_size};
 
 /// Reads kept in flight by default: enough to keep a local disk busy.
 pub(crate) const DEFAULT_READ_CONCURRENCY: usize = 16;
@@ -32,6 +36,24 @@ pub enum PutMode {
     Overwrite,
     /// Fail with [`StorageError::AlreadyExists`] if the key exists.
     CreateNew,
+    /// Like [`PutMode::CreateNew`], but succeed if the key already holds exactly these bytes.
+    ///
+    /// For payloads that no other writer can produce (they embed a random id or the like):
+    /// an identical object can then only be an earlier attempt of this same write, so
+    /// repeating the write is safe. Never use it for a payload two writers could both
+    /// produce, where it would hide a real conflict.
+    CreateIdempotent,
+}
+
+impl PutMode {
+    /// Whether a write of `value` in this mode must fail, given the object now at the key.
+    pub(crate) fn conflicts(self, existing: Option<&[u8]>, value: &[u8]) -> bool {
+        match (self, existing) {
+            (Self::Overwrite, _) | (_, None) => false,
+            (Self::CreateNew, Some(_)) => true,
+            (Self::CreateIdempotent, Some(existing)) => existing != value,
+        }
+    }
 }
 
 /// A flat, ordered key space.

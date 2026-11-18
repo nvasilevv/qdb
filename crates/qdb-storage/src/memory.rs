@@ -34,7 +34,7 @@ impl Storage for MemoryStorage {
 
     async fn put(&self, key: &str, value: Bytes, mode: PutMode) -> Result<()> {
         let mut objects = self.write();
-        if mode == PutMode::CreateNew && objects.contains_key(key) {
+        if mode.conflicts(objects.get(key).map(|v| &v[..]), &value) {
             return Err(StorageError::AlreadyExists(key.to_string()));
         }
         objects.insert(key.to_string(), value);
@@ -43,8 +43,8 @@ impl Storage for MemoryStorage {
 
     async fn put_many(&self, items: Vec<(String, Bytes, PutMode)>) -> Result<()> {
         let mut objects = self.write();
-        for (key, _, mode) in &items {
-            if *mode == PutMode::CreateNew && objects.contains_key(key) {
+        for (key, value, mode) in &items {
+            if mode.conflicts(objects.get(key).map(|v| &v[..]), value) {
                 return Err(StorageError::AlreadyExists(key.clone()));
             }
         }

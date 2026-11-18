@@ -87,23 +87,55 @@ Storage URIs:
 | `lmdb:///path[?map_size=10GB]` | LMDB in a local directory |
 | `file:///path` | One file per object in a local directory |
 | `mem://` | In-memory (tests) |
-| `s3://bucket[/prefix]?region=..&endpoint=..&access_key_id=..&secret_access_key=..&allow_http=true` | S3 / S3-compatible |
-| `r2://bucket[/prefix]?account_id=..&access_key_id=..&secret_access_key=..[&jurisdiction=eu]` | Cloudflare R2 |
-| `azure://container[/prefix]?account=..&access_key=..` | Azure Blob Storage |
+| `s3://bucket[/prefix]?region=..&endpoint=..&allow_http=true` | S3 / S3-compatible |
+| `r2://bucket[/prefix]?account_id=..[&jurisdiction=eu]` | Cloudflare R2 |
+| `azure://container[/prefix]?account=..` | Azure Blob Storage |
 | `gs://bucket[/prefix]` | Google Cloud Storage |
 
 Cloud URIs also accept `read_concurrency=N`: how many segment fetches a read keeps in flight
 (default 64). Raise it when reading from far away, where each request is a slow round trip; a
 streaming scan holds about `read_concurrency / 2` row slices in memory.
 
-Cloud credentials may also come from each provider's standard environment variables. For R2,
-create an R2 API token in the Cloudflare dashboard and either pass its access key in the URI or
-set `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` (`R2_JURISDICTION` for EU or
-FedRAMP buckets):
+### Credentials
+
+Keep credentials out of the URI: it ends up in logs, `repr`s and bug reports. Cloud backends
+read each provider's standard environment variables. For R2, create an R2 API token in the
+Cloudflare dashboard and set `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`
+(`R2_JURISDICTION` for EU or FedRAMP buckets):
 
 ```python
 ac = qdb.Arctic("r2://research-data/qdb")  # account and keys from R2_* environment variables
 ```
+
+For S3, pass `credentials=` to use credentials that are renewed while the connection is open.
+A `boto3.Session` brings everything boto3 supports (profiles in `~/.aws`, SSO, assumed roles,
+`credential_process`); boto3 is not a dependency of QDB:
+
+```python
+import boto3
+
+ac = qdb.Arctic("s3://research-data/qdb?region=us-east-1", credentials=boto3.Session())
+```
+
+`credentials` can also be a callable returning `(access_key, secret_key, session_token,
+expiry)`, with `session_token` possibly `None` and `expiry` a timezone-aware `datetime` or
+`None`. QDB keeps what it is given and asks again five minutes before the expiry (before every
+request when the expiry is `None`), from an engine thread.
+
+Without `credentials=`, keys in `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` /
+`AWS_SESSION_TOKEN` are **read once and never renewed**: with temporary keys, every request
+fails with `ExpiredToken` once the session token expires, even if the variables are updated.
+Use `credentials=` for long jobs, with a session that can renew (a profile, SSO, an assumed
+role): a session that itself finds static keys, in those variables or in
+`~/.aws/credentials`, is asked once and is just as static.
+
+Without those variables QDB uses a web identity token, container credentials (ECS, EKS Pod
+Identity, AWS CloudShell) or the EC2 instance metadata service, all renewed. `~/.aws/config`
+and `~/.aws/credentials` are not read.
+
+The URI parameters `access_key_id`, `secret_access_key` and `session_token` still work for
+existing callers; they cannot be combined with `credentials=`. Session tokens, access key
+ids and signatures are removed from error messages.
 
 ## Development
 

@@ -5,16 +5,37 @@
 //! | `mem://` | process-local, per instance |
 //! | `lmdb://<path>[?map_size=10GB]` | LMDB environment in a local directory |
 //! | `file://<path>` | one file per object in a local directory |
-//! | `s3://<bucket>[/<prefix>][?region=..&endpoint=..&access_key_id=..&secret_access_key=..&allow_http=true]` | Amazon S3 or compatible |
-//! | `r2://<bucket>[/<prefix>][?account_id=..&access_key_id=..&secret_access_key=..&jurisdiction=eu]` | Cloudflare R2 |
-//! | `azure://<container>[/<prefix>][?account=..&access_key=..]` | Azure Blob Storage |
+//! | `s3://<bucket>[/<prefix>][?region=..&endpoint=..&allow_http=true]` | Amazon S3 or compatible |
+//! | `r2://<bucket>[/<prefix>][?account_id=..&jurisdiction=eu]` | Cloudflare R2 |
+//! | `azure://<container>[/<prefix>][?account=..]` | Azure Blob Storage |
 //! | `gs://<bucket>[/<prefix>][?service_account=<path>]` | Google Cloud Storage |
 //!
-//! Cloud backends also read the standard environment variables of each provider
-//! (`AWS_*`, `AZURE_*`, `GOOGLE_*`), so credentials can stay out of the URI. R2 reads
-//! `R2_ACCOUNT_ID` (or `CLOUDFLARE_ACCOUNT_ID`), `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY`
-//! (falling back to `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`), `R2_JURISDICTION` and
-//! `R2_ENDPOINT`.
+//! # Credentials
+//!
+//! Keep credentials out of the URI: it is logged, shown in `repr`s and pasted into bug
+//! reports. Cloud backends read the standard environment variables of each provider
+//! (`AWS_*`, `AZURE_*`, `GOOGLE_*`). R2 reads `R2_ACCOUNT_ID` (or `CLOUDFLARE_ACCOUNT_ID`),
+//! `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` (falling back to `AWS_ACCESS_KEY_ID` /
+//! `AWS_SECRET_ACCESS_KEY`), `R2_JURISDICTION` and `R2_ENDPOINT`. The URI parameters
+//! `access_key_id`, `secret_access_key`, `session_token` (S3, R2) and `access_key` (Azure)
+//! still work, for existing callers.
+//!
+//! S3 credentials are looked up in this order; the first source that applies is used:
+//!
+//! 1. [`OpenOptions::s3_credentials`], through [`open_with`]: a caller-supplied
+//!    [`S3CredentialSource`](crate::S3CredentialSource), asked again before the
+//!    credentials it returned expire. Use it for anything the list below lacks: shared
+//!    profiles in `~/.aws`, SSO, `credential_process`, assumed roles.
+//! 2. Static keys: `access_key_id` / `secret_access_key` / `session_token` in the URI, or
+//!    `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`. **These are read
+//!    once and never renewed**: with a session token, every request fails with
+//!    `ExpiredToken` once the token expires, even if the variables are updated.
+//! 3. Web identity: `AWS_WEB_IDENTITY_TOKEN_FILE` with `AWS_ROLE_ARN` (renewed).
+//! 4. Container credentials (renewed): `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` (ECS), or
+//!    `AWS_CONTAINER_CREDENTIALS_FULL_URI` with `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`
+//!    (EKS Pod Identity), with `AWS_CONTAINER_AUTHORIZATION_TOKEN` (AWS CloudShell) or
+//!    with no token.
+//! 5. The EC2 instance metadata service (renewed).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -23,11 +44,16 @@ use std::sync::Arc;
 use object_store::ObjectStore;
 use object_store::local::LocalFileSystem;
 
-use crate::{MemoryStorage, ObjectStorage, Result, Storage, StorageError};
+use crate::{MemoryStorage, ObjectStorage, OpenOptions, Result, Storage, StorageError};
 
 /// Open the storage described by `uri`.
 pub fn open(uri: &str) -> Result<Arc<dyn Storage>> {
-    open_uri(&ParsedUri::parse(uri)?)
+    open_with(uri, OpenOptions::default())
+}
+
+/// Open the storage described by `uri`, with what a URI cannot carry (see [`OpenOptions`]).
+pub fn open_with(uri: &str, options: OpenOptions) -> Result<Arc<dyn Storage>> {
+    open_parsed(&ParsedUri::parse(uri)?, &options)
 }
 
 #[derive(Debug, Clone)]
@@ -138,6 +164,16 @@ pub fn parse_size(raw: &str) -> Option<usize> {
 
 /// Open an already parsed URI.
 pub fn open_uri(uri: &ParsedUri) -> Result<Arc<dyn Storage>> {
+    open_parsed(uri, &OpenOptions::default())
+}
+
+fn open_parsed(uri: &ParsedUri, options: &OpenOptions) -> Result<Arc<dyn Storage>> {
+    if options.s3_credentials.is_some() && uri.scheme != "s3" {
+        return Err(StorageError::invalid_uri(
+            &uri.raw,
+            "a credential source is only supported for s3:// storage",
+        ));
+    }
     match uri.scheme.as_str() {
         "mem" | "memory" => Ok(Arc::new(MemoryStorage::new())),
         "file" => {
@@ -191,6 +227,25 @@ pub fn open_uri(uri: &ParsedUri) -> Result<Arc<dyn Storage>> {
             }
             if let Some(v) = uri.bool_param("virtual_hosted_style")? {
                 builder = builder.with_virtual_hosted_style_request(v);
+            }
+            let keys_in_uri = ["access_key_id", "secret_access_key", "session_token"]
+                .iter()
+                .any(|key| uri.param(key).is_some());
+            if let Some(source) = &options.s3_credentials {
+                if keys_in_uri {
+                    return Err(StorageError::invalid_uri(
+                        &uri.raw,
+                        "credentials are given both in the URI and by a credential source",
+                    ));
+                }
+                builder = builder.with_credentials(crate::aws::refreshing(source.clone()));
+            } else if !keys_in_uri {
+                let env = |key: &str| std::env::var(key).ok().filter(|v| !v.is_empty());
+                let container = crate::aws::ContainerCredentials::from_env(&env)
+                    .map_err(StorageError::backend)?;
+                if let Some(container) = container {
+                    builder = builder.with_credentials(crate::aws::refreshing(Arc::new(container)));
+                }
             }
             let store = builder.build().map_err(StorageError::backend)?;
             cloud(store, prefix, format!("s3://{bucket}"), uri)
