@@ -426,6 +426,26 @@ pub fn copy_aliased_any(
     )?)
 }
 
+/// Bytes of the columns of `batches` that view memory in `input`, counting only the rows each
+/// column covers (a window of a segment keeps the whole file alive but uses part of it).
+pub fn aliased_bytes(batches: &[RecordBatch], input: &std::ops::Range<usize>) -> usize {
+    batches
+        .iter()
+        .flat_map(|b| b.columns())
+        .map(|c| c.to_data())
+        .filter(|d| aliases(d, input))
+        .map(|d| d.get_slice_memory_size().unwrap_or(0))
+        .sum()
+}
+
+/// Whether results that view `input` should be copied out so `input` can be freed: true when
+/// they would keep alive more than twice the bytes they use (a projection of some of a
+/// segment's columns, or a small window of it). Copying costs one pass over the kept bytes.
+pub fn copy_pays(batches: &[RecordBatch], input: &std::ops::Range<usize>) -> bool {
+    let used = aliased_bytes(batches, input);
+    used > 0 && used.saturating_mul(2) < input.len()
+}
+
 /// Copy the columns of `batch` that still view memory in `input`.
 pub fn copy_aliased(batch: RecordBatch, input: &std::ops::Range<usize>) -> Result<RecordBatch> {
     let columns = batch

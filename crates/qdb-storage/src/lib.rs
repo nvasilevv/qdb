@@ -5,6 +5,7 @@
 
 #[cfg(feature = "s3")]
 mod aws;
+mod budget;
 mod credentials;
 mod error;
 #[cfg(feature = "lmdb")]
@@ -18,6 +19,7 @@ use std::fmt::Debug;
 use async_trait::async_trait;
 use bytes::Bytes;
 
+pub use budget::{DEFAULT_READ_MEMORY, ReadBudget, ReadReservation};
 pub use credentials::{BoxError, OpenOptions, S3CredentialSource, S3Credentials};
 pub use error::{Result, StorageError};
 #[cfg(feature = "lmdb")]
@@ -93,11 +95,50 @@ pub trait Storage: Send + Sync + Debug {
         Ok(values)
     }
 
+    /// Fetch byte ranges of an object, in the order given, or `None` if it does not exist.
+    /// Ranges must lie within the object. The default fetches the whole object and slices it.
+    async fn get_ranges(
+        &self,
+        key: &str,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Option<Vec<Bytes>>> {
+        let Some(value) = self.get(key).await? else {
+            return Ok(None);
+        };
+        ranges
+            .iter()
+            .map(|r| {
+                let (start, end) = (r.start as usize, r.end as usize);
+                if start > end || end > value.len() {
+                    return Err(StorageError::Backend(format!(
+                        "range {start}..{end} outside '{key}' ({} bytes)",
+                        value.len()
+                    )));
+                }
+                Ok(value.slice(start..end))
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(Some)
+    }
+
+    /// True when fetching byte ranges of an object costs less than fetching it whole (remote
+    /// and file stores). Reads then fetch only the columns they need from large segments.
+    fn prefers_range_reads(&self) -> bool {
+        false
+    }
+
     /// How many independent reads callers should keep in flight. Remote object stores raise
     /// this: their reads are bound by per-request latency, not by bandwidth or disk. Must be
     /// at least 1.
     fn read_concurrency(&self) -> usize {
         DEFAULT_READ_CONCURRENCY
+    }
+
+    /// The memory budget readers of this store share (see [`ReadBudget`]). Stores whose values
+    /// are not fetched into fresh memory (LMDB maps them, memory shares them) have none, and
+    /// streaming reads then size their chunks from [`DEFAULT_READ_MEMORY`].
+    fn read_budget(&self) -> Option<&ReadBudget> {
+        None
     }
 
     /// Write several objects, applied in order. Backends that can (LMDB, memory) apply the

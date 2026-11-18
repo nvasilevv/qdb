@@ -97,6 +97,11 @@ pub struct SegmentEntry {
     /// Container of the segment file. Absent means Arrow IPC (format version 3 adds Parquet).
     #[serde(default, skip_serializing_if = "SegmentEncoding::is_ipc")]
     pub encoding: SegmentEncoding,
+    /// Size of the segment file in bytes. Readers use it to budget memory for fetches and to
+    /// decide whether to fetch only the byte ranges of the columns they need. Absent in index
+    /// objects written before it was added; older readers ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
 }
 
 /// File format of a data segment.

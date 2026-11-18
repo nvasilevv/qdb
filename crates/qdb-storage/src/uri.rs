@@ -178,14 +178,17 @@ fn open_parsed(uri: &ParsedUri, options: &OpenOptions) -> Result<Arc<dyn Storage
         "mem" | "memory" => Ok(Arc::new(MemoryStorage::new())),
         "file" => {
             let path = uri.local_path()?;
+            let read_memory = read_memory(uri)?;
             std::fs::create_dir_all(&path).map_err(StorageError::backend)?;
             let store = LocalFileSystem::new_with_prefix(&path)
                 .map_err(StorageError::backend)?
                 .with_automatic_cleanup(true);
-            Ok(Arc::new(ObjectStorage::new(
-                Arc::new(store),
-                format!("file://{}", path.display()),
-            )))
+            let mut storage =
+                ObjectStorage::new(Arc::new(store), format!("file://{}", path.display()));
+            if let Some(bytes) = read_memory {
+                storage = storage.with_read_memory(bytes);
+            }
+            Ok(Arc::new(storage))
         }
         #[cfg(feature = "lmdb")]
         "lmdb" => {
@@ -418,7 +421,25 @@ fn cloud<S: ObjectStore>(
         }
         None => ObjectStorage::new(Arc::new(store), base),
     };
-    Ok(Arc::new(storage.with_read_concurrency(read_concurrency)))
+    let mut storage = storage.with_read_concurrency(read_concurrency);
+    if let Some(bytes) = read_memory(uri)? {
+        storage = storage.with_read_memory(bytes);
+    }
+    Ok(Arc::new(storage))
+}
+
+/// The `read_memory` parameter: the store's read memory budget (see [`crate::ReadBudget`]).
+fn read_memory(uri: &ParsedUri) -> Result<Option<usize>> {
+    uri.param("read_memory")
+        .map(|v| {
+            parse_size(v).filter(|n| *n > 0).ok_or_else(|| {
+                StorageError::invalid_uri(
+                    &uri.raw,
+                    format!("'read_memory' must be a size such as 512MB, got '{v}'"),
+                )
+            })
+        })
+        .transpose()
 }
 
 #[cfg(test)]
@@ -444,6 +465,16 @@ mod tests {
         );
         assert_eq!(uri.param("region"), Some("eu-west-1"));
         assert_eq!(uri.bool_param("allow_http").unwrap(), Some(true));
+    }
+
+    #[test]
+    fn file_stores_take_a_read_memory_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = format!("file://{}?read_memory=64MB", dir.path().display());
+        let storage = open(&uri).unwrap();
+        assert_eq!(storage.read_budget().map(|b| b.bytes()), Some(64 << 20));
+        assert!(open(&format!("file://{}?read_memory=0", dir.path().display())).is_err());
+        assert!(open("mem://").unwrap().read_budget().is_none());
     }
 
     #[test]
@@ -576,6 +607,20 @@ mod tests {
             }
             let local = open("mem://").unwrap();
             assert_eq!(local.read_concurrency(), crate::DEFAULT_READ_CONCURRENCY);
+        }
+
+        #[test]
+        fn read_memory_sets_the_read_budget() {
+            let base = format!("r2://b?account_id={ACCOUNT}&access_key_id=a&secret_access_key=s");
+            let budget = |uri: &str| open(uri).unwrap().read_budget().map(|b| b.bytes());
+            assert_eq!(budget(&base), Some(crate::DEFAULT_READ_MEMORY));
+            assert_eq!(
+                budget(&format!("{base}&read_memory=256MB")),
+                Some(256 << 20)
+            );
+            for bad in ["0", "-1", "lots", "5x"] {
+                assert!(open(&format!("{base}&read_memory={bad}")).is_err());
+            }
         }
     }
 }

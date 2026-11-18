@@ -73,7 +73,8 @@ recorded in a per-version "normalization" JSON document; pyarrow's own pandas me
 `Library::query` runs a `QueryBuilder` plan against one version (`src/query/`, design and
 semantics in `docs/QUERY.md`). Leading row/date clauses and index conditions become the read
 window; only referenced columns are fetched. Row slices stream through the engine's `Scan`
-in chunks of 32: row-wise clauses and partial aggregates run on the blocking pool (one part
+in chunks (up to 32 slices, fewer when they would exceed the read memory budget; see
+"Threading"): row-wise clauses and partial aggregates run on the blocking pool (one part
 per core, merged in row order) while the next chunk downloads.
 
 `Scan` (`Library::scan`) is the one streaming read: a `ReadPlan` (version, columns, selected
@@ -123,8 +124,30 @@ tokio runtime. Segment uploads, downloads and decoding run in parallel. Uploads 
 in flight. Downloads keep `Storage::read_concurrency()` in flight: 16 on local stores, and 64 on
 S3, R2, Azure and GCS (set with `?read_concurrency=N` in the URI), where each request costs a
 network round trip. Fetches and decodes complete in any order, so one slow request holds only
-its own slot rather than stalling the read behind it. A streaming `scan` fetches
-`max(4, read_concurrency / 4)` row slices per chunk, with the next chunk prefetched.
+its own slot rather than stalling the read behind it.
+
+Memory for reads is bounded by the store's read memory budget (`ReadBudget`, 1 GB by default,
+`?read_memory=` in the URI), shared by every reader of the store. A fetch reserves its object's
+size (recorded in the index; estimated from the schema for older index objects) from the
+download half before it starts, and releases it once the object is decoded, so downloads in
+flight never hold more than half the budget whatever `read_concurrency` is; an object larger
+than that is fetched alone. A streaming read (`scan`, queries) fetches chunks of row slices,
+the next chunk prefetched while the current one is consumed. A chunk holds as many slices as
+fit a quarter of the budget once decoded (estimated from the schema, then measured from the
+chunks fetched so far), up to `max(4, read_concurrency / 4)` slices for `scan` and 32 for
+queries. LMDB and in-memory stores have no budget (their values are not fresh memory); their
+streaming reads size chunks from the default.
+
+On object stores (`Storage::prefers_range_reads`), a read of a few columns of a large Arrow IPC
+segment fetches byte ranges instead of the whole object (`src/partial.rs`): first the head of
+the file (magic, schema and record batch metadata, 64 KB), then the span of each column it needs
+(object_store merges nearby spans into one request). The spans are packed into a compact body
+and a copy of the batch metadata is patched to point at them, so Arrow decodes them as usual and
+skips the columns left out. This applies to IPC segments of at least 1 MB whose index entry
+records their size, when the columns needed are estimated at no more than half of the segment
+and every column of the segment has a type laid out in fixed buffers (not dictionaries or view
+types). It costs a second round trip per segment, so small segments and reads of most columns
+fetch whole objects. Parquet segments are always fetched whole.
 
 - **LMDB reads run inline on the async worker.** They are zero-copy lookups in the memory
   map (no data is copied), and a hop to the blocking pool cost more than the lookup itself:
@@ -156,6 +179,10 @@ but read every row slice, and the pushdown tests in `tests/test_scan.py` fail.
 
 ## Memory
 
+- Arrow decodes uncompressed IPC buffers as views of the fetched object. A read that keeps all
+  of an object's columns keeps those views (no copy). When the kept columns use less than half
+  of the object (a projection, or a small window left by `update`), they are copied out so the
+  rest of the object is freed rather than held for as long as the result lives.
 - Reads from LMDB are zero-copy: values point into the memory map while a read transaction is
   pinned, and the engine copies out (once) only the columns a result keeps. Map growth waits
   for pinned reads, so storage values are never held across writes.

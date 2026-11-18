@@ -174,6 +174,32 @@ def test_bad_uri():
         qdb.Arctic("not a uri")
 
 
+def test_read_memory_budget_smaller_than_a_segment(tmp_path):
+    # Segments of 20k rows x 10 float columns (1.6 MB) against a 64 KB budget: each read
+    # fetches one segment at a time and streams one row slice per chunk, with the same result.
+    lib = qdb.Arctic(f"file://{tmp_path}?read_memory=64KB").create_library(
+        "lib", LibraryOptions(rows_per_segment=20_000)
+    )
+    rng = np.random.default_rng(0)
+    df = pd.DataFrame({f"c{i}": rng.random(100_000) for i in range(10)})
+    lib.write("a", df)
+    pd.testing.assert_frame_equal(lib.read("a").data, df)
+    pd.testing.assert_frame_equal(lib.read("a", columns=["c4"]).data, df[["c4"]])
+    q = qdb.QueryBuilder()
+    q = q[q["c1"] < 0.5]
+    pd.testing.assert_frame_equal(
+        lib.read("a", query_builder=q).data.reset_index(drop=True),
+        df[df["c1"] < 0.5].reset_index(drop=True),
+    )
+
+
+def test_bad_read_memory(tmp_path):
+    for bad in ["0", "lots"]:
+        with pytest.raises(QdbException):
+            qdb.Arctic(f"file://{tmp_path / 'never'}?read_memory={bad}")
+    assert not (tmp_path / "never").exists()
+
+
 def test_list_versions_timestamps_are_utc(small_lib):
     small_lib.write("a", frame(1))
     small_lib.write("a", frame(2))

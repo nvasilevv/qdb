@@ -189,7 +189,45 @@ async fn check_backend(storage: Arc<dyn Storage>) {
         .put("big/obj", big.clone(), PutMode::Overwrite)
         .await
         .unwrap();
-    assert_eq!(storage.get("big/obj").await.unwrap(), Some(big));
+    assert_eq!(storage.get("big/obj").await.unwrap(), Some(big.clone()));
+
+    // Byte ranges, in the order asked, including empty and overlapping ones.
+    let numbered = Bytes::from(
+        (0..(2u32 << 20))
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>(),
+    );
+    storage
+        .put("ranges/obj", numbered.clone(), PutMode::Overwrite)
+        .await
+        .unwrap();
+    let ranges = [
+        5..9,
+        0..1,
+        1_500_000..2_000_000,
+        7..7,
+        3..20,
+        0..numbered.len() as u64,
+    ];
+    let got = storage
+        .get_ranges("ranges/obj", &ranges)
+        .await
+        .unwrap()
+        .unwrap();
+    for (range, value) in ranges.iter().zip(&got) {
+        assert_eq!(
+            value,
+            &numbered.slice(range.start as usize..range.end as usize)
+        );
+    }
+    drop(got);
+    assert_eq!(
+        storage
+            .get_ranges("ranges/missing", std::slice::from_ref(&(0..1)))
+            .await
+            .unwrap(),
+        None
+    );
 }
 
 #[tokio::test]

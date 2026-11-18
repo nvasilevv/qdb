@@ -6,7 +6,7 @@ use futures::{StreamExt, TryStreamExt};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutOptions, PutPayload};
 
-use crate::{DEFAULT_READ_CONCURRENCY, PutMode, Result, Storage, StorageError};
+use crate::{DEFAULT_READ_CONCURRENCY, PutMode, ReadBudget, Result, Storage, StorageError};
 
 /// Adapter over any [`object_store::ObjectStore`]: local filesystem, S3, Azure Blob, GCS.
 #[derive(Debug, Clone)]
@@ -14,6 +14,7 @@ pub struct ObjectStorage {
     store: Arc<dyn ObjectStore>,
     description: String,
     read_concurrency: usize,
+    read_budget: ReadBudget,
 }
 
 impl ObjectStorage {
@@ -22,12 +23,19 @@ impl ObjectStorage {
             store,
             description: description.into(),
             read_concurrency: DEFAULT_READ_CONCURRENCY,
+            read_budget: ReadBudget::default(),
         }
     }
 
     /// Set how many reads callers keep in flight (see [`Storage::read_concurrency`]).
     pub fn with_read_concurrency(mut self, n: usize) -> Self {
         self.read_concurrency = n.max(1);
+        self
+    }
+
+    /// Set the memory budget of reads, in bytes (see [`ReadBudget`]).
+    pub fn with_read_memory(mut self, bytes: usize) -> Self {
+        self.read_budget = ReadBudget::new(bytes);
         self
     }
 }
@@ -44,6 +52,42 @@ impl Storage for ObjectStorage {
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(e) => Err(StorageError::backend(e)),
         }
+    }
+
+    async fn get_ranges(
+        &self,
+        key: &str,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Option<Vec<Bytes>>> {
+        // Empty ranges are answered here: an HTTP range header cannot express one.
+        let wanted: Vec<std::ops::Range<u64>> =
+            ranges.iter().filter(|r| r.end > r.start).cloned().collect();
+        let fetched = if wanted.is_empty() {
+            Vec::new()
+        } else {
+            match self.store.get_ranges(&path(key)?, &wanted).await {
+                Ok(values) => values,
+                Err(object_store::Error::NotFound { .. }) => return Ok(None),
+                Err(e) => return Err(StorageError::backend(e)),
+            }
+        };
+        let mut fetched = fetched.into_iter();
+        Ok(Some(
+            ranges
+                .iter()
+                .map(|r| {
+                    if r.end > r.start {
+                        fetched.next().unwrap_or_default()
+                    } else {
+                        Bytes::new()
+                    }
+                })
+                .collect(),
+        ))
+    }
+
+    fn prefers_range_reads(&self) -> bool {
+        true
     }
 
     async fn put(&self, key: &str, value: Bytes, mode: PutMode) -> Result<()> {
@@ -138,6 +182,10 @@ impl Storage for ObjectStorage {
 
     fn read_concurrency(&self) -> usize {
         self.read_concurrency
+    }
+
+    fn read_budget(&self) -> Option<&ReadBudget> {
+        Some(&self.read_budget)
     }
 
     fn describe(&self) -> String {
