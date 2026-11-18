@@ -28,8 +28,10 @@ arrow-select = "60.1"
 async-trait = "0.1.92"
 base64 = "0.22"
 bytes = "1.12"
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 futures = "0.3.34"
 heed = "0.23.1"
+http = "1.5"
 lz4_flex = { version = "0.14", default-features = false }
 object_store = { version = "0.14.2", default-features = false }
 parquet = { version = "60.1", default-features = false, features = ["arrow", "lz4", "zstd"] }

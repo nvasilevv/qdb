@@ -225,6 +225,22 @@ enum Base {
     Exactly(Option<u64>),
 }
 
+/// Why [`Library::commit`] failed.
+struct CommitError {
+    error: QdbError,
+    /// The version record was written and a later step failed: the version exists.
+    committed: bool,
+}
+
+impl From<QdbError> for CommitError {
+    fn from(error: QdbError) -> Self {
+        Self {
+            error,
+            committed: false,
+        }
+    }
+}
+
 pub(crate) fn now_ns() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -859,7 +875,9 @@ impl Library {
                     if batched {
                         return Ok::<_, QdbError>((entry, Some(bytes)));
                     }
-                    storage.put(&entry.key, bytes, PutMode::CreateNew).await?;
+                    // A fresh random key: nothing to guard, and a plain write may be
+                    // retried freely.
+                    storage.put(&entry.key, bytes, PutMode::Overwrite).await?;
                     Ok((entry, None))
                 })
             })
@@ -873,7 +891,7 @@ impl Library {
                 joined.map_err(|e| QdbError::Storage(StorageError::Backend(e.to_string())))??;
             if let Some(bytes) = bytes {
                 pending_bytes += bytes.len();
-                pending.push((entry.key.clone(), bytes, PutMode::CreateNew));
+                pending.push((entry.key.clone(), bytes, PutMode::Overwrite));
                 if pending_bytes >= BATCH_WRITE_BYTES {
                     self.storage.put_many(std::mem::take(&mut pending)).await?;
                     pending_bytes = 0;
@@ -925,7 +943,7 @@ impl Library {
         };
         if !self.storage.prefers_batched_writes() {
             self.storage
-                .put(&pending.key, pending.bytes.clone(), PutMode::CreateNew)
+                .put(&pending.key, pending.bytes.clone(), PutMode::Overwrite)
                 .await?;
         }
         Ok(pending)
@@ -933,13 +951,18 @@ impl Library {
 
     /// Atomically create the next version. `make` receives the version number. On stores
     /// with batched writes the index, version record and symbol entry go in one transaction.
+    ///
+    /// The version record is the commit point. It is created with
+    /// [`PutMode::CreateIdempotent`]: the record names this writer's own index object (or
+    /// carries its timestamp), so no other writer can produce the same bytes, and finding
+    /// them in place means an earlier attempt of this very write went through.
     async fn commit(
         &self,
         symbol: &str,
         base: Base,
         index: Option<&PendingIndex>,
         make: impl Fn(u64) -> VersionRecord,
-    ) -> Result<VersionRecord> {
+    ) -> Result<VersionRecord, CommitError> {
         let batched = self.storage.prefers_batched_writes();
         let symbol_entry = || {
             (
@@ -963,42 +986,50 @@ impl Library {
                 let mut items = Vec::new();
                 if let Some(index) = index {
                     items.extend(index.unflushed.iter().cloned());
-                    items.push((index.key.clone(), index.bytes.clone(), PutMode::CreateNew));
+                    items.push((index.key.clone(), index.bytes.clone(), PutMode::Overwrite));
                 }
-                items.push((key, to_json(&record), PutMode::CreateNew));
+                items.push((key, to_json(&record), PutMode::CreateIdempotent));
                 items.push(symbol_entry());
                 self.storage.put_many(items).await
             } else {
-                match self
-                    .storage
-                    .put(&key, to_json(&record), PutMode::CreateNew)
+                self.storage
+                    .put(&key, to_json(&record), PutMode::CreateIdempotent)
                     .await
-                {
-                    Ok(()) => {
-                        let (k, v, mode) = symbol_entry();
-                        self.storage.put(&k, v, mode).await
-                    }
-                    Err(e) => Err(e),
-                }
             };
             match attempt {
-                Ok(()) => return Ok(record),
+                Ok(()) => {
+                    if !batched {
+                        let (k, v, mode) = symbol_entry();
+                        self.storage
+                            .put(&k, v, mode)
+                            .await
+                            .map_err(|e| CommitError {
+                                error: e.into(),
+                                committed: true,
+                            })?;
+                    }
+                    return Ok(record);
+                }
                 // Index keys are fresh UUIDs, so a conflict is always the version record.
                 Err(StorageError::AlreadyExists(_)) if matches!(base, Base::Any) => continue,
                 Err(StorageError::AlreadyExists(_)) => {
                     return Err(QdbError::ConcurrentModification(format!(
                         "symbol '{symbol}' was modified while version {next} was being written"
-                    )));
+                    ))
+                    .into());
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(QdbError::from(e).into()),
             }
         }
         Err(QdbError::ConcurrentModification(format!(
             "could not allocate a version for '{symbol}' after {MAX_COMMIT_ATTEMPTS} attempts"
-        )))
+        ))
+        .into())
     }
 
-    /// Commit, deleting the freshly written objects if the commit fails.
+    /// Commit, deleting the freshly written objects if no version was created. They are
+    /// kept when the version record was written, whatever failed afterwards: deleting them
+    /// would leave a version that cannot be read.
     async fn commit_or_cleanup(
         &self,
         symbol: &str,
@@ -1009,9 +1040,11 @@ impl Library {
     ) -> Result<VersionRecord> {
         match self.commit(symbol, base, Some(index), make).await {
             Ok(record) => Ok(record),
-            Err(e) => {
-                let _ = self.storage.delete_many(&new_keys).await;
-                Err(e)
+            Err(CommitError { error, committed }) => {
+                if !committed {
+                    let _ = self.storage.delete_many(&new_keys).await;
+                }
+                Err(error)
             }
         }
     }
@@ -1381,6 +1414,7 @@ impl Library {
         );
         self.commit(symbol, Base::Exactly(Some(prev.version)), None, make)
             .await
+            .map_err(|e| e.error)
     }
 
     // ---------------------------------------------------------------- read path
@@ -1969,7 +2003,9 @@ impl Library {
             .put(
                 &self.keys.snapshot(name),
                 to_json(&record),
-                PutMode::CreateNew,
+                // The record carries its creation time, so identical bytes in place are
+                // this write's own earlier attempt.
+                PutMode::CreateIdempotent,
             )
             .await
         {

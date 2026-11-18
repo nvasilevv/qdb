@@ -1,6 +1,7 @@
 //! Low-level Python bindings (`qdb._qdb`). The public API lives in the `qdb` Python package.
 
 mod convert;
+mod credentials;
 mod pandas_block;
 
 use std::collections::HashMap;
@@ -12,6 +13,7 @@ use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use pyo3_arrow::{PyRecordBatch, PySchema, PyTable};
+use qdb_core::storage::{OpenOptions, open_with};
 use qdb_core::{
     Arctic, AsOf, Compression, Description, InputTable, Library, LibraryOptions, QdbError,
     ReadOptions, ReadResult, RowRange, Scan, SnapshotInfo, SnapshotOptions, UpdateOptions,
@@ -395,10 +397,17 @@ struct PyArctic {
 
 #[pymethods]
 impl PyArctic {
+    /// `credentials`: for `s3://`, a callable returning
+    /// `(access_key, secret_key, session_token, expiry)`; see `credentials.rs`.
     #[new]
-    fn new(uri: &str) -> PyResult<Self> {
+    #[pyo3(signature = (uri, credentials=None))]
+    fn new(uri: &str, credentials: Option<Py<PyAny>>) -> PyResult<Self> {
+        let options = OpenOptions {
+            s3_credentials: credentials.map(credentials::source),
+        };
+        let storage = open_with(uri, options).map_err(|e| to_py(e.into()))?;
         Ok(Self {
-            inner: Arctic::open(uri).map_err(to_py)?,
+            inner: Arctic::with_storage(storage),
             uri: uri.to_string(),
         })
     }

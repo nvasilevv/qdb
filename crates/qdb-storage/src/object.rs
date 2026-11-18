@@ -95,32 +95,45 @@ impl Storage for ObjectStorage {
         let opts = PutOptions {
             mode: match mode {
                 PutMode::Overwrite => object_store::PutMode::Overwrite,
-                PutMode::CreateNew => object_store::PutMode::Create,
+                PutMode::CreateNew | PutMode::CreateIdempotent => object_store::PutMode::Create,
             },
             ..Default::default()
         };
-        match self
+        let error = match self
             .store
             .put_opts(&location, PutPayload::from_bytes(value.clone()), opts)
             .await
         {
-            Ok(_) => Ok(()),
-            Err(object_store::Error::AlreadyExists { .. })
-            | Err(object_store::Error::Precondition { .. }) => {
-                Err(StorageError::AlreadyExists(key.to_string()))
-            }
+            Ok(_) => return Ok(()),
             // Stores without conditional writes: best-effort check-then-write.
-            Err(object_store::Error::NotImplemented { .. }) if mode == PutMode::CreateNew => {
-                if self.get(key).await?.is_some() {
+            Err(object_store::Error::NotImplemented { .. }) if mode != PutMode::Overwrite => {
+                if mode.conflicts(self.get(key).await?.as_deref(), &value) {
                     return Err(StorageError::AlreadyExists(key.to_string()));
                 }
-                self.store
+                return self
+                    .store
                     .put(&location, PutPayload::from_bytes(value))
                     .await
                     .map(|_| ())
-                    .map_err(StorageError::backend)
+                    .map_err(StorageError::backend);
             }
-            Err(e) => Err(StorageError::backend(e)),
+            Err(e) => e,
+        };
+        // A failed create may still have created the object: the store applied the request
+        // and the response was lost. The client then either reports the transport error, or
+        // retries the request itself and is told the object exists. Either way the object
+        // holds this payload, which no other writer can produce, so the write succeeded.
+        if mode == PutMode::CreateIdempotent
+            && matches!(self.get(key).await, Ok(Some(existing)) if existing == value)
+        {
+            return Ok(());
+        }
+        match error {
+            object_store::Error::AlreadyExists { .. }
+            | object_store::Error::Precondition { .. } => {
+                Err(StorageError::AlreadyExists(key.to_string()))
+            }
+            e => Err(StorageError::backend(e)),
         }
     }
 

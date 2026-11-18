@@ -319,7 +319,7 @@ impl Storage for LmdbStorage {
         blocking(move || {
             this.write_with(bytes, |wtxn, db| {
                 for (key, value, mode) in &items {
-                    if *mode == PutMode::CreateNew && db.get(wtxn, key)?.is_some() {
+                    if *mode != PutMode::Overwrite && mode.conflicts(db.get(wtxn, key)?, value) {
                         return Err(StorageError::AlreadyExists(key.clone()).into());
                     }
                     db.put(wtxn, key, value)?;
@@ -344,7 +344,7 @@ impl Storage for LmdbStorage {
         let bytes = key.len() + value.len();
         blocking(move || {
             this.write_with(bytes, |wtxn, db| {
-                if mode == PutMode::CreateNew && db.get(wtxn, &key)?.is_some() {
+                if mode != PutMode::Overwrite && mode.conflicts(db.get(wtxn, &key)?, &value) {
                     return Err(StorageError::AlreadyExists(key.clone()).into());
                 }
                 Ok(db.put(wtxn, &key, &value)?)
