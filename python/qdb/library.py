@@ -14,16 +14,22 @@ from qdb._normalization import block_to_pandas, denormalize, index_name, normali
 from qdb._scan import scan
 from qdb.exceptions import InvalidInput
 from qdb.options import LibraryOptions, OutputFormat
-from qdb.query import QueryBuilder, _anchor_resamples, _date_clause, _row_clause, _wire
+from qdb.query import (
+    _I64_MAX,
+    _I64_MIN,
+    QueryBuilder,
+    _anchor_resamples,
+    _date_clause,
+    _ns,
+    _row_clause,
+    _wire,
+)
 
 if TYPE_CHECKING:
     import polars as pl
 
 Timestamp = pd.Timestamp | datetime | date | str | int
 AsOf = int | str | Timestamp | None
-
-_I64_MIN = -(2**63)
-_I64_MAX = 2**63 - 1
 
 
 @dataclass(frozen=True)
@@ -67,13 +73,6 @@ class SymbolDescription:
     @property
     def columns(self) -> list[tuple[str, pa.DataType]]:
         return [(f.name, f.type) for f in self.schema]
-
-
-def _ns(value: Timestamp) -> int:
-    ts = pd.Timestamp(value)
-    if ts is pd.NaT:
-        raise InvalidInput("timestamp must not be NaT")
-    return int(ts.as_unit("ns").value)
 
 
 def _date_range(value: tuple[Timestamp | None, Timestamp | None] | None) -> tuple[int, int] | None:
@@ -132,6 +131,28 @@ def _query_output(table: pa.Table, index: str | None, fmt: OutputFormat) -> Any:
         df = df.set_index(index)
         df.index.name = index_name(index)
     return df
+
+
+def _query_data(result: Any, fmt: OutputFormat) -> Any:
+    """The data of an engine query result in the requested format."""
+    out = result.data
+    info = out.version
+    if out.has_block:
+        # Data columns over the stored index, built like a plain read. `first_row` is the
+        # engine's position of the first row when only positional clauses selected the
+        # rows, else 0.
+        return block_to_pandas(out, info.normalization, info.index_column, out.first_row)
+    table = pa.table(out.take_table())
+    if result.preserves_schema:
+        # Only rows were dropped: the stored normalization still applies. A RangeIndex keeps
+        # the labels of a plain read for positional selections; filters renumber from the
+        # start, as ArcticDB does.
+        return denormalize(table, info.normalization, info.index_column, out.first_row, fmt)
+    if result.index is None and result.first_row is not None:
+        # apply on a symbol without a timeseries index: the rows are still a contiguous
+        # window of it, so it keeps the stored RangeIndex labels, like a plain read.
+        return denormalize(table, info.normalization, None, result.first_row, fmt)
+    return _query_output(table, result.index, fmt)
 
 
 class Library:
@@ -355,27 +376,7 @@ class Library:
             pandas_block=fmt is OutputFormat.PANDAS,
             **version,
         )
-        out = result.data
-        info = out.version
-        if out.has_block:
-            # Data columns over the stored index, built like a plain read. `first_row` is
-            # the engine's position of the first row when only positional clauses selected
-            # the rows, else 0.
-            data = block_to_pandas(out, info.normalization, info.index_column, out.first_row)
-            return self._item(info, data)
-        table = pa.table(out.take_table())
-        if result.preserves_schema:
-            # Only rows were dropped: the stored normalization still applies. A RangeIndex keeps
-            # the labels of a plain read for positional selections; filters renumber from the
-            # start, as ArcticDB does.
-            data = denormalize(table, info.normalization, info.index_column, out.first_row, fmt)
-        elif result.index is None and result.first_row is not None:
-            # apply on a symbol without a timeseries index: the rows are still a contiguous
-            # window of it, so it keeps the stored RangeIndex labels, like a plain read.
-            data = denormalize(table, info.normalization, None, result.first_row, fmt)
-        else:
-            data = _query_output(table, result.index, fmt)
-        return self._item(info, data)
+        return self._item(result.data.version, _query_data(result, fmt))
 
     def scan(self, symbol: str, as_of: AsOf = None) -> pl.LazyFrame:
         """A Polars ``LazyFrame`` over ``symbol``: query it with the Polars API, then collect.

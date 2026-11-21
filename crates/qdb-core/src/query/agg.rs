@@ -14,7 +14,7 @@ use arrow_array::{
     Array, ArrayRef, Int64Array, PrimitiveArray, RecordBatch, StringArray, UInt64Array,
 };
 use arrow_cast::cast;
-use arrow_schema::{DataType, Field, Schema, TimeUnit};
+use arrow_schema::{DataType, Field, Schema};
 
 use crate::error::{QdbError, Result};
 use crate::frame;
@@ -253,8 +253,7 @@ impl<T: Wide> Num<T> {
         }
     }
 
-    /// Accumulate one batch; `gids[i]` is row `i`'s group (`NO_GROUP` to skip it).
-    fn update(&mut self, gids: &[u32], values: &PrimitiveArray<T::A>, groups: usize) {
+    fn resize(&mut self, groups: usize) {
         self.vals.resize(groups, T::default());
         self.has.resize(groups, false);
         if self.f == AggFn::Mean {
@@ -262,6 +261,25 @@ impl<T: Wide> Num<T> {
             self.isum.resize(groups, 0);
             self.fsum.resize(groups, 0.0);
         }
+    }
+
+    /// Combine a non-missing value (or a partial aggregate's value) into group `g` for
+    /// non-mean aggregations.
+    fn fold_value(&mut self, g: usize, v: T) {
+        match self.f {
+            AggFn::Sum => self.vals[g] = self.vals[g].plus(v),
+            // NaN never gets here, so the order is total.
+            AggFn::Min if self.has[g] && v >= self.vals[g] => {}
+            AggFn::Max if self.has[g] && v <= self.vals[g] => {}
+            AggFn::First if self.has[g] => {}
+            _ => self.vals[g] = v,
+        }
+        self.has[g] = true;
+    }
+
+    /// Accumulate one batch; `gids[i]` is row `i`'s group (`NO_GROUP` to skip it).
+    fn update(&mut self, gids: &[u32], values: &PrimitiveArray<T::A>, groups: usize) {
+        self.resize(groups);
         for (&g, v) in gids.iter().zip(values.iter()) {
             let (g, Some(v)) = (g as usize, v) else {
                 continue;
@@ -269,52 +287,35 @@ impl<T: Wide> Num<T> {
             if g == NO_GROUP as usize || v.missing() {
                 continue;
             }
-            match self.f {
-                AggFn::Sum => self.vals[g] = self.vals[g].plus(v),
-                AggFn::Mean => {
-                    self.n[g] += 1;
-                    match v.int() {
-                        Some(i) => self.isum[g] += i,
-                        None => self.fsum[g] += v.float(),
-                    }
+            if self.f == AggFn::Mean {
+                self.n[g] += 1;
+                match v.int() {
+                    Some(i) => self.isum[g] += i,
+                    None => self.fsum[g] += v.float(),
                 }
-                // NaN never gets here, so the order is total.
-                AggFn::Min if self.has[g] && v >= self.vals[g] => {}
-                AggFn::Max if self.has[g] && v <= self.vals[g] => {}
-                AggFn::First if self.has[g] => {}
-                _ => self.vals[g] = v,
+                self.has[g] = true;
+            } else {
+                self.fold_value(g, v);
             }
-            self.has[g] = true;
         }
     }
 
     /// Fold in `o`, which saw later rows; `remap[og]` is `o`'s group `og` here.
     fn merge(&mut self, o: &Num<T>, remap: &[u32], groups: usize) {
-        self.vals.resize(groups, T::default());
-        self.has.resize(groups, false);
-        if self.f == AggFn::Mean {
-            self.n.resize(groups, 0);
-            self.isum.resize(groups, 0);
-            self.fsum.resize(groups, 0.0);
-        }
+        self.resize(groups);
         for (og, &g) in remap.iter().enumerate() {
             if !o.has.get(og).copied().unwrap_or(false) {
                 continue;
             }
-            let (g, v) = (g as usize, o.vals[og]);
-            match self.f {
-                AggFn::Sum => self.vals[g] = self.vals[g].plus(v),
-                AggFn::Mean => {
-                    self.n[g] += o.n[og];
-                    self.isum[g] += o.isum[og];
-                    self.fsum[g] += o.fsum[og];
-                }
-                AggFn::Min if self.has[g] && v >= self.vals[g] => {}
-                AggFn::Max if self.has[g] && v <= self.vals[g] => {}
-                AggFn::First if self.has[g] => {}
-                _ => self.vals[g] = v,
+            let g = g as usize;
+            if self.f == AggFn::Mean {
+                self.n[g] += o.n[og];
+                self.isum[g] += o.isum[og];
+                self.fsum[g] += o.fsum[og];
+                self.has[g] = true;
+            } else {
+                self.fold_value(g, o.vals[og]);
             }
-            self.has[g] = true;
         }
     }
 
@@ -491,6 +492,92 @@ impl Acc {
     }
 }
 
+fn int_keys(keys: &mut Option<Keys>) -> (&mut HashMap<i64, u32>, &mut Vec<i64>) {
+    let Keys::Int(map, keys) =
+        keys.get_or_insert_with(|| Keys::Int(HashMap::default(), Vec::new()))
+    else {
+        unreachable!("key type is fixed by the first batch")
+    };
+    (map, keys)
+}
+
+/// Group IDs for time-bucketed resampling; exploits sorted runs to hash once per bucket.
+fn bucket_group_ids(keys: &mut Option<Keys>, col: &ArrayRef, b: &Buckets) -> Result<Vec<u32>> {
+    let ns = frame::index_ns(col.as_ref())?;
+    let (map, keys) = int_keys(keys);
+    let rule = i128::from(b.rule);
+    let mut run: Option<(i128, i128, u32)> = None; // bucket start, end, group
+    Ok(ns
+        .iter()
+        .map(|&t| {
+            let t128 = i128::from(t);
+            if let Some((lo, hi, g)) = run {
+                let inside = if b.closed_right {
+                    lo < t128 && t128 <= hi
+                } else {
+                    lo <= t128 && t128 < hi
+                };
+                if inside {
+                    return g;
+                }
+            }
+            let label = b.label(t);
+            let start = i128::from(label) - if b.label_right { rule } else { 0 };
+            let g = gid(map, keys, label);
+            run = Some((start, start + rule, g));
+            g
+        })
+        .collect())
+}
+
+/// Group IDs for a group-by column.
+fn column_group_ids(keys: &mut Option<Keys>, col: &ArrayRef, name: &str) -> Result<Vec<u32>> {
+    use DataType::*;
+    Ok(match col.data_type() {
+        Utf8 | LargeUtf8 | Utf8View => {
+            let Keys::Str(map, keys) =
+                keys.get_or_insert_with(|| Keys::Str(HashMap::default(), Vec::new()))
+            else {
+                unreachable!("key type is fixed by the first batch")
+            };
+            // Look up by &str; allocate a String only for a new group.
+            super::expr::strings(col.as_ref())?
+                .map(|s| {
+                    s.map_or(NO_GROUP, |s| match map.get(s) {
+                        Some(&g) => g,
+                        None => gid(map, keys, s.to_string()),
+                    })
+                })
+                .collect()
+        }
+        UInt64 => {
+            let Keys::UInt(map, keys) =
+                keys.get_or_insert_with(|| Keys::UInt(HashMap::default(), Vec::new()))
+            else {
+                unreachable!("key type is fixed by the first batch")
+            };
+            col.as_primitive::<UInt64Type>()
+                .iter()
+                .map(|v| v.map_or(NO_GROUP, |v| gid(map, keys, v)))
+                .collect()
+        }
+        Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | Boolean | Timestamp(..)
+        | Date32 | Date64 => {
+            let (map, keys) = int_keys(keys);
+            let ints = cast(col, &Int64)?;
+            ints.as_primitive::<Int64Type>()
+                .iter()
+                .map(|v| v.map_or(NO_GROUP, |v| gid(map, keys, v)))
+                .collect()
+        }
+        other => {
+            return Err(QdbError::InvalidInput(format!(
+                "cannot group by column '{name}' of type {other}"
+            )));
+        }
+    })
+}
+
 /// Streams batches into per-group accumulators.
 pub(crate) struct Aggregator {
     keying: Keying,
@@ -523,95 +610,11 @@ impl Aggregator {
     /// Each row's group, adding new keys; rows with a missing key get `NO_GROUP`.
     fn group_ids(&mut self, batch: &RecordBatch) -> Result<Vec<u32>> {
         let col = Self::column(batch, self.keying.key_name())?;
-        let dt = col.data_type().clone();
-        self.key_type.get_or_insert_with(|| dt.clone());
-        if let Keying::Buckets(b) = &self.keying {
-            let ns = frame::index_ns(col.as_ref())?;
-            let Keys::Int(map, keys) = self
-                .keys
-                .get_or_insert_with(|| Keys::Int(HashMap::default(), Vec::new()))
-            else {
-                unreachable!("buckets use integer keys")
-            };
-            // The index is sorted, so rows arrive in runs of one bucket: compute the label and
-            // look up the group once per run, not once per row.
-            let rule = i128::from(b.rule);
-            let mut run: Option<(i128, i128, u32)> = None; // bucket start, end, group
-            return Ok(ns
-                .iter()
-                .map(|&t| {
-                    let t128 = i128::from(t);
-                    if let Some((lo, hi, g)) = run {
-                        let inside = if b.closed_right {
-                            lo < t128 && t128 <= hi
-                        } else {
-                            lo <= t128 && t128 < hi
-                        };
-                        if inside {
-                            return g;
-                        }
-                    }
-                    let label = b.label(t);
-                    let start = i128::from(label) - if b.label_right { rule } else { 0 };
-                    let g = gid(map, keys, label);
-                    run = Some((start, start + rule, g));
-                    g
-                })
-                .collect());
+        self.key_type.get_or_insert_with(|| col.data_type().clone());
+        match &self.keying {
+            Keying::Buckets(b) => bucket_group_ids(&mut self.keys, col, b),
+            Keying::Column(name) => column_group_ids(&mut self.keys, col, name),
         }
-        use DataType::*;
-        let gids = match dt {
-            Utf8 | LargeUtf8 | Utf8View => {
-                let keys = self
-                    .keys
-                    .get_or_insert_with(|| Keys::Str(HashMap::default(), Vec::new()));
-                let Keys::Str(map, keys) = keys else {
-                    unreachable!("key type is fixed by the first batch")
-                };
-                // Look up by &str; allocate a String only for a new group.
-                super::expr::strings(col.as_ref())?
-                    .map(|s| {
-                        s.map_or(NO_GROUP, |s| match map.get(s) {
-                            Some(&g) => g,
-                            None => gid(map, keys, s.to_string()),
-                        })
-                    })
-                    .collect()
-            }
-            UInt64 => {
-                let keys = self
-                    .keys
-                    .get_or_insert_with(|| Keys::UInt(HashMap::default(), Vec::new()));
-                let Keys::UInt(map, keys) = keys else {
-                    unreachable!("key type is fixed by the first batch")
-                };
-                col.as_primitive::<UInt64Type>()
-                    .iter()
-                    .map(|v| v.map_or(NO_GROUP, |v| gid(map, keys, v)))
-                    .collect()
-            }
-            Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | Boolean | Timestamp(..)
-            | Date32 | Date64 => {
-                let keys = self
-                    .keys
-                    .get_or_insert_with(|| Keys::Int(HashMap::default(), Vec::new()));
-                let Keys::Int(map, keys) = keys else {
-                    unreachable!("key type is fixed by the first batch")
-                };
-                let ints = cast(col, &Int64)?;
-                ints.as_primitive::<Int64Type>()
-                    .iter()
-                    .map(|v| v.map_or(NO_GROUP, |v| gid(map, keys, v)))
-                    .collect()
-            }
-            other => {
-                return Err(QdbError::InvalidInput(format!(
-                    "cannot group by column '{}' of type {other}",
-                    self.keying.key_name()
-                )));
-            }
-        };
-        Ok(gids)
     }
 
     /// An empty aggregator with the same keys and aggregations, for a partial result.
@@ -686,12 +689,7 @@ impl Aggregator {
                 if let (Keying::Buckets(_), DataType::Timestamp(unit, _)) =
                     (&self.keying, &key_type)
                 {
-                    let factor = match unit {
-                        TimeUnit::Second => 1_000_000_000,
-                        TimeUnit::Millisecond => 1_000_000,
-                        TimeUnit::Microsecond => 1_000,
-                        TimeUnit::Nanosecond => 1,
-                    };
+                    let factor = frame::unit_factor(*unit);
                     values.iter_mut().for_each(|v| *v = v.div_euclid(factor));
                 }
                 cast(&Int64Array::from(values), &key_type)?

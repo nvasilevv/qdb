@@ -50,8 +50,11 @@ pub(crate) fn storage_type(dt: &DataType) -> DataType {
     }
 }
 
-pub(crate) fn normalize(input: InputTable, index_column: Option<&str>) -> Result<Frame> {
-    let source = input.schema;
+/// Validate and build the storage schema for `source`, moving `index_column` (if any) to 0.
+fn normalized_schema(
+    source: &Schema,
+    index_column: Option<&str>,
+) -> Result<(SchemaRef, Vec<usize>, bool)> {
     let index_pos = index_column
         .map(|name| {
             source
@@ -59,10 +62,6 @@ pub(crate) fn normalize(input: InputTable, index_column: Option<&str>) -> Result
                 .map_err(|_| QdbError::invalid(format!("index column '{name}' is not in the data")))
         })
         .transpose()?;
-
-    let mut order: Vec<usize> = Vec::with_capacity(source.fields().len());
-    order.extend(index_pos);
-    order.extend((0..source.fields().len()).filter(|i| Some(*i) != index_pos));
 
     let mut seen = std::collections::HashSet::new();
     for field in source.fields() {
@@ -73,18 +72,6 @@ pub(crate) fn normalize(input: InputTable, index_column: Option<&str>) -> Result
             )));
         }
     }
-
-    let fields: Vec<FieldRef> = order
-        .iter()
-        .map(|&i| {
-            let f = source.field(i);
-            Arc::new(
-                Field::new(f.name(), storage_type(f.data_type()), true)
-                    .with_metadata(f.metadata().clone()),
-            )
-        })
-        .collect();
-    let schema = Arc::new(Schema::new_with_metadata(fields, source.metadata().clone()));
 
     if let Some(pos) = index_pos {
         let field = source.field(pos);
@@ -97,33 +84,61 @@ pub(crate) fn normalize(input: InputTable, index_column: Option<&str>) -> Result
         }
     }
 
+    let mut order: Vec<usize> = Vec::with_capacity(source.fields().len());
+    order.extend(index_pos);
+    order.extend((0..source.fields().len()).filter(|i| Some(*i) != index_pos));
+
+    let fields: Vec<FieldRef> = order
+        .iter()
+        .map(|&i| {
+            let f = source.field(i);
+            Arc::new(
+                Field::new(f.name(), storage_type(f.data_type()), true)
+                    .with_metadata(f.metadata().clone()),
+            )
+        })
+        .collect();
+    let schema = Arc::new(Schema::new_with_metadata(fields, source.metadata().clone()));
+    Ok((schema, order, index_pos.is_some()))
+}
+
+/// Reorder and cast one incoming batch to `schema`.
+fn normalize_batch(batch: RecordBatch, order: &[usize], schema: &SchemaRef) -> Result<RecordBatch> {
+    if batch.num_columns() != order.len() {
+        return Err(QdbError::invalid(
+            "record batch does not match the table schema",
+        ));
+    }
+    let columns = order
+        .iter()
+        .zip(schema.fields())
+        .map(|(&i, target)| {
+            let col = batch.column(i);
+            if col.data_type() == target.data_type() {
+                Ok(col.clone())
+            } else {
+                Ok(arrow_cast::cast(col, target.data_type())?)
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(RecordBatch::try_new_with_options(
+        schema.clone(),
+        columns,
+        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )?)
+}
+
+pub(crate) fn normalize(input: InputTable, index_column: Option<&str>) -> Result<Frame> {
+    let (schema, order, has_index) = normalized_schema(&input.schema, index_column)?;
     let mut batches = Vec::with_capacity(input.batches.len());
     let mut num_rows = 0;
     let mut last_index: Option<i64> = None;
     for batch in input.batches {
-        if batch.num_columns() != source.fields().len() {
-            return Err(QdbError::invalid(
-                "record batch does not match the table schema",
-            ));
+        let batch = normalize_batch(batch, &order, &schema)?;
+        if batch.num_rows() == 0 {
+            continue;
         }
-        let columns = order
-            .iter()
-            .zip(schema.fields())
-            .map(|(&i, target)| {
-                let col = batch.column(i);
-                if col.data_type() == target.data_type() {
-                    Ok(col.clone())
-                } else {
-                    Ok(arrow_cast::cast(col, target.data_type())?)
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let batch = RecordBatch::try_new_with_options(
-            schema.clone(),
-            columns,
-            &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
-        )?;
-        if index_pos.is_some() && batch.num_rows() > 0 {
+        if has_index {
             let idx = batch.column(0);
             if idx.null_count() > 0 {
                 return Err(QdbError::invalid("index column must not contain nulls"));
@@ -133,15 +148,13 @@ pub(crate) fn normalize(input: InputTable, index_column: Option<&str>) -> Result
             last_index = values.last().copied();
         }
         num_rows += batch.num_rows();
-        if batch.num_rows() > 0 {
-            batches.push(batch);
-        }
+        batches.push(batch);
     }
 
     Ok(Frame {
         schema,
         batches,
-        has_index: index_pos.is_some(),
+        has_index,
         num_rows,
     })
 }
@@ -162,6 +175,16 @@ fn check_sorted(values: &[i64], previous: Option<i64>) -> Result<()> {
     Ok(())
 }
 
+/// Nanoseconds per tick of `unit`.
+pub(crate) fn unit_factor(unit: TimeUnit) -> i64 {
+    match unit {
+        TimeUnit::Second => 1_000_000_000,
+        TimeUnit::Millisecond => 1_000_000,
+        TimeUnit::Microsecond => 1_000,
+        TimeUnit::Nanosecond => 1,
+    }
+}
+
 /// Timestamp values converted to nanoseconds.
 pub(crate) fn index_ns(array: &dyn Array) -> Result<Vec<i64>> {
     let DataType::Timestamp(unit, _) = array.data_type() else {
@@ -170,12 +193,7 @@ pub(crate) fn index_ns(array: &dyn Array) -> Result<Vec<i64>> {
             array.data_type()
         )));
     };
-    let factor: i64 = match unit {
-        TimeUnit::Second => 1_000_000_000,
-        TimeUnit::Millisecond => 1_000_000,
-        TimeUnit::Microsecond => 1_000,
-        TimeUnit::Nanosecond => 1,
-    };
+    let factor = unit_factor(*unit);
     let ints = arrow_cast::cast(array, &DataType::Int64)?;
     Ok(ints
         .as_primitive::<Int64Type>()

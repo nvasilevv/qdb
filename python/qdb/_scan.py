@@ -18,6 +18,7 @@ from typing import Any
 import pyarrow as pa
 
 from qdb import _qdb
+from qdb.query import _I64_MAX, _I64_MIN
 
 try:
     import polars as pl
@@ -25,8 +26,6 @@ try:
 except ImportError:  # polars is an optional dependency
     pl = None
 
-_I64_MIN = -(2**63)
-_I64_MAX = 2**63 - 1
 _NS_PER_UNIT = {"Nanoseconds": 1, "Microseconds": 1_000, "Milliseconds": 1_000_000}
 # `lit <op> col` is `col <flipped op> lit`.
 _FLIPPED = {"Lt": "Gt", "LtEq": "GtEq", "Gt": "Lt", "GtEq": "LtEq", "Eq": "Eq"}
@@ -78,34 +77,38 @@ def index_bounds(predicate: pl.Expr, index: str) -> tuple[int, int] | None:
         node = nodes.pop()
         if not isinstance(node, dict):
             continue
-        constraints: list[tuple[str, Any]] = []
         if binary := node.get("BinaryExpr"):
             op, left, right = binary.get("op"), binary.get("left"), binary.get("right")
             if op == "And":
                 nodes += [left, right]
-            elif left == column:
+                continue
+            constraints = []
+            if left == column:
                 constraints.append((op, right))
             elif right == column and op in _FLIPPED:
                 constraints.append((_FLIPPED[op], left))
-        elif function := node.get("Function"):
-            args = function.get("input")
-            between = (function.get("function") or {}).get("Boolean")
-            if (
-                isinstance(between, dict)
-                and "IsBetween" in between
-                and isinstance(args, list)
-                and len(args) == 3
-                and args[0] == column
-            ):
-                closed = _BETWEEN.get(between["IsBetween"].get("closed"), ())
-                constraints += zip(closed, args[1:], strict=False)
+        else:
+            constraints = _between(node.get("Function"), column)
         for op, literal in constraints:
             ns = _datetime_ns(literal)
             if ns is None or (bound := _bound(op, ns)) is None:
                 continue
-            b_lo, b_hi = bound
-            lo, hi, found = max(lo, b_lo), min(hi, b_hi), True
+            lo, hi, found = max(lo, bound[0]), min(hi, bound[1]), True
     return (lo, hi) if found else None
+
+
+def _between(function: Any, column: dict[str, str]) -> list[tuple[str, Any]]:
+    """The comparisons of ``column.is_between(lo, hi, closed)``, if ``function`` is one."""
+    if not isinstance(function, dict):
+        return []
+    args = function.get("input")
+    between = (function.get("function") or {}).get("Boolean")
+    if not (isinstance(between, dict) and "IsBetween" in between):
+        return []
+    if not (isinstance(args, list) and len(args) == 3 and args[0] == column):
+        return []
+    closed = _BETWEEN.get(between["IsBetween"].get("closed"), ())
+    return list(zip(closed, args[1:], strict=False))
 
 
 def scan(inner: _qdb.Library, symbol: str, as_of: dict[str, Any]) -> pl.LazyFrame:

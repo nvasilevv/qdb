@@ -32,6 +32,7 @@ use regex::Regex;
 use serde_json::Value as Json;
 
 use crate::error::{QdbError, Result};
+use crate::frame::unit_factor;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Scalar {
@@ -114,35 +115,8 @@ fn scalar(v: &Json) -> Result<Scalar> {
     })
 }
 
-/// Parse a JSON expression tree.
-pub(crate) fn parse(node: &Json) -> Result<Expr> {
-    let Json::Object(map) = node else {
-        return Err(invalid(format!(
-            "expected an expression object, got {node}"
-        )));
-    };
-    if let Some(name) = map.get("col") {
-        let name = name
-            .as_str()
-            .ok_or_else(|| invalid("'col' must be a string"))?;
-        return Ok(Expr::Col(name.to_string()));
-    }
-    if let Some(v) = map.get("value") {
-        return Ok(Expr::Lit(scalar(v)?));
-    }
-    if map.contains_key("ts") {
-        return Ok(Expr::Lit(scalar(node)?));
-    }
-    let op = map.get("op").and_then(Json::as_str).ok_or_else(|| {
-        invalid(format!(
-            "expression needs 'col', 'value', 'ts' or 'op': {node}"
-        ))
-    })?;
-    let mut args: Vec<Expr> = match map.get("args") {
-        Some(Json::Array(items)) => items.iter().map(parse).collect::<Result<_>>()?,
-        None => Vec::new(),
-        Some(other) => return Err(invalid(format!("'args' must be a list, got {other}"))),
-    };
+/// Parse an operator expression after its `args` have been parsed recursively.
+fn parse_op(op: &str, map: &serde_json::Map<String, Json>, mut args: Vec<Expr>) -> Result<Expr> {
     let want = match op {
         "not" | "neg" | "abs" | "isnull" | "notnull" | "isin" | "isnotin" | "regex_match" => 1,
         "where" => 3,
@@ -156,17 +130,12 @@ pub(crate) fn parse(node: &Json) -> Result<Expr> {
     }
     let mut next = || Box::new(args.remove(0));
     Ok(match op {
-        "eq" | "ne" | "lt" | "le" | "gt" | "ge" => {
-            let c = match op {
-                "eq" => CmpOp::Eq,
-                "ne" => CmpOp::Ne,
-                "lt" => CmpOp::Lt,
-                "le" => CmpOp::Le,
-                "gt" => CmpOp::Gt,
-                _ => CmpOp::Ge,
-            };
-            Expr::Cmp(c, next(), next())
-        }
+        "eq" => Expr::Cmp(CmpOp::Eq, next(), next()),
+        "ne" => Expr::Cmp(CmpOp::Ne, next(), next()),
+        "lt" => Expr::Cmp(CmpOp::Lt, next(), next()),
+        "le" => Expr::Cmp(CmpOp::Le, next(), next()),
+        "gt" => Expr::Cmp(CmpOp::Gt, next(), next()),
+        "ge" => Expr::Cmp(CmpOp::Ge, next(), next()),
         "add" => Expr::Arith(ArithOp::Add, next(), next()),
         "sub" => Expr::Arith(ArithOp::Sub, next(), next()),
         "mul" => Expr::Arith(ArithOp::Mul, next(), next()),
@@ -198,6 +167,38 @@ pub(crate) fn parse(node: &Json) -> Result<Expr> {
         "where" => Expr::Where(next(), next(), next()),
         other => return Err(invalid(format!("unknown operator '{other}'"))),
     })
+}
+
+/// Parse a JSON expression tree.
+pub(crate) fn parse(node: &Json) -> Result<Expr> {
+    let Json::Object(map) = node else {
+        return Err(invalid(format!(
+            "expected an expression object, got {node}"
+        )));
+    };
+    if let Some(name) = map.get("col") {
+        let name = name
+            .as_str()
+            .ok_or_else(|| invalid("'col' must be a string"))?;
+        return Ok(Expr::Col(name.to_string()));
+    }
+    if let Some(v) = map.get("value") {
+        return Ok(Expr::Lit(scalar(v)?));
+    }
+    if map.contains_key("ts") {
+        return Ok(Expr::Lit(scalar(node)?));
+    }
+    let op = map.get("op").and_then(Json::as_str).ok_or_else(|| {
+        invalid(format!(
+            "expression needs 'col', 'value', 'ts' or 'op': {node}"
+        ))
+    })?;
+    let args: Vec<Expr> = match map.get("args") {
+        Some(Json::Array(items)) => items.iter().map(parse).collect::<Result<_>>()?,
+        None => Vec::new(),
+        Some(other) => return Err(invalid(format!("'args' must be a list, got {other}"))),
+    };
+    parse_op(op, map, args)
 }
 
 impl Expr {
@@ -300,16 +301,6 @@ fn kind(t: &DataType) -> Kind {
 
 fn is_numeric(k: Kind) -> bool {
     matches!(k, Kind::Int | Kind::UInt | Kind::Float)
-}
-
-/// Nanoseconds per tick of `unit`.
-fn unit_factor(unit: TimeUnit) -> i64 {
-    match unit {
-        TimeUnit::Second => 1_000_000_000,
-        TimeUnit::Millisecond => 1_000_000,
-        TimeUnit::Microsecond => 1_000,
-        TimeUnit::Nanosecond => 1,
-    }
 }
 
 /// A timestamp array as Timestamp(ns, `tz`): unit converted, tz relabelled (values are UTC).
