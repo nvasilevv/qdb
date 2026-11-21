@@ -93,10 +93,7 @@ impl ParsedUri {
         self.params.get(key).map(String::as_str)
     }
 
-    #[cfg_attr(
-        not(any(feature = "s3", feature = "azure", feature = "gcp")),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(any(feature = "s3", feature = "azure")), allow(dead_code))]
     fn bool_param(&self, key: &str) -> Result<Option<bool>> {
         self.param(key)
             .map(|v| match v.to_ascii_lowercase().as_str() {
@@ -190,20 +187,7 @@ fn open_parsed(uri: &ParsedUri, options: &OpenOptions) -> Result<Arc<dyn Storage
     }
     match uri.scheme.as_str() {
         "mem" | "memory" => Ok(Arc::new(MemoryStorage::new())),
-        "file" => {
-            let path = uri.local_path()?;
-            let read_memory = uri.size_param("read_memory")?;
-            std::fs::create_dir_all(&path).map_err(StorageError::backend)?;
-            let store = LocalFileSystem::new_with_prefix(&path)
-                .map_err(StorageError::backend)?
-                .with_automatic_cleanup(true);
-            let mut storage =
-                ObjectStorage::new(Arc::new(store), format!("file://{}", path.display()));
-            if let Some(bytes) = read_memory {
-                storage = storage.with_read_memory(bytes);
-            }
-            Ok(Arc::new(storage))
-        }
+        "file" => open_file(uri),
         #[cfg(feature = "lmdb")]
         "lmdb" => Ok(Arc::new(crate::LmdbStorage::open(
             uri.local_path()?,
@@ -212,45 +196,27 @@ fn open_parsed(uri: &ParsedUri, options: &OpenOptions) -> Result<Arc<dyn Storage
         #[cfg(feature = "s3")]
         "s3" => open_s3(uri, options),
         #[cfg(feature = "s3")]
-        "r2" => {
-            let (bucket, prefix) = uri.bucket_and_prefix()?;
-            let settings = R2Settings::resolve(uri, &env_var)?;
-            let store = settings
-                .builder(&bucket)
-                .build()
-                .map_err(StorageError::backend)?;
-            cloud(store, prefix, format!("r2://{bucket}"), uri)
-        }
+        "r2" => open_r2(uri),
         #[cfg(feature = "azure")]
-        "azure" | "az" => {
-            use object_store::azure::MicrosoftAzureBuilder;
-            let (container, prefix) = uri.bucket_and_prefix()?;
-            let mut builder = MicrosoftAzureBuilder::from_env().with_container_name(&container);
-            if let Some(v) = uri.param("account") {
-                builder = builder.with_account(v);
-            }
-            if let Some(v) = uri.param("access_key") {
-                builder = builder.with_access_key(v);
-            }
-            if let Some(v) = uri.bool_param("use_emulator")? {
-                builder = builder.with_use_emulator(v);
-            }
-            let store = builder.build().map_err(StorageError::backend)?;
-            cloud(store, prefix, format!("azure://{container}"), uri)
-        }
+        "azure" | "az" => open_azure(uri),
         #[cfg(feature = "gcp")]
-        "gs" | "gcs" => {
-            use object_store::gcp::GoogleCloudStorageBuilder;
-            let (bucket, prefix) = uri.bucket_and_prefix()?;
-            let mut builder = GoogleCloudStorageBuilder::from_env().with_bucket_name(&bucket);
-            if let Some(v) = uri.param("service_account") {
-                builder = builder.with_service_account_path(v);
-            }
-            let store = builder.build().map_err(StorageError::backend)?;
-            cloud(store, prefix, format!("gs://{bucket}"), uri)
-        }
+        "gs" | "gcs" => open_gcp(uri),
         other => Err(StorageError::UnsupportedScheme(other.to_string())),
     }
+}
+
+fn open_file(uri: &ParsedUri) -> Result<Arc<dyn Storage>> {
+    let path = uri.local_path()?;
+    let read_memory = uri.size_param("read_memory")?;
+    std::fs::create_dir_all(&path).map_err(StorageError::backend)?;
+    let store = LocalFileSystem::new_with_prefix(&path)
+        .map_err(StorageError::backend)?
+        .with_automatic_cleanup(true);
+    let mut storage = ObjectStorage::new(Arc::new(store), format!("file://{}", path.display()));
+    if let Some(bytes) = read_memory {
+        storage = storage.with_read_memory(bytes);
+    }
+    Ok(Arc::new(storage))
 }
 
 /// A process environment variable, with empty values treated as unset.
@@ -290,6 +256,47 @@ fn open_s3(uri: &ParsedUri, options: &OpenOptions) -> Result<Arc<dyn Storage>> {
     }
     let store = builder.build().map_err(StorageError::backend)?;
     cloud(store, prefix, format!("s3://{bucket}"), uri)
+}
+
+#[cfg(feature = "s3")]
+fn open_r2(uri: &ParsedUri) -> Result<Arc<dyn Storage>> {
+    let (bucket, prefix) = uri.bucket_and_prefix()?;
+    let settings = R2Settings::resolve(uri, &env_var)?;
+    let store = settings
+        .builder(&bucket)
+        .build()
+        .map_err(StorageError::backend)?;
+    cloud(store, prefix, format!("r2://{bucket}"), uri)
+}
+
+#[cfg(feature = "azure")]
+fn open_azure(uri: &ParsedUri) -> Result<Arc<dyn Storage>> {
+    use object_store::azure::MicrosoftAzureBuilder;
+    let (container, prefix) = uri.bucket_and_prefix()?;
+    let mut builder = MicrosoftAzureBuilder::from_env().with_container_name(&container);
+    if let Some(v) = uri.param("account") {
+        builder = builder.with_account(v);
+    }
+    if let Some(v) = uri.param("access_key") {
+        builder = builder.with_access_key(v);
+    }
+    if let Some(v) = uri.bool_param("use_emulator")? {
+        builder = builder.with_use_emulator(v);
+    }
+    let store = builder.build().map_err(StorageError::backend)?;
+    cloud(store, prefix, format!("azure://{container}"), uri)
+}
+
+#[cfg(feature = "gcp")]
+fn open_gcp(uri: &ParsedUri) -> Result<Arc<dyn Storage>> {
+    use object_store::gcp::GoogleCloudStorageBuilder;
+    let (bucket, prefix) = uri.bucket_and_prefix()?;
+    let mut builder = GoogleCloudStorageBuilder::from_env().with_bucket_name(&bucket);
+    if let Some(v) = uri.param("service_account") {
+        builder = builder.with_service_account_path(v);
+    }
+    let store = builder.build().map_err(StorageError::backend)?;
+    cloud(store, prefix, format!("gs://{bucket}"), uri)
 }
 
 /// The renewing S3 credential provider to use instead of `object_store`'s own chain: the

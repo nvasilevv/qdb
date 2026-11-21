@@ -44,25 +44,70 @@ fn unit_code(unit: &TimeUnit) -> &'static str {
     }
 }
 
-/// The block layout for `result`, or `None` if the fast path does not apply.
-pub fn layout(result: &ReadResult) -> Option<Layout> {
-    let schema = &result.schema;
-    // Only frames whose pandas form is "data columns + optional datetime/range index".
-    let norm: serde_json::Value = result
-        .version
-        .normalization
-        .as_deref()
+/// Whether the stored normalization describes a frame whose pandas form is data columns over
+/// an optional datetime or range index.
+fn supports_normalization(normalization: Option<&str>) -> bool {
+    let norm: serde_json::Value = normalization
         .and_then(|n| serde_json::from_str(n).ok())
         .unwrap_or(serde_json::Value::Null);
-    let kind = norm["kind"].as_str().unwrap_or("arrow");
-    match kind {
-        "pandas_df" => match norm["index"]["type"].as_str() {
-            Some("datetime") | Some("range") => {}
-            _ => return None,
-        },
-        "arrow" | "polars_df" => {}
-        _ => return None,
+    match norm["kind"].as_str().unwrap_or("arrow") {
+        "pandas_df" => matches!(
+            norm["index"]["type"].as_str(),
+            Some("datetime") | Some("range")
+        ),
+        "arrow" | "polars_df" => true,
+        _ => false,
     }
+}
+
+/// Whether pyarrow's `pandas` schema metadata (if present) describes plain NumPy columns of
+/// `numpy_name` with no extra index columns or MultiIndex column headers.
+fn plain_numpy_metadata(
+    schema: &arrow_schema::Schema,
+    index_column: Option<&str>,
+    names: &[String],
+    numpy_name: &str,
+) -> bool {
+    let Some(raw) = schema.metadata().get("pandas") else {
+        return true;
+    };
+    let Ok(meta) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return false;
+    };
+    let Some(index_columns) = meta["index_columns"].as_array() else {
+        return false;
+    };
+    if index_columns
+        .iter()
+        .filter_map(|e| e.as_str())
+        .any(|name| Some(name) != index_column)
+    {
+        return false;
+    }
+    if meta["column_indexes"]
+        .as_array()
+        .is_some_and(|c| c.len() > 1)
+    {
+        return false;
+    }
+    let Some(cols) = meta["columns"].as_array() else {
+        return false;
+    };
+    let numpy_types: std::collections::HashMap<&str, &str> = cols
+        .iter()
+        .filter_map(|c| Some((c["field_name"].as_str()?, c["numpy_type"].as_str()?)))
+        .collect();
+    names
+        .iter()
+        .all(|name| numpy_types.get(name.as_str()) == Some(&numpy_name))
+}
+
+/// The block layout for `result`, or `None` if the fast path does not apply.
+pub fn layout(result: &ReadResult) -> Option<Layout> {
+    if !supports_normalization(result.version.normalization.as_deref()) {
+        return None;
+    }
+    let schema = &result.schema;
     let index_column = result.version.index_column.as_deref();
     let has_index =
         index_column.is_some_and(|name| schema.fields().first().is_some_and(|f| f.name() == name));
@@ -92,36 +137,9 @@ pub fn layout(result: &ReadResult) -> Option<Layout> {
         .iter()
         .map(|&i| schema.field(i).name().clone())
         .collect();
-
-    // pandas metadata (from pyarrow) must describe exactly these plain NumPy columns.
-    if let Some(raw) = schema.metadata().get("pandas") {
-        let meta: serde_json::Value = serde_json::from_str(raw).ok()?;
-        for entry in meta["index_columns"].as_array()? {
-            if let Some(name) = entry.as_str()
-                && Some(name) != index_column
-            {
-                return None;
-            }
-        }
-        if meta["column_indexes"]
-            .as_array()
-            .is_some_and(|c| c.len() > 1)
-        {
-            return None;
-        }
-        let numpy_types: std::collections::HashMap<&str, &str> = meta["columns"]
-            .as_array()?
-            .iter()
-            .filter_map(|c| Some((c["field_name"].as_str()?, c["numpy_type"].as_str()?)))
-            .collect();
-        if names
-            .iter()
-            .any(|name| numpy_types.get(name.as_str()) != Some(&numpy_name))
-        {
-            return None;
-        }
+    if !plain_numpy_metadata(schema, index_column, &names, numpy_name) {
+        return None;
     }
-
     let no_nulls = |pos: usize| {
         result
             .batches

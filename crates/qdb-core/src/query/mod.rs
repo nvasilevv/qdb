@@ -147,77 +147,80 @@ fn parse_side(c: &serde_json::Map<String, Json>, key: &str) -> Result<bool> {
     }
 }
 
+/// Parse a `resample` clause object.
+fn parse_resample(c: &serde_json::Map<String, Json>) -> Result<Clause> {
+    let rule = opt_i64(c, "rule_ns")?
+        .filter(|r| *r > 0)
+        .ok_or_else(|| invalid("resample needs a positive 'rule_ns'"))?;
+    let origin = match c.get("origin") {
+        None => Origin::Epoch,
+        Some(Json::Object(m)) if m.contains_key("ts") => Origin::At(
+            m["ts"]
+                .as_i64()
+                .ok_or_else(|| invalid("origin 'ts' must be ns"))?,
+        ),
+        Some(v) => match v.as_str() {
+            Some("epoch") => Origin::Epoch,
+            Some("start") => Origin::Start,
+            Some("end") => Origin::End,
+            Some("start_day") => Origin::StartDay,
+            Some("end_day") => Origin::EndDay,
+            _ => return Err(invalid(format!("unknown resample origin {v}"))),
+        },
+    };
+    Ok(Clause::Resample(
+        Resample {
+            rule,
+            offset: opt_i64(c, "offset_ns")?.unwrap_or(0),
+            origin,
+            closed_right: parse_side(c, "closed")?,
+            label_right: parse_side(c, "label")?,
+        },
+        parse_aggs(c)?,
+    ))
+}
+
+/// Parse one clause object from the plan JSON.
+fn parse_clause(item: &Json) -> Result<Clause> {
+    let c = item
+        .as_object()
+        .ok_or_else(|| invalid(format!("expected a clause object, got {item}")))?;
+    let s = |k: &str| {
+        c.get(k)
+            .and_then(Json::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| invalid(format!("clause needs a string '{k}': {item}")))
+    };
+    let e = || {
+        c.get("expr")
+            .ok_or_else(|| invalid(format!("clause needs an 'expr': {item}")))
+            .and_then(expr::parse)
+    };
+    Ok(match s("type")?.as_str() {
+        "filter" => Clause::Filter(e()?),
+        "apply" => Clause::Project(s("name")?, e()?),
+        "date_range" => Clause::DateRange(
+            opt_i64(c, "start")?.unwrap_or(i64::MIN),
+            opt_i64(c, "end")?.unwrap_or(i64::MAX),
+        ),
+        "head" => Clause::Rows(RowRange::Head(opt_i64(c, "n")?.unwrap_or(5))),
+        "tail" => Clause::Rows(RowRange::Tail(opt_i64(c, "n")?.unwrap_or(5))),
+        "row_range" => Clause::Rows(RowRange::Range {
+            start: opt_i64(c, "start")?,
+            end: opt_i64(c, "end")?,
+        }),
+        "groupby" => Clause::GroupBy(s("column")?, parse_aggs(c)?),
+        "resample" => parse_resample(c)?,
+        other => return Err(invalid(format!("unknown clause type '{other}'"))),
+    })
+}
+
 /// Parse and validate a plan (see the module docs for the format).
 fn parse_plan(plan: &Json) -> Result<Vec<Clause>> {
     let Some(Json::Array(items)) = plan.get("clauses") else {
         return Err(invalid("a query plan is {\"clauses\": [...]}"));
     };
-    items
-        .iter()
-        .map(|item| {
-            let c = item
-                .as_object()
-                .ok_or_else(|| invalid(format!("expected a clause object, got {item}")))?;
-            let s = |k: &str| {
-                c.get(k)
-                    .and_then(Json::as_str)
-                    .map(str::to_string)
-                    .ok_or_else(|| invalid(format!("clause needs a string '{k}': {item}")))
-            };
-            let e = || {
-                c.get("expr")
-                    .ok_or_else(|| invalid(format!("clause needs an 'expr': {item}")))
-                    .and_then(expr::parse)
-            };
-            Ok(match s("type")?.as_str() {
-                "filter" => Clause::Filter(e()?),
-                "apply" => Clause::Project(s("name")?, e()?),
-                "date_range" => Clause::DateRange(
-                    opt_i64(c, "start")?.unwrap_or(i64::MIN),
-                    opt_i64(c, "end")?.unwrap_or(i64::MAX),
-                ),
-                "head" => Clause::Rows(RowRange::Head(opt_i64(c, "n")?.unwrap_or(5))),
-                "tail" => Clause::Rows(RowRange::Tail(opt_i64(c, "n")?.unwrap_or(5))),
-                "row_range" => Clause::Rows(RowRange::Range {
-                    start: opt_i64(c, "start")?,
-                    end: opt_i64(c, "end")?,
-                }),
-                "groupby" => Clause::GroupBy(s("column")?, parse_aggs(c)?),
-                "resample" => {
-                    let rule = opt_i64(c, "rule_ns")?
-                        .filter(|r| *r > 0)
-                        .ok_or_else(|| invalid("resample needs a positive 'rule_ns'"))?;
-                    let origin = match c.get("origin") {
-                        None => Origin::Epoch,
-                        Some(Json::Object(m)) if m.contains_key("ts") => Origin::At(
-                            m["ts"]
-                                .as_i64()
-                                .ok_or_else(|| invalid("origin 'ts' must be ns"))?,
-                        ),
-                        Some(v) => match v.as_str() {
-                            Some("epoch") => Origin::Epoch,
-                            Some("start") => Origin::Start,
-                            Some("end") => Origin::End,
-                            Some("start_day") => Origin::StartDay,
-                            Some("end_day") => Origin::EndDay,
-                            _ => return Err(invalid(format!("unknown resample origin {v}"))),
-                        },
-                    };
-                    Clause::Resample(
-                        Resample {
-                            rule,
-                            offset: opt_i64(c, "offset_ns")?.unwrap_or(0),
-                            origin,
-                            closed_right: parse_side(c, "closed")?,
-                            label_right: parse_side(c, "label")?,
-                        },
-                        parse_aggs(c)?,
-                    )
-                }
-                other => return Err(invalid(format!("unknown clause type '{other}'"))),
-            })
-        })
-        .collect()
+    items.iter().map(parse_clause).collect()
 }
 
 /// The inclusive ns range on `index` implied by the conjunction `expr`, if any.
@@ -708,18 +711,18 @@ fn read_columns(
 
 /// The sink for the clauses `after` the streamed row-wise prefix, and the clauses left to run
 /// on its result.
-fn sink_for<'c>(
-    after: &'c [Clause],
+fn sink_for(
+    mut after: Vec<Clause>,
     anchor_on_data: bool,
     index: Option<&str>,
     ctx: &Ctx,
     schema: &SchemaRef,
-) -> Result<(Sink, &'c [Clause])> {
+) -> Result<(Sink, Vec<Clause>)> {
     if let Some(c @ (Clause::GroupBy(..) | Clause::Resample(..))) = after.first()
         && !anchor_on_data
     {
         let (a, new_index) = aggregator(c, index, ctx)?;
-        return Ok((Sink::Agg(a, new_index), &after[1..]));
+        return Ok((Sink::Agg(a, new_index), after.split_off(1)));
     }
     let limit = match after.first() {
         Some(Clause::Rows(RowRange::Head(n))) if *n >= 0 => Some(*n as usize),
@@ -797,6 +800,27 @@ async fn stream(
     ))
 }
 
+/// Output columns of a query without aggregation limited to `columns`: the requested columns
+/// in the caller's order (as `read`), then columns created by `apply`.
+fn output_columns(
+    first_agg: Option<usize>,
+    columns: Option<&[String]>,
+    remaining: &[Clause],
+) -> Option<Vec<String>> {
+    match (first_agg, columns) {
+        (None, Some(c)) => Some(
+            c.iter()
+                .cloned()
+                .chain(remaining.iter().filter_map(|c| match c {
+                    Clause::Project(n, _) => Some(n.clone()),
+                    _ => None,
+                }))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
 impl Library {
     /// Run a query plan (see the module docs) against one version of `symbol`.
     ///
@@ -820,8 +844,18 @@ impl Library {
                 "column '{bad}' does not exist in '{symbol}'"
             )));
         }
-        let (remaining, row_range, date_range) = push_down(&clauses, index.as_deref());
+        // Check anchoring on the pre-pushdown clauses: leading row/date ranges are stripped
+        // from `remaining` below, yet still narrow what reaches the resample.
+        let anchor_on_data = anchors_on_data(&clauses);
+        let (mut remaining, row_range, date_range) = push_down(&clauses, index.as_deref());
         let first_agg = first_aggregation(&remaining);
+        let output = output_columns(first_agg, columns, &remaining);
+        let preserves_schema = !remaining.iter().any(|c| {
+            matches!(
+                c,
+                Clause::Project(..) | Clause::GroupBy(..) | Clause::Resample(..)
+            )
+        });
         let span = match (index_record.segments.first(), index_record.segments.last()) {
             (Some(a), Some(b)) => a.index_start.zip(b.index_end),
             _ => None,
@@ -840,46 +874,30 @@ impl Library {
             row_range,
             allow_views: false,
         };
-        let plan = self.make_plan(symbol, version, index_record, schema, &options)?;
+        let read_plan = self.make_plan(symbol, version, index_record, schema, &options)?;
 
-        // Stream: row-wise prefix per slice, then collect or aggregate.
         let n_prefix = remaining.iter().take_while(|c| c.rowwise()).count();
-        let prefix: Arc<Vec<Clause>> = Arc::new(remaining[..n_prefix].to_vec());
+        let after = remaining.split_off(n_prefix);
+        let prefix = Arc::new(remaining);
         let (sink, tail) = sink_for(
-            &remaining[n_prefix..],
-            anchors_on_data(&clauses),
+            after,
+            anchor_on_data,
             index.as_deref(),
             &ctx,
-            &plan.schema,
+            &read_plan.schema,
         )?;
         let index_after = match &sink {
             Sink::Agg(_, new_index) => new_index.clone(),
             Sink::Collect { .. } => index.clone(),
-        };
-
-        let (sink, version, window_start) =
-            stream(self.clone(), plan, prefix.clone(), index.clone(), sink).await?;
-
-        let tail = tail.to_vec();
-        // Output of a query without aggregation limited to `columns`: the index, the
-        // requested columns in the caller's order (as `read`), then columns made by apply.
-        let output: Option<Vec<String>> = match (first_agg, columns) {
-            (None, Some(c)) => Some(
-                c.iter()
-                    .cloned()
-                    .chain(remaining.iter().filter_map(|c| match c {
-                        Clause::Project(n, _) => Some(n.clone()),
-                        _ => None,
-                    }))
-                    .collect(),
-            ),
-            _ => None,
         };
         // Collected rows that no filter touched are a contiguous window of the symbol.
         let window = matches!(sink, Sink::Collect { .. })
             && !prefix
                 .iter()
                 .any(|c| matches!(c, Clause::Filter(_) | Clause::DateRange(..)));
+
+        let (sink, version, window_start) =
+            stream(self.clone(), read_plan, prefix, index, sink).await?;
         let (frame, index_out) = blocking(move || {
             let mut input = sink.finish()?;
             if window {
@@ -893,12 +911,6 @@ impl Library {
         })
         .await?;
 
-        let preserves_schema = !remaining.iter().any(|c| {
-            matches!(
-                c,
-                Clause::Project(..) | Clause::GroupBy(..) | Clause::Resample(..)
-            )
-        });
         Ok(QueryResult {
             version,
             schema: frame.schema,

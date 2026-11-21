@@ -27,6 +27,8 @@ from qdb.exceptions import InvalidInput
 _AGGREGATIONS = ("sum", "mean", "min", "max", "count", "first", "last")
 _ORIGINS = ("epoch", "start", "end", "start_day", "end_day")
 _DAY_NS = 86_400_000_000_000
+_I64_MIN = -(2**63)
+_I64_MAX = 2**63 - 1
 _UTC_NAMES = {"UTC", "Etc/UTC", "utc", "Z", "+00:00"}
 # Clauses after which a resample's rows are not the stored rows.
 _NARROWING = ("filter", "head", "tail", "row_range", "date_range", "groupby", "resample")

@@ -378,11 +378,19 @@ fn decode_inner(key: &str, bytes: Bytes, projection: Option<Vec<usize>>) -> Resu
     one_batch(&out_schema, batches)
 }
 
-fn aliases(data: &ArrayData, input: &std::ops::Range<usize>) -> bool {
-    let inside = |ptr: *const u8| input.contains(&(ptr as usize));
+fn aliases_any(data: &ArrayData, ranges: &[std::ops::Range<usize>]) -> bool {
+    let inside = |ptr: *const u8| {
+        let ptr = ptr as usize;
+        let i = ranges.partition_point(|r| r.start <= ptr);
+        i > 0 && ranges[i - 1].contains(&ptr)
+    };
     data.buffers().iter().any(|b| inside(b.as_ptr()))
         || data.nulls().is_some_and(|n| inside(n.buffer().as_ptr()))
-        || data.child_data().iter().any(|c| aliases(c, input))
+        || data.child_data().iter().any(|c| aliases_any(c, ranges))
+}
+
+fn aliases(data: &ArrayData, input: &std::ops::Range<usize>) -> bool {
+    aliases_any(data, std::slice::from_ref(input))
 }
 
 /// Copy the columns of `batch` that view memory in any of `ranges` (sorted by start).
@@ -390,19 +398,6 @@ pub fn copy_aliased_any(
     batch: RecordBatch,
     ranges: &[std::ops::Range<usize>],
 ) -> Result<RecordBatch> {
-    fn inside(ranges: &[std::ops::Range<usize>], ptr: usize) -> bool {
-        let i = ranges.partition_point(|r| r.start <= ptr);
-        i > 0 && ranges[i - 1].contains(&ptr)
-    }
-    fn aliases_any(data: &ArrayData, ranges: &[std::ops::Range<usize>]) -> bool {
-        data.buffers()
-            .iter()
-            .any(|b| inside(ranges, b.as_ptr() as usize))
-            || data
-                .nulls()
-                .is_some_and(|n| inside(ranges, n.buffer().as_ptr() as usize))
-            || data.child_data().iter().any(|c| aliases_any(c, ranges))
-    }
     if ranges.is_empty() {
         return Ok(batch);
     }
@@ -448,24 +443,7 @@ pub fn copy_pays(batches: &[RecordBatch], input: &std::ops::Range<usize>) -> boo
 
 /// Copy the columns of `batch` that still view memory in `input`.
 pub fn copy_aliased(batch: RecordBatch, input: &std::ops::Range<usize>) -> Result<RecordBatch> {
-    let columns = batch
-        .columns()
-        .iter()
-        .map(|column| {
-            let data = column.to_data();
-            if !aliases(&data, input) {
-                return Ok(column.clone());
-            }
-            let mut copy = MutableArrayData::new(vec![&data], false, data.len());
-            copy.try_extend(0, 0, data.len())?;
-            Ok(make_array(copy.freeze()))
-        })
-        .collect::<Result<Vec<ArrayRef>>>()?;
-    Ok(RecordBatch::try_new_with_options(
-        batch.schema(),
-        columns,
-        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
-    )?)
+    copy_aliased_any(batch, std::slice::from_ref(input))
 }
 
 #[cfg(test)]

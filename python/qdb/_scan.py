@@ -18,6 +18,7 @@ from typing import Any
 import pyarrow as pa
 
 from qdb import _qdb
+from qdb.query import _I64_MAX, _I64_MIN
 
 try:
     import polars as pl
@@ -25,8 +26,6 @@ try:
 except ImportError:  # polars is an optional dependency
     pl = None
 
-_I64_MIN = -(2**63)
-_I64_MAX = 2**63 - 1
 _NS_PER_UNIT = {"Nanoseconds": 1, "Microseconds": 1_000, "Milliseconds": 1_000_000}
 # `lit <op> col` is `col <flipped op> lit`.
 _FLIPPED = {"Lt": "Gt", "LtEq": "GtEq", "Gt": "Lt", "GtEq": "LtEq", "Eq": "Eq"}
@@ -78,12 +77,13 @@ def index_bounds(predicate: pl.Expr, index: str) -> tuple[int, int] | None:
         node = nodes.pop()
         if not isinstance(node, dict):
             continue
-        constraints: list[tuple[str, Any]] = []
         if binary := node.get("BinaryExpr"):
             op, left, right = binary.get("op"), binary.get("left"), binary.get("right")
             if op == "And":
                 nodes += [left, right]
-            elif left == column:
+                continue
+            constraints = []
+            if left == column:
                 constraints.append((op, right))
             elif right == column and op in _FLIPPED:
                 constraints.append((_FLIPPED[op], left))

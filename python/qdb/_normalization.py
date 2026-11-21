@@ -231,39 +231,41 @@ def _from_pandas_frame(df: pd.DataFrame, kind: str, extra: dict[str, Any]) -> No
     return Normalized(table, None, norm)
 
 
-def normalize(data: Any, index_column: str | None = None) -> Normalized:
-    """Convert a supported object to an Arrow table plus normalization info."""
+def _normalize_pandas(data: pd.DataFrame | pd.Series, index_column: str | None) -> Normalized:
     if isinstance(data, pd.DataFrame):
         if index_column is not None:
             raise InvalidInput(
                 "index_column is only for Arrow/Polars input; pandas uses the DataFrame index"
             )
         return _from_pandas_frame(data, "pandas_df", {})
+    if index_column is not None:
+        raise InvalidInput("index_column is only for Arrow/Polars input")
+    if data.name is not None and not isinstance(data.name, str):
+        raise InvalidInput("Series name must be a string or None")
+    return _from_pandas_frame(data.to_frame(SERIES_COLUMN), "pandas_series", {"name": data.name})
 
-    if isinstance(data, pd.Series):
-        if index_column is not None:
-            raise InvalidInput("index_column is only for Arrow/Polars input")
-        if data.name is not None and not isinstance(data.name, str):
-            raise InvalidInput("Series name must be a string or None")
-        frame = data.to_frame(SERIES_COLUMN)
-        return _from_pandas_frame(frame, "pandas_series", {"name": data.name})
 
+def _to_arrow_table(data: Any) -> pa.Table | None:
+    if isinstance(data, pa.Table):
+        return data
+    if isinstance(data, pa.RecordBatch):
+        return pa.Table.from_batches([data])
+    if hasattr(data, "__arrow_c_stream__"):
+        return pa.table(data)
+    return None
+
+
+def normalize(data: Any, index_column: str | None = None) -> Normalized:
+    """Convert a supported object to an Arrow table plus normalization info."""
+    if isinstance(data, pd.DataFrame | pd.Series):
+        return _normalize_pandas(data, index_column)
     if pl is not None and isinstance(data, pl.DataFrame):
         return Normalized(data.to_arrow(), index_column, {"kind": "polars_df"})
-
     if pl is not None and isinstance(data, pl.Series):
         table = data.to_frame(data.name or SERIES_COLUMN).to_arrow()
         return Normalized(table, index_column, {"kind": "polars_series", "name": data.name})
-
-    if isinstance(data, pa.Table):
-        return Normalized(data, index_column, {"kind": "arrow"})
-
-    if isinstance(data, pa.RecordBatch):
-        return Normalized(pa.Table.from_batches([data]), index_column, {"kind": "arrow"})
-
-    if hasattr(data, "__arrow_c_stream__"):
-        return Normalized(pa.table(data), index_column, {"kind": "arrow"})
-
+    if (table := _to_arrow_table(data)) is not None:
+        return Normalized(table, index_column, {"kind": "arrow"})
     raise InvalidInput(
         f"cannot store {type(data).__name__}; expected a pandas DataFrame/Series, "
         "a Polars DataFrame/Series or a pyarrow Table"
@@ -299,12 +301,14 @@ def _shared_strings(
     numpy_types = {c.get("field_name"): c.get("numpy_type") for c in pandas_meta.get("columns", [])}
     shared = {}
     for field in table.schema:
-        if (
-            field.name not in index_columns
-            and numpy_types.get(field.name, "object") == "object"
-            and (pa.types.is_large_string(field.type) or pa.types.is_string(field.type))
-            and _is_low_cardinality(column := table.column(field.name))
-        ):
+        if field.name in index_columns:
+            continue
+        if numpy_types.get(field.name, "object") != "object":
+            continue
+        if not (pa.types.is_large_string(field.type) or pa.types.is_string(field.type)):
+            continue
+        column = table.column(field.name)
+        if _is_low_cardinality(column):
             shared[field.name] = column.to_pandas(deduplicate_objects=True).to_numpy()
     return shared
 

@@ -14,16 +14,22 @@ from qdb._normalization import block_to_pandas, denormalize, index_name, normali
 from qdb._scan import scan
 from qdb.exceptions import InvalidInput
 from qdb.options import LibraryOptions, OutputFormat
-from qdb.query import QueryBuilder, _anchor_resamples, _date_clause, _row_clause, _wire
+from qdb.query import (
+    _I64_MAX,
+    _I64_MIN,
+    QueryBuilder,
+    _anchor_resamples,
+    _date_clause,
+    _ns,
+    _row_clause,
+    _wire,
+)
 
 if TYPE_CHECKING:
     import polars as pl
 
 Timestamp = pd.Timestamp | datetime | date | str | int
 AsOf = int | str | Timestamp | None
-
-_I64_MIN = -(2**63)
-_I64_MAX = 2**63 - 1
 
 
 @dataclass(frozen=True)
@@ -67,13 +73,6 @@ class SymbolDescription:
     @property
     def columns(self) -> list[tuple[str, pa.DataType]]:
         return [(f.name, f.type) for f in self.schema]
-
-
-def _ns(value: Timestamp) -> int:
-    ts = pd.Timestamp(value)
-    if ts is pd.NaT:
-        raise InvalidInput("timestamp must not be NaT")
-    return int(ts.as_unit("ns").value)
 
 
 def _date_range(value: tuple[Timestamp | None, Timestamp | None] | None) -> tuple[int, int] | None:

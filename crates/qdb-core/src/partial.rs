@@ -110,6 +110,53 @@ fn message_at(buf: &[u8], pos: usize) -> std::result::Result<(usize, usize), u64
     Ok((prefix, len))
 }
 
+/// Buffer index range of each field in `schema`, and the total buffer count, or `None` if any
+/// field's type cannot be laid out for range reads.
+fn column_buffers(schema: &arrow_schema::Schema) -> Option<(Vec<Range<usize>>, usize)> {
+    let mut columns = Vec::with_capacity(schema.fields().len());
+    let mut n = 0;
+    for field in schema.fields() {
+        let count = buffer_count(field.data_type())?;
+        columns.push(n..n + count);
+        n += count;
+    }
+    Some((columns, n))
+}
+
+/// Validate and decode the buffer descriptors of a record batch message, returning the buffer
+/// `(offset, length)` pairs and the byte offset of the buffer list inside `meta`.
+fn parse_buffers(
+    key: &str,
+    batch: arrow_ipc::RecordBatch<'_>,
+    meta: &[u8],
+    expected: usize,
+    body_len: u64,
+) -> Result<(Vec<(u64, u64)>, usize)> {
+    let corrupt = |e: &dyn std::fmt::Display| QdbError::corrupt(key, e);
+    let list = batch
+        .buffers()
+        .ok_or_else(|| corrupt(&"record batch without buffers"))?;
+    if list.len() != expected {
+        return Err(corrupt(&format!(
+            "record batch lists {} buffers, its schema {expected}",
+            list.len()
+        )));
+    }
+    let mut buffers = Vec::with_capacity(expected);
+    for b in list.iter() {
+        let (offset, length) = (
+            u64::try_from(b.offset()).map_err(|e| corrupt(&e))?,
+            u64::try_from(b.length()).map_err(|e| corrupt(&e))?,
+        );
+        if offset.checked_add(length).is_none_or(|e| e > body_len) {
+            return Err(corrupt(&"buffer outside the record batch body"));
+        }
+        buffers.push((offset, length));
+    }
+    let buffers_at = list.bytes().as_ptr() as usize - meta.as_ptr() as usize;
+    Ok((buffers, buffers_at))
+}
+
 /// Parse the head of a segment from its first bytes.
 pub fn parse_head(key: &str, head: &[u8]) -> Result<Head> {
     let corrupt = |e: &dyn std::fmt::Display| QdbError::corrupt(key, e);
@@ -143,15 +190,9 @@ pub fn parse_head(key: &str, head: &[u8]) -> Result<Head> {
         return Ok(Head::Unsupported);
     };
     let schema = Arc::new(try_fb_to_schema(schema).map_err(|e| corrupt(&e))?);
-    let mut columns = Vec::with_capacity(schema.fields().len());
-    let mut n = 0;
-    for field in schema.fields() {
-        let Some(count) = buffer_count(field.data_type()) else {
-            return Ok(Head::Unsupported);
-        };
-        columns.push(n..n + count);
-        n += count;
-    }
+    let Some((columns, expected_buffers)) = column_buffers(&schema) else {
+        return Ok(Head::Unsupported);
+    };
     pos += prefix + len;
 
     // Record batch message (a dictionary batch here means dictionary columns).
@@ -173,29 +214,9 @@ pub fn parse_head(key: &str, head: &[u8]) -> Result<Head> {
     if batch.variadicBufferCounts().is_some_and(|v| !v.is_empty()) {
         return Ok(Head::Unsupported);
     }
-    let list = batch
-        .buffers()
-        .ok_or_else(|| corrupt(&"record batch without buffers"))?;
-    if list.len() != n {
-        return Err(corrupt(&format!(
-            "record batch lists {} buffers, its schema {n}",
-            list.len()
-        )));
-    }
     let body_len = u64::try_from(message.bodyLength()).map_err(|e| corrupt(&e))?;
-    let mut buffers = Vec::with_capacity(n);
-    for b in list.iter() {
-        let (offset, length) = (
-            u64::try_from(b.offset()).map_err(|e| corrupt(&e))?,
-            u64::try_from(b.length()).map_err(|e| corrupt(&e))?,
-        );
-        if offset.checked_add(length).is_none_or(|e| e > body_len) {
-            return Err(corrupt(&"buffer outside the record batch body"));
-        }
-        buffers.push((offset, length));
-    }
     let meta = &head[pos..end];
-    let buffers_at = list.bytes().as_ptr() as usize - meta.as_ptr() as usize;
+    let (buffers, buffers_at) = parse_buffers(key, batch, meta, expected_buffers, body_len)?;
     Ok(Head::Layout(Layout {
         schema,
         version: message.version(),
