@@ -1,8 +1,9 @@
-# On-disk format (format versions 1–3)
+# On-disk format (format versions 1–4)
 
-All objects live in one flat key space. Metadata objects are JSON; data segments are Arrow
-IPC or Parquet files. Any change older readers cannot interpret must bump `FORMAT_VERSION`
-(`crates/qdb-core/src/model.rs`); readers refuse objects with a newer version.
+All objects live in one flat key space. Metadata objects are JSON; data segments are native
+`QDB4` columnar files, Arrow IPC files, or (legacy v3) Parquet files. Any change older readers
+cannot interpret must bump `FORMAT_VERSION` (`crates/qdb-core/src/model.rs`); readers refuse
+objects with a newer version.
 
 ## Name escaping
 
@@ -19,7 +20,7 @@ be 1–255 bytes with no control characters. `_qdb` is reserved as a library nam
 | `{lib}/symbols/{sym}` | symbol name (UTF-8); its presence lists the symbol | overwritten |
 | `{lib}/versions/{sym}/{version:020}` | `VersionRecord` | created once (atomic create) |
 | `{lib}/index/{sym}/{uuid}` | `IndexRecord` | immutable |
-| `{lib}/data/{sym}/{uuid}` | Arrow IPC or Parquet file (one segment) | immutable |
+| `{lib}/data/{sym}/{uuid}` | `QDB4` columnar, Arrow IPC, or legacy Parquet segment | immutable |
 | `{lib}/snapshots/{snap}` | `SnapshotRecord` | created once |
 
 `{lib}`, `{sym}` and `{snap}` are escaped names. Version numbers are zero-padded so keys sort
@@ -36,16 +37,17 @@ numerically. The latest version is the highest-numbered version key.
 
 `compression` is `lz4`, `zstd` or `none`. It is a preference, applied per segment:
 
-- An IPC segment uses it as Arrow IPC body compression, unless its compressed size would not
-  be at least 10% smaller than its raw size; then it is stored uncompressed. Each IPC batch
-  records its own codec, so readers handle both.
-- With `lz4` or `zstd`, a segment is stored as Parquet instead (`LZ4_RAW` or `ZSTD` pages;
-  writers use zstd level 3, as for IPC) when that is at least 10% smaller than the IPC file
-  (with `lz4`, segments whose Parquet size is already ≤65% of the LZ4-sampled IPC estimate skip
-  the throwaway IPC encode). Parquet is tried when a column has at most a quarter as many
-  distinct values as non-null values, or a quarter or more nulls: its dictionary, run-length and
-  bit-packed encodings store such columns far below what byte-level compression of Arrow buffers
-  reaches. With `none`, segments are always IPC.
+- With `none`, segments are always uncompressed Arrow IPC (`format_version: 1`).
+- With `lz4` or `zstd`, writers encode the segment in QDB's native `QDB4` columnar format first
+  (skipping it if any column exceeds the 512 MiB per-column decoded limit or `u32` length bounds).
+  `QDB4` is kept when it is at least 5% smaller than the narrowed uncompressed IPC size and beats
+  compressed Arrow IPC (checked via a fast LZ4 sample estimate, falling back to full compressed IPC
+  encoding when the sample predicts IPC may be smaller, such as forward-filled floats or mostly
+  nested columns). Otherwise the writer stores compressed IPC (if ≥10% smaller than raw) or
+  uncompressed zero-copy IPC.
+- Note: even in `lz4` libraries, `QDB4` uses Zstd level 1 for small sparse/null bitmaps and
+  `Alprd32` top-8-bit streams where entropy coding substantially outperforms LZ4.
+- Readers continue to decode v1–v3 Arrow IPC and Parquet segments transparently.
 
 ### VersionRecord
 
@@ -86,10 +88,12 @@ numerically. The latest version is the highest-numbered version key.
   reject it rather than misread it; all other objects keep `format_version: 1`. Several
   entries (and versions) may reference the same file; garbage collection keeps a file while
   any retained version or snapshot references it.
-- `encoding` (format version 3 only, optional): `"parquet"` for a Parquet segment file.
-  Absent means Arrow IPC. An index object with any Parquet segment has `format_version: 3`
-  (it may also contain windows); older readers reject it. Readers identify the container by
-  the file's magic bytes (`PAR1` / `ARROW1`).
+- `encoding` (format versions 3–4, optional): `"columnar"` for a native `QDB4` columnar segment
+  file (format version 4), or `"parquet"` for a legacy Parquet segment file (format version 3).
+  Absent means Arrow IPC. An index object with any `"columnar"` segment has `format_version: 4`;
+  one with `"parquet"` (and no `"columnar"`) has `format_version: 3`; both may also contain
+  windows. Older readers reject them. Readers identify the container by the file's magic bytes
+  (`QDB4` / `PAR1` / `ARROW1`).
 - `size` (optional, any format version): the size of the segment file in bytes. Readers use
   it to budget memory for fetches and to decide whether to fetch only the byte ranges of the
   columns a read needs. Writers record it on every new segment; windows carry the size of the
@@ -105,15 +109,91 @@ unit when that is exact, and rejected otherwise.
 
 ### Segment
 
-The index column (if any) followed by the group's columns, in schema order, as either:
+The index column (if any) followed by the group's columns, in schema order, as one of:
 
+- a **`QDB4` columnar file** (`crates/qdb-core/src/columnar/`):
+  All multi-byte integers are little-endian. Decoders enforce a 512 MiB per-column decoded-size
+  cap (writers fall back to Arrow IPC for any column above that cap).
+  - **Header**:
+    - `[0..4]` magic `b"QDB4"`
+    - `[4..8]` `num_rows: u32`
+    - `[8..12]` `num_cols: u32`
+    - `[12..16]` `schema_len: u32`
+    - `[16..16+schema_len]` bare Arrow IPC stream schema (no schema-level metadata)
+    - **Column directory**: `num_cols × 16` bytes at the front of the file so projection and
+      object-store byte-range reads locate any column in O(1). Each 16-byte entry is:
+      `offset: u64`, `length: u32`, `codec: u8`, `flags: u8`, `reserved: u16` (0).
+    - **Flags**: bit 0 = `FLAG_HAS_NULLS` (`0x01`), bit 1 = `FLAG_DICT_STRINGS` (`0x02`, marks a
+      `CODEC_DICT` UTF-8 column whose dictionary fits in `i32` offsets and may decode directly as
+      `Dictionary(Int32, Utf8)`).
+    - **Buffer compression tags** (`comp_tag: u8`): `0` = raw, `1` = LZ4 block (`lz4_flex`),
+      `2` = Zstd bulk frame.
+    - **Varint**: unsigned LEB128 (`u32`, 7 bits per byte, MSB continuation bit).
+  - **Null section** (present at the start of the column payload iff `codec != CODEC_RAW` and
+    `FLAG_HAS_NULLS` is set):
+    - `null_count: u32`. If `null_count == num_rows`, no bitmap or value body follows (the entire
+      column is null, including `DataType::Null`).
+    - Otherwise followed by `bm_tag: u8` (`0` = raw or `2` = Zstd), `stored_len: u32`, and
+      `stored_len` bytes decompressing to `ceil(num_rows / 8)` LSB-first Arrow validity bits
+      (`1` = valid). The subsequent codec body encodes only the `num_rows - null_count` valid
+      values densely.
+  - **Per-column codecs** (`codec: u8`):
+    - `0` (`CODEC_RAW`): `[comp_tag: u8][raw_len: u32][stored]` wrapping a single-column Arrow IPC
+      stream (used for nested/exotic types such as `List`, `Struct`, `Decimal`, `FixedSizeBinary`,
+      `Boolean`, `Dictionary`, `Interval`).
+    - `1` (`CODEC_PLAIN_FIXED`): `[comp_tag: u8][stored]` holding densely packed fixed-width values.
+    - `2` (`CODEC_CONSTANT`): single fixed-width value (`1`/`2`/`4`/`8` bytes), or `[len: u32][bytes]`
+      for strings/binary.
+    - `3` (`CODEC_LINEAR_I64`): `[start: i64][step: i64]` (`val[i] = start.wrapping_add(i * step)`),
+      supporting O(1) date-window arithmetic on monotonic nanosecond timestamps.
+    - `4` (`CODEC_BITPACK_INT`): `[mode: u8]` followed by:
+      - `mode = 0` (`MODE_FOR_SCALED`): `[min_v: i64][scale: u64][width: u8][packed]` (LSB-first
+        `width`-bit unsigned `(v - min_v) / scale`).
+      - `mode = 2` (`MODE_FOR_SCALED_COMPRESSED`): `[min_v: i64][scale: u64][width: u8][comp_tag: u8][stored]`
+        (LZ4/Zstd-compressed packed buffer for periodic/run-heavy integers).
+      - `mode = 1` (`MODE_DELTA_BLOCK`): `[num_blocks: u32][offsets: u32 * num_blocks][blocks]`,
+        with 1,024 rows per block; each block is `[first: i64]` and (if `m > 1`)
+        `[min_d: i64][width: u8][packed deltas]`.
+    - `5` (`CODEC_ALP64`): lossless decimal `f64`: `[exp: u8 (0..=15)][exc_count: u32]`
+      `[exc_indices: u32 * exc_count (strictly increasing)][exc_bits: u64 * exc_count]`
+      `[ints_codec: u8][ints_len: u32][ints_payload]`, where `ints_payload` is encoded by the `i64`
+      encoder (`Constant` / `LinearI64` / `BitPackInt` / `Dict` / `PlainFixed`) and values restore
+      as `(q as f64) / 10^exp` patched by exact exception bits (`-0.0`, `NaN`, `±Inf`, etc.).
+    - `6` (`CODEC_ALPRD64`): Adaptive Lossless Floating-Point for IEEE-754 `f64`:
+      `[dict_len: u8 (1..=254)][dict: u16 * dict_len (top 12 bits)][right_52]`
+      `[huff_syms: u8][huff_pairs: (sym: u8, len: u8) * huff_syms]`
+      `[chunk_rows: u32 (16384)][num_chunks: u32][chunk_meta: (tag: u8, len: u32) * num_chunks]`
+      `[chunk_data][exc_count: u32][exc_indices: u32 * exc_count][exc_lefts: u16 * exc_count]`.
+      `right_52` packs pairs of 52-bit mantissas into 13 bytes plus 2 trailing zero slack bytes
+      (`(n / 2) * 13 + (n % 2) * 7 + 2`). Chunk code tags: `0` = all-zero, `1` = 4-bit packed,
+      `2` = raw `u8`, `3` = Zstd `u8`, `4` = 4-way interleaved LSB-first canonical Huffman
+      (`MAX_HUFF_BITS = 10`, `[len0: u16][len1: u16][len2: u16][s0][s1][s2][s3]`). Escape code
+      `255` is patched from `exc_indices` / `exc_lefts`.
+    - `7` (`CODEC_ALPRD32`): IEEE-754 `f32`: `[tag: u8 (3 = Zstd)][top_len: u32][top_8_zstd]`
+      `[right_24: 3 * n + 1 bytes]` (top 8 sign+exponent bits Zstd-compressed, 24-bit mantissas
+      packed 3 bytes/value with 1 trailing zero slack byte).
+    - `8` (`CODEC_SPARSE_SENTINEL`): dominant-value `f64` (e.g. `NaN` or `0.0`):
+      `[sentinel: u64][bm_tag: u8][bm_len: u32][bm_stored (1 = non-sentinel)][non_sent_count: u32]`
+      `[inner_codec: u8 (!= 8)][inner_payload]`.
+    - `9` (`CODEC_DICT`): dictionary coding for strings, binary, and 8-byte primitives (`Int64`,
+      `UInt64`, `Float64`, etc.).
+      - Strings/binary: `[dict_len: u32][dict_comp: u8][dict_raw_len: u32][dict_stored_len: u32]`
+        `[dict_stored ([u32; dict_len+1] offsets + bytes)][bit_width: u8][codes_comp: u8]`
+        `[codes_stored_len: u32][codes_stored]`.
+      - 8-byte primitives: `[dict_len: u32][dict_vals: u64 * dict_len][bit_width: u8]`
+        `[codes_comp: u8][codes_stored_len: u32][codes_stored]`.
+    - `10` (`CODEC_PREFIX_DELTA_BYTES`): 4,096-row blocks:
+      `[num_blocks: u32][offsets: u32 * num_blocks][blocks]`, each block
+      `[comp_tag: u8][raw_len: u32][stored_len: u32][stored]` decompressing to
+      `[p_len_bytes: u32][s_len_bytes: u32][varint prefix lens][varint suffix lens][suffix bytes]`.
+    - `11` (`CODEC_PLAIN_BYTES`): 8,192-row blocks:
+      `[num_blocks: u32][offsets: u32 * num_blocks][blocks]`, each block
+      `[comp_tag: u8][raw_len: u32][stored_len: u32][stored]` decompressing to
+      `[lens_bytes: u32][varint lens][raw bytes]`.
 - an Arrow IPC **file** holding one record batch. Its schema carries no schema-level
   metadata; or
-- a Parquet file with one row group and the Arrow schema embedded (`ARROW:schema`
-  key-value metadata), so types restore exactly. Dictionary encoding is enabled only for
-  columns where it pays (see `compression`); no statistics are written. Columns of types
-  Parquet cannot store or restore exactly (e.g. `interval[month_day_nano]`) keep their
-  segment in IPC.
+- a legacy v3 Parquet file with one row group and the Arrow schema embedded (`ARROW:schema`
+  key-value metadata), so types restore exactly.
 
 ### SnapshotRecord
 

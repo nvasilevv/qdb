@@ -20,7 +20,7 @@ use arrow_schema::{DataType, Schema, TimeUnit};
 use pyo3::buffer::PyUntypedBuffer;
 use pyo3::ffi;
 use pyo3::prelude::*;
-use qdb_core::ReadResult;
+use qdb_core::{DirectRead, ReadResult};
 use serde::Deserialize;
 
 use crate::InvalidInput;
@@ -250,6 +250,176 @@ fn is_supported_object_string_array(dt: &DataType) -> bool {
             dt,
             DataType::Dictionary(k, v) if **k == DataType::Int32 && **v == DataType::Utf8
         )
+}
+
+/// Cheap pre-fetch check for whether `(version, schema)` can use [`layout_direct`] on pandas reads.
+pub fn supports_direct_pandas_schema(
+    version: &qdb_core::VersionRecord,
+    schema: &arrow_schema::SchemaRef,
+) -> bool {
+    layout_direct_from(version, schema).is_some()
+}
+
+/// Cheap pre-fetch check for whether `schema` can use [`layout_arrow_pool_direct`].
+pub fn supports_direct_arrow_schema(schema: &arrow_schema::SchemaRef) -> bool {
+    !schema.fields().is_empty() && !schema.fields().iter().any(|f| has_extension_metadata(f))
+}
+
+/// Uniform numeric 2-D pandas block layout for a [`DirectRead`] (already validated non-null
+/// fixed-width matching schema).
+pub fn layout_direct(direct: &DirectRead) -> Option<Layout> {
+    layout_direct_from(direct.version(), direct.schema())
+}
+
+fn layout_direct_from(
+    version: &qdb_core::VersionRecord,
+    schema: &arrow_schema::SchemaRef,
+) -> Option<Layout> {
+    if !supports_normalization(version.normalization.as_deref()) {
+        return None;
+    }
+    let ncols = schema.fields().len();
+    if schema.fields().iter().any(|f| has_extension_metadata(f)) {
+        return None;
+    }
+    let index_column = version.index_column.as_deref();
+    let has_index =
+        index_column.is_some_and(|name| schema.fields().first().is_some_and(|f| f.name() == name));
+    if index_column.is_some() && !has_index {
+        return None;
+    }
+    let data: Vec<usize> = (usize::from(has_index)..ncols).collect();
+    let first = schema.field(*data.first()?);
+    let (code, numpy_name, item) = numpy_type(first.data_type())?;
+    if data
+        .iter()
+        .any(|&i| schema.field(i).data_type() != first.data_type())
+    {
+        return None;
+    }
+    let index = if has_index {
+        match schema.field(0).data_type() {
+            DataType::Timestamp(unit, tz) => {
+                Some((unit_code(unit), tz.as_deref().map(String::from)))
+            }
+            _ => return None,
+        }
+    } else {
+        None
+    };
+    let field_names: Vec<&str> = data
+        .iter()
+        .map(|&i| schema.field(i).name().as_str())
+        .collect();
+    let expected = vec![numpy_name; field_names.len()];
+    let resolved = resolve_pandas_metadata(schema, index_column, &field_names, &expected)?;
+    Some(Layout {
+        code,
+        item,
+        data,
+        labels: resolved.labels,
+        column_index_name: resolved.column_index_name,
+        index_label: resolved.index_label,
+        index,
+    })
+}
+
+/// Decode a [`DirectRead`] straight into one column-major pyarrow pool block and optional index
+/// buffer (zero intermediate column allocations, zero extra memcpy).
+pub fn fill_direct<'py>(
+    py: Python<'py>,
+    direct: DirectRead,
+    layout: &Layout,
+) -> PyResult<(Bound<'py, PyAny>, Option<Bound<'py, PyAny>>, usize)> {
+    let rows = direct.total_rows();
+    let column_bytes = rows
+        .checked_mul(layout.item)
+        .ok_or_else(|| InvalidInput::new_err("result buffer too large"))?;
+    let total_block_bytes = column_bytes
+        .checked_mul(layout.data.len())
+        .ok_or_else(|| InvalidInput::new_err("result buffer too large"))?;
+    let (block, block_ptr) = pool_buffer(py, total_block_bytes)?;
+    let index = if layout.index.is_some() {
+        let index_bytes = rows
+            .checked_mul(8)
+            .ok_or_else(|| InvalidInput::new_err("result buffer too large"))?;
+        Some(pool_buffer(py, index_bytes)?)
+    } else {
+        None
+    };
+    let index_ptr = index.as_ref().map(|(_, p)| *p);
+    let mut dests = vec![(0usize, 0usize); direct.widths().len()];
+    if let Some(ptr) = index_ptr {
+        dests[0] = (ptr, rows * 8);
+    }
+    for (j, &pos) in layout.data.iter().enumerate() {
+        dests[pos] = (block_ptr + j * column_bytes, column_bytes);
+    }
+    let res = py.detach(|| {
+        let ptrs: Vec<(*mut u8, usize)> =
+            dests.into_iter().map(|(p, l)| (p as *mut u8, l)).collect();
+        // SAFETY: `ptrs` points to freshly allocated disjoint pyarrow pool buffers sized for `rows`.
+        let r = unsafe { direct.decode_into(&ptrs) };
+        drop(direct);
+        r
+    });
+    res.map_err(crate::to_py)?;
+    Ok((block, index.map(|(b, _)| b), rows))
+}
+
+/// Pool-backed Arrow table layout for a [`DirectRead`].
+pub fn layout_arrow_pool_direct(direct: &DirectRead) -> Option<ArrowPoolLayout> {
+    let rows = direct.total_rows();
+    if rows == 0 {
+        return None;
+    }
+    let schema = direct.schema();
+    let ncols = schema.fields().len();
+    if ncols == 0 || schema.fields().iter().any(|f| has_extension_metadata(f)) {
+        return None;
+    }
+    let mut spans = Vec::with_capacity(ncols);
+    let mut offset = 0usize;
+    for &width in direct.widths() {
+        offset = offset.checked_add(63)? & !63;
+        let len = rows.checked_mul(width)?;
+        spans.push((offset, len, width));
+        offset = offset.checked_add(len)?;
+    }
+    Some(ArrowPoolLayout {
+        spans,
+        total_bytes: offset,
+        rows,
+    })
+}
+
+/// Decode a [`DirectRead`] straight into one combined pyarrow memory-pool buffer.
+pub fn fill_arrow_pool_direct<'py>(
+    py: Python<'py>,
+    direct: DirectRead,
+    layout: &ArrowPoolLayout,
+) -> PyResult<ArrowPoolFill<'py>> {
+    let (buffer, base_ptr) = pool_buffer(py, layout.total_bytes)?;
+    let dests: Vec<(usize, usize)> = layout
+        .spans
+        .iter()
+        .map(|&(off, len, _)| (base_ptr + off, len))
+        .collect();
+    let res = py.detach(|| {
+        let ptrs: Vec<(*mut u8, usize)> =
+            dests.into_iter().map(|(p, l)| (p as *mut u8, l)).collect();
+        // SAFETY: `ptrs` points to disjoint 64-byte-aligned column spans inside `buffer`.
+        let r = unsafe { direct.decode_into(&ptrs) };
+        drop(direct);
+        r
+    });
+    res.map_err(crate::to_py)?;
+    let col_spans = layout
+        .spans
+        .iter()
+        .map(|&(off, len, _)| (off, len))
+        .collect();
+    Ok((buffer, col_spans))
 }
 
 /// The uniform numeric 2-D block layout for `result`, or `None` if it does not apply.

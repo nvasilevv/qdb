@@ -72,8 +72,8 @@ impl Storage for Fresh {
     }
 }
 
-/// Values that do not compress, so segments are stored as uncompressed IPC, whose decoded
-/// columns view the fetched bytes.
+/// Truly incompressible float bit patterns (uniform random exponents and mantissas, never NaN),
+/// so segments stay uncompressed IPC whose decoded columns view the fetched bytes.
 fn noise(seed: u64, n: usize) -> Vec<f64> {
     let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     (0..n)
@@ -81,7 +81,8 @@ fn noise(seed: u64, n: usize) -> Vec<f64> {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;
-            (x >> 11) as f64
+            // Clear the top exponent bit so values stay finite across 1024 distinct exponents.
+            f64::from_bits(x & !(1u64 << 62))
         })
         .collect()
 }

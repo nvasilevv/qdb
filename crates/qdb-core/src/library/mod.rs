@@ -17,7 +17,7 @@ use crate::model::{
     from_json,
 };
 
-pub use read::Scan;
+pub use read::{DirectRead, Scan};
 pub(crate) use read::{MaskEval, ReadPlan, SliceFilter};
 
 /// Which version of a symbol to read.

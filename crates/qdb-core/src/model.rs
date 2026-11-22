@@ -5,13 +5,15 @@ use serde::{Deserialize, Serialize};
 use crate::error::{QdbError, Result};
 
 /// Newest format this build reads. Bumped on any change older readers cannot interpret.
-pub const FORMAT_VERSION: u32 = 3;
+pub const FORMAT_VERSION: u32 = 4;
 /// Format written for objects that use no newer-version features, so older readers keep working.
 pub(crate) const BASE_FORMAT_VERSION: u32 = 1;
 /// Index objects with windowed segment references (`SegmentEntry::offset`).
 pub(crate) const WINDOWED_INDEX_FORMAT_VERSION: u32 = 2;
 /// Index objects referencing Parquet segments (`SegmentEntry::encoding`).
 pub(crate) const PARQUET_INDEX_FORMAT_VERSION: u32 = 3;
+/// Index objects referencing native columnar (`QDB4`) segments (`SegmentEntry::encoding`).
+pub(crate) const COLUMNAR_INDEX_FORMAT_VERSION: u32 = 4;
 
 pub const DEFAULT_ROWS_PER_SEGMENT: usize = 100_000;
 pub const DEFAULT_COLUMNS_PER_SEGMENT: usize = 127;
@@ -111,6 +113,7 @@ pub enum SegmentEncoding {
     #[default]
     Ipc,
     Parquet,
+    Columnar,
 }
 
 impl SegmentEncoding {

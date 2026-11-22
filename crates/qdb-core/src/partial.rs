@@ -12,14 +12,16 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
+use arrow_array::{RecordBatch, RecordBatchOptions};
 use arrow_buffer::{Buffer, MutableBuffer};
 use arrow_ipc::convert::try_fb_to_schema;
 use arrow_ipc::reader::FileDecoder;
 use arrow_ipc::{Block, MessageHeader, MetadataVersion, root_as_message};
-use arrow_schema::{DataType, Field, SchemaRef};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use bytes::Bytes;
 
+use crate::codec::DecodeHints;
+use crate::columnar;
 use crate::error::{QdbError, Result};
 
 /// Bytes fetched from the start of a segment to read its head: room for the schema and batch
@@ -73,9 +75,16 @@ pub enum Head {
     Unsupported,
 }
 
+/// Where the buffers or payloads of a segment's columns are, from its head.
+#[derive(Debug)]
+pub enum Layout {
+    Ipc(IpcLayout),
+    Columnar(columnar::Header),
+}
+
 /// Where the buffers of an IPC segment's columns are, from its head.
 #[derive(Debug)]
-pub struct Layout {
+pub struct IpcLayout {
     schema: SchemaRef,
     version: MetadataVersion,
     /// The record batch message as stored: continuation marker, length, flatbuffer.
@@ -160,6 +169,15 @@ fn parse_buffers(
 /// Parse the head of a segment from its first bytes.
 pub fn parse_head(key: &str, head: &[u8]) -> Result<Head> {
     let corrupt = |e: &dyn std::fmt::Display| QdbError::corrupt(key, e);
+    if head.starts_with(columnar::MAGIC) {
+        return Ok(match columnar::parse_head(key, head)? {
+            columnar::HeadParse::Header(h) => Head::Layout(Layout::Columnar(h)),
+            columnar::HeadParse::NeedMore(n) => Head::NeedMore(n),
+        });
+    }
+    if columnar::MAGIC.starts_with(head) {
+        return Ok(Head::NeedMore(HEAD_BYTES));
+    }
     const MAGIC: &[u8] = b"ARROW1";
     if !head.starts_with(MAGIC) {
         return Ok(if MAGIC.starts_with(head) {
@@ -217,7 +235,7 @@ pub fn parse_head(key: &str, head: &[u8]) -> Result<Head> {
     let body_len = u64::try_from(message.bodyLength()).map_err(|e| corrupt(&e))?;
     let meta = &head[pos..end];
     let (buffers, buffers_at) = parse_buffers(key, batch, meta, expected_buffers, body_len)?;
-    Ok(Head::Layout(Layout {
+    Ok(Head::Layout(Layout::Ipc(IpcLayout {
         schema,
         version: message.version(),
         meta: meta.to_vec(),
@@ -225,10 +243,125 @@ pub fn parse_head(key: &str, head: &[u8]) -> Result<Head> {
         buffers,
         columns,
         body_start: end as u64,
-    }))
+    })))
 }
 
 impl Layout {
+    /// File byte ranges holding columns `cols` (positions in the segment), in order; columns
+    /// with no bytes have none.
+    pub fn spans(&self, key: &str, cols: &[usize]) -> Result<Vec<Range<u64>>> {
+        match self {
+            Layout::Ipc(ipc) => ipc.spans(key, cols),
+            Layout::Columnar(h) => {
+                if let Some(&bad) = cols.iter().find(|&&c| c >= h.columns.len()) {
+                    return Err(QdbError::corrupt(
+                        key,
+                        format!("column {bad} outside the segment"),
+                    ));
+                }
+                let mut out = Vec::with_capacity(cols.len());
+                for &c in cols {
+                    let e = h.columns[c];
+                    let end = e
+                        .offset
+                        .checked_add(u64::from(e.length))
+                        .ok_or_else(|| QdbError::corrupt(key, "column span overflow"))?;
+                    if e.length > 0 {
+                        out.push(e.offset..end);
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    /// Decode columns `cols` from `pieces`, the bytes of [`Layout::spans`] for the same columns.
+    #[cfg(test)]
+    pub fn decode(
+        self,
+        key: &str,
+        cols: &[usize],
+        pieces: Vec<Bytes>,
+    ) -> Result<(RecordBatch, Range<usize>)> {
+        self.decode_with(key, cols, pieces, &DecodeHints::default(), None)
+    }
+
+    /// Like [`Layout::decode`], passing decode hints and an optional row window (used by `QDB4`
+    /// columnar segments).
+    pub fn decode_with(
+        self,
+        key: &str,
+        cols: &[usize],
+        pieces: Vec<Bytes>,
+        hints: &DecodeHints<'_>,
+        window: Option<(usize, usize)>,
+    ) -> Result<(RecordBatch, Range<usize>)> {
+        match self {
+            Layout::Ipc(ipc) => ipc.decode(key, cols, pieces),
+            Layout::Columnar(h) => {
+                if let Some(&bad) = cols.iter().find(|&&c| c >= h.columns.len()) {
+                    return Err(QdbError::corrupt(
+                        key,
+                        format!("column {bad} outside the segment"),
+                    ));
+                }
+                let out_rows = match window {
+                    None => h.num_rows,
+                    Some((first, rows)) => {
+                        if first.checked_add(rows).is_none_or(|e| e > h.num_rows) {
+                            return Err(QdbError::corrupt(key, "row window outside the segment"));
+                        }
+                        rows
+                    }
+                };
+                let mut piece_iter = pieces.into_iter();
+                let mut fields = Vec::with_capacity(cols.len());
+                let mut arrays = Vec::with_capacity(cols.len());
+                for (pos, &c) in cols.iter().enumerate() {
+                    let entry = h.columns[c];
+                    let payload = if entry.length > 0 {
+                        let p = piece_iter.next().ok_or_else(|| {
+                            QdbError::corrupt(key, "fetched ranges do not match the columns")
+                        })?;
+                        if p.len() != entry.length as usize {
+                            return Err(QdbError::corrupt(
+                                key,
+                                "fetched range has the wrong length",
+                            ));
+                        }
+                        p
+                    } else {
+                        Bytes::new()
+                    };
+                    let field = h.schema.field(c);
+                    let target = hints.target_types.and_then(|t| t.get(pos));
+                    let want_dict = hints.dict_positions.contains(&pos);
+                    let arr = columnar::decode_column_payload(
+                        key, entry, field, &payload, h.num_rows, target, want_dict, window, None,
+                    )?;
+                    fields.push(Arc::new(
+                        field.clone().with_data_type(arr.data_type().clone()),
+                    ));
+                    arrays.push(arr);
+                }
+                if piece_iter.next().is_some() {
+                    return Err(QdbError::corrupt(
+                        key,
+                        "fetched ranges do not match the columns",
+                    ));
+                }
+                let batch = RecordBatch::try_new_with_options(
+                    Arc::new(Schema::new(fields)),
+                    arrays,
+                    &RecordBatchOptions::new().with_row_count(Some(out_rows)),
+                )?;
+                Ok((batch, 0..0))
+            }
+        }
+    }
+}
+
+impl IpcLayout {
     /// The file byte span of column `c`, or `None` if its buffers are all empty.
     fn span(&self, c: usize) -> Option<Range<u64>> {
         let used = self.buffers[self.columns[c].clone()]
@@ -521,12 +654,78 @@ mod tests {
     #[test]
     fn rejects_buffers_outside_the_body_and_columns_outside_the_segment() {
         let bytes = codec::encode_batch(&varied(100), Compression::None).unwrap();
-        let l = layout(&bytes);
-        assert!(l.spans("k", &[99]).is_err());
-        let meta_start = l.body_start as usize - l.meta.len();
+        let Layout::Ipc(ipc) = layout(&bytes) else {
+            panic!("expected IPC layout");
+        };
+        assert!(ipc.spans("k", &[99]).is_err());
+        let meta_start = ipc.body_start as usize - ipc.meta.len();
         let mut bad = bytes.to_vec();
-        let at = meta_start + l.buffers_at + 8;
+        let at = meta_start + ipc.buffers_at + 8;
         bad[at..at + 8].copy_from_slice(&(1u64 << 40).to_le_bytes());
         assert!(parse_head("k", &bad).is_err());
+    }
+
+    #[test]
+    fn columnar_range_reads_decode_any_subset_and_window() {
+        let batch = varied(1000);
+        for compression in [Compression::Lz4, Compression::Zstd] {
+            let bytes = columnar::encode_segment(&batch, compression)
+                .unwrap()
+                .unwrap();
+
+            // Incremental NeedMore growth until the header is complete.
+            let mut given = 2;
+            loop {
+                match parse_head("k", &bytes[..given]).unwrap() {
+                    Head::NeedMore(n) => {
+                        assert!(n as usize > given && given < bytes.len());
+                        given = (n as usize).min(bytes.len());
+                    }
+                    Head::Layout(Layout::Columnar(_)) => break,
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+
+            let n = batch.num_columns();
+            let subsets: Vec<Vec<usize>> = (0..n)
+                .map(|c| vec![c])
+                .chain([vec![0, 3], vec![1, 7, 8], vec![2, n - 1], (0..n).collect()])
+                .collect();
+            for cols in subsets {
+                let l = layout(&bytes);
+                let spans = l.spans("k", &cols).unwrap();
+                let pieces = fetch(&bytes, &spans);
+                let (got, _) = l
+                    .decode_with(
+                        "k",
+                        &cols,
+                        pieces,
+                        &DecodeHints::default(),
+                        Some((100, 250)),
+                    )
+                    .unwrap();
+                let expected = batch.project(&cols).unwrap().slice(100, 250);
+                assert_eq!(got, expected, "{compression:?} {cols:?}");
+            }
+
+            // Reading a single column fetches strictly less than the full segment.
+            let l = layout(&bytes);
+            let single_bytes: u64 = l
+                .spans("k", &[2])
+                .unwrap()
+                .iter()
+                .map(|r| r.end - r.start)
+                .sum();
+            assert!(single_bytes < bytes.len() as u64 / 2);
+
+            // Out-of-bounds column and window are rejected as Corrupt.
+            assert!(l.spans("k", &[99]).is_err());
+            let spans = l.spans("k", &[0]).unwrap();
+            let pieces = fetch(&bytes, &spans);
+            assert!(
+                l.decode_with("k", &[0], pieces, &DecodeHints::default(), Some((900, 200)))
+                    .is_err()
+            );
+        }
     }
 }

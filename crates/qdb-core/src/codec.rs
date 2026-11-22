@@ -16,14 +16,19 @@ use arrow_ipc::root_as_footer;
 use arrow_ipc::writer::{FileWriter, IpcWriteOptions, StreamWriter};
 use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
 use bytes::Bytes;
+#[cfg(test)]
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelection,
     RowSelector,
 };
-use parquet::basic::{Compression as ParquetCompression, Encoding, ZstdLevel};
+use parquet::basic::Encoding;
+#[cfg(test)]
+use parquet::basic::{Compression as ParquetCompression, ZstdLevel};
+#[cfg(test)]
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
+#[cfg(test)]
 use parquet::schema::types::ColumnPath;
 
 use crate::error::{QdbError, Result};
@@ -47,14 +52,12 @@ pub fn decode_schema(key: &str, bytes: &[u8]) -> Result<SchemaRef> {
 /// uncompressed: decoding them is then free, at a small cost in space.
 const MIN_COMPRESSION_SAVING: f64 = 0.10;
 
-/// zstd level for Parquet segments: the level Arrow IPC compresses with. The Parquet writer's
-/// default (1) compresses some columns far worse, e.g. a nanosecond time index to almost twice
-/// its level-3 size, which kept segments with such an index out of Parquet.
-const PARQUET_ZSTD_LEVEL: i32 = 3;
+/// Minimum saving over uncompressed IPC required to store a segment in `QDB4` columnar format.
+const MIN_COLUMNAR_SAVING: f64 = 0.05;
 
-/// Parquet segments must be at least this much smaller than the IPC encoding to be kept:
-/// IPC decodes faster and without copies.
-const MIN_PARQUET_SAVING: f64 = 0.10;
+/// zstd level for Parquet segments (used when encoding Parquet in tests / compatibility paths).
+#[cfg(test)]
+const PARQUET_ZSTD_LEVEL: i32 = 3;
 
 /// Encoded segment ready to write to storage: either materialized bytes or an uncompressed IPC
 /// batch that can stream directly into reserved storage space (e.g. LMDB `MDB_RESERVE`).
@@ -146,72 +149,43 @@ pub fn encode_segment_for_write(
         let phys = to_physical_batch(batch)?;
         return raw_ipc(&phys);
     }
-    let mut bitset = vec![0u64; DICT_BITSET_WORDS];
-    let dictionary: Vec<Option<bool>> = batch
-        .columns()
-        .iter()
-        .map(|c| dictionary_pays_with(c, &mut bitset))
-        .collect();
-    // Parquet stores no slot for a null; Arrow keeps the full value buffer.
-    let sparse = batch
-        .columns()
-        .iter()
-        .any(|c| c.null_count() * 4 >= c.len().max(1));
-    let try_parquet = dictionary.contains(&Some(true)) || sparse;
 
-    if !try_parquet {
+    // Try native QDB4 columnar encoding first: per-column codecs (Linear, FOR/Delta bitpacking,
+    // ALP/ALPRD floats, sparse sentinels, dictionaries, prefix-delta strings) beat both IPC and
+    // Parquet on size while preserving fast O(1) projection, windowing, and range reads.
+    // Errors or oversized columns fall back cleanly to Arrow IPC.
+    let raw_est = narrowed_raw_size(batch);
+    let qdb4 = match crate::columnar::encode_segment(batch, compression) {
+        Ok(Some(b)) if (b.len() as f64) <= raw_est as f64 * (1.0 - MIN_COLUMNAR_SAVING) => Some(b),
+        Ok(_) | Err(_) => None,
+    };
+    if let Some(col_bytes) = qdb4 {
+        // When a quick LZ4 sample predicts compressed IPC might beat QDB4 (e.g. forward-filled
+        // floats with short runs or mostly-RAW nested columns), compare against compressed IPC and
+        // keep whichever is smaller.
+        let ipc_est = raw_est as f64 * (1.0 - predicted_saving(batch));
+        if (col_bytes.len() as f64) <= ipc_est * 0.95 {
+            return Ok(EncodedSegment::Bytes(col_bytes, SegmentEncoding::Columnar));
+        }
         let phys = to_physical_batch(batch)?;
-        if predicted_saving(&phys) < MIN_COMPRESSION_SAVING {
-            return raw_ipc(&phys);
+        let ipc = encode_batch(&phys, compression)?;
+        if ipc.len() < col_bytes.len() {
+            return Ok(EncodedSegment::Bytes(ipc, SegmentEncoding::Ipc));
         }
-        let compressed = encode_batch(&phys, compression)?;
-        if (compressed.len() as f64) > raw_size(&phys) as f64 * (1.0 - MIN_COMPRESSION_SAVING) {
-            return raw_ipc(&phys);
-        }
-        return Ok(EncodedSegment::Bytes(compressed, SegmentEncoding::Ipc));
+        return Ok(EncodedSegment::Bytes(col_bytes, SegmentEncoding::Columnar));
     }
 
-    // Parquet candidate: encode Parquet directly from `batch` (avoiding `LargeUtf8 -> Utf8`
-    // buffer copy when Parquet wins, since Parquet stores both as `BYTE_ARRAY`).
-    let parquet = encode_parquet(batch, compression, &dictionary);
-    let pred_saving = predicted_saving(batch);
-    // On LZ4, `predicted_saving` measures the same codec, so when Parquet is far below the
-    // narrowed IPC estimate (0.65x vs the 0.90x threshold) we can accept Parquet without paying
-    // for a throwaway IPC encode. Zstd always compares against exact compressed IPC.
-    if compression == Compression::Lz4
-        && let Some(ref pq) = parquet
-    {
-        let est_ipc = narrowed_raw_size(batch) as f64 * (1.0 - pred_saving);
-        if (pq.len() as f64) <= est_ipc * 0.65 {
-            return Ok(EncodedSegment::Bytes(pq.clone(), SegmentEncoding::Parquet));
-        }
-    }
-
-    // Borderline case (or Parquet unsupported for this schema): compare against actual IPC.
+    // Incompressible or tiny segment: keep IPC (compressed only if it beats the 10% threshold,
+    // otherwise uncompressed zero-copy IPC).
     let phys = to_physical_batch(batch)?;
-    let ipc_candidate = if pred_saving < MIN_COMPRESSION_SAVING {
-        None
-    } else {
-        let compressed = encode_batch(&phys, compression)?;
-        if (compressed.len() as f64) > raw_size(&phys) as f64 * (1.0 - MIN_COMPRESSION_SAVING) {
-            None
-        } else {
-            Some(compressed)
-        }
-    };
-    let ipc_len = match &ipc_candidate {
-        Some(b) => b.len(),
-        None => ipc_uncompressed_size(&phys)?,
-    };
-    if let Some(parquet) = parquet
-        && (parquet.len() as f64) <= ipc_len as f64 * (1.0 - MIN_PARQUET_SAVING)
-    {
-        return Ok(EncodedSegment::Bytes(parquet, SegmentEncoding::Parquet));
+    if predicted_saving(&phys) < MIN_COMPRESSION_SAVING {
+        return raw_ipc(&phys);
     }
-    match ipc_candidate {
-        Some(b) => Ok(EncodedSegment::Bytes(b, SegmentEncoding::Ipc)),
-        None => raw_ipc(&phys),
+    let compressed = encode_batch(&phys, compression)?;
+    if (compressed.len() as f64) > raw_size(&phys) as f64 * (1.0 - MIN_COMPRESSION_SAVING) {
+        return raw_ipc(&phys);
     }
+    Ok(EncodedSegment::Bytes(compressed, SegmentEncoding::Ipc))
 }
 
 #[cfg(test)]
@@ -230,6 +204,7 @@ fn encode_ipc_segment(batch: &RecordBatch, compression: Compression) -> Result<B
 /// Encode a segment as a Parquet file with one row group and the Arrow schema embedded,
 /// without statistics. `dictionary[i] == Some(false)` disables dictionary encoding of column
 /// `i`. `None` for types Parquet cannot store or restore exactly.
+#[cfg(test)]
 fn encode_parquet(
     batch: &RecordBatch,
     compression: Compression,
@@ -276,9 +251,12 @@ fn encode_parquet(
 
 /// 262,144-bit (32 KiB, L1-resident) pigeonhole bitset for fast exact rejection of
 /// high-cardinality columns in [`dictionary_pays_with`].
+#[cfg(test)]
 const DICT_BITSET_WORDS: usize = 4096;
+#[cfg(test)]
 const DICT_BITSET_MAX_LIMIT: usize = 180_000;
 
+#[cfg(test)]
 #[inline]
 fn hash_u64_to_18(v: u64) -> usize {
     // Mix both high bits (IEEE-754 sign/exponent/high mantissa) and low bits (integers).
@@ -287,6 +265,7 @@ fn hash_u64_to_18(v: u64) -> usize {
 }
 
 /// Mark `bit` in `bits` and increment `seen` if newly set; returns `true` once `seen > limit`.
+#[cfg(test)]
 #[inline]
 fn bitset_mark(bits: &mut [u64], bit: usize, seen: &mut usize, limit: usize) -> bool {
     let word = &mut bits[bit >> 6];
@@ -302,6 +281,7 @@ fn bitset_mark(bits: &mut [u64], bit: usize, seen: &mut usize, limit: usize) -> 
 /// Whether dictionary encoding shrinks a flat column: distinct values are at most a quarter of
 /// the non-null values. Parquet's writer only drops a dictionary past its page limit, which a
 /// segment of unique values never reaches. `None` for types that are not counted.
+#[cfg(test)]
 fn dictionary_pays_with(column: &ArrayRef, bits: &mut [u64]) -> Option<bool> {
     use arrow_array::Array;
     use arrow_array::cast::AsArray;
@@ -554,6 +534,48 @@ fn dictionary_pays_with(column: &ArrayRef, bits: &mut [u64]) -> Option<bool> {
 /// Whether `bytes` is a Parquet file rather than an Arrow IPC file (which starts `ARROW1`).
 pub fn is_parquet(bytes: &[u8]) -> bool {
     bytes.len() >= 12 && bytes.starts_with(b"PAR1") && bytes.ends_with(b"PAR1")
+}
+
+/// Whether `bytes` is a `QDB4` native columnar segment.
+pub fn is_columnar(bytes: &[u8]) -> bool {
+    crate::columnar::is_columnar(bytes)
+}
+
+/// Number of rows declared in a `QDB4` columnar segment header, if valid.
+pub fn columnar_num_rows(bytes: &[u8]) -> Option<usize> {
+    if is_columnar(bytes) {
+        Some(u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize)
+    } else {
+        None
+    }
+}
+
+/// Two-phase filtered decode on a `QDB4` native columnar segment.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_columnar_filtered(
+    key: &str,
+    bytes: &[u8],
+    cols: &[usize],
+    target_types: &[DataType],
+    output_dict_positions: &[usize],
+    window: Option<(usize, usize)>,
+    filter_cols: &[usize],
+    filter_target_types: &[DataType],
+    filter_dict_positions: &[usize],
+    eval_mask: &(dyn Fn(&RecordBatch) -> Result<BooleanArray> + Sync),
+) -> Result<RecordBatch> {
+    crate::columnar::decode_segment_filtered(
+        key,
+        bytes,
+        cols,
+        target_types,
+        output_dict_positions,
+        window,
+        filter_cols,
+        filter_target_types,
+        filter_dict_positions,
+        eval_mask,
+    )
 }
 
 /// Per-column decode hints for Parquet segments.
@@ -1128,15 +1150,31 @@ pub fn decode_view(
     decode_view_with(key, bytes, projection, &DecodeHints::default())
 }
 
-/// Like [`decode_view`], passing decode hints to Parquet segments.
+/// Like [`decode_view`], passing decode hints to Parquet and `QDB4` columnar segments.
+#[cfg(test)]
 pub fn decode_view_with(
     key: &str,
     bytes: Bytes,
     projection: Option<Vec<usize>>,
     hints: &DecodeHints<'_>,
 ) -> Result<(RecordBatch, std::ops::Range<usize>)> {
+    decode_view_windowed(key, bytes, projection, hints, None)
+}
+
+/// Decode a segment, optionally passing `window` directly into `QDB4` columnar codecs so only
+/// the requested rows are decoded. For IPC and Parquet segments, `window` is ignored here and
+/// callers apply [`apply_window`] afterwards (returns `window_applied`).
+pub fn decode_view_windowed(
+    key: &str,
+    bytes: Bytes,
+    projection: Option<Vec<usize>>,
+    hints: &DecodeHints<'_>,
+    window: Option<(usize, usize)>,
+) -> Result<(RecordBatch, std::ops::Range<usize>)> {
     let input = bytes.as_ptr() as usize..bytes.as_ptr() as usize + bytes.len();
-    let batch = if is_parquet(&bytes) {
+    let batch = if is_columnar(&bytes) {
+        crate::columnar::decode_segment(key, &bytes, projection.as_deref(), hints, window)?
+    } else if is_parquet(&bytes) {
         decode_parquet(key, bytes, projection, hints)?
     } else {
         decode_inner(key, bytes, projection)?
@@ -1519,6 +1557,7 @@ mod parquet_tests {
                 let dt = array.data_type().clone();
                 let batch = single("x", array);
                 let (bytes, encoding) = encode_segment(&batch, compression).unwrap();
+                assert_eq!(is_columnar(&bytes), encoding == SegmentEncoding::Columnar);
                 assert_eq!(is_parquet(&bytes), encoding == SegmentEncoding::Parquet);
                 let back = decode_batch("k", bytes, None, true, None).unwrap();
                 // Array equality ignores null slots and compares floats bitwise (NaN == NaN).
@@ -1528,7 +1567,7 @@ mod parquet_tests {
     }
 
     #[test]
-    fn low_cardinality_and_sparse_columns_use_parquet() {
+    fn low_cardinality_and_sparse_columns_use_columnar() {
         let words = ["alpha", "beta", "gamma", "delta", "epsilon"];
         let cases: Vec<ArrayRef> = vec![
             Arc::new(Int64Array::from_iter_values(
@@ -1546,7 +1585,7 @@ mod parquet_tests {
             let batch = single("x", array);
             let (bytes, encoding) = encode_segment(&batch, Compression::Lz4).unwrap();
             let ipc = encode_ipc_segment(&batch, Compression::Lz4).unwrap();
-            assert_eq!(encoding, SegmentEncoding::Parquet, "{dt}");
+            assert_eq!(encoding, SegmentEncoding::Columnar, "{dt}");
             assert!(
                 bytes.len() * 2 < ipc.len(),
                 "{dt}: {} vs {}",
@@ -1556,10 +1595,10 @@ mod parquet_tests {
         }
     }
 
-    /// A time index at pandas' default nanosecond resolution beside a low-cardinality column.
-    /// At zstd level 1 the index alone made the Parquet file larger than the IPC one.
+    /// A time index at pandas' default nanosecond resolution beside a low-cardinality column
+    /// stays compact in both QDB4 columnar and legacy Parquet encodings.
     #[test]
-    fn nanosecond_time_index_does_not_keep_segments_out_of_parquet() {
+    fn nanosecond_time_index_stays_compact() {
         use arrow_schema::TimeUnit::Nanosecond;
         let words = ["alpha", "beta", "gamma", "delta", "epsilon"];
         let start = 1_704_067_200_000_000_000_i64; // 2024-01-01, one row per second
@@ -1575,8 +1614,17 @@ mod parquet_tests {
             RecordBatch::try_new(Arc::new(schema), vec![Arc::new(index), Arc::new(category)])
                 .unwrap();
         for compression in [Compression::Lz4, Compression::Zstd] {
-            let (_, encoding) = encode_segment(&batch, compression).unwrap();
-            assert_eq!(encoding, SegmentEncoding::Parquet, "{compression:?}");
+            let (bytes, encoding) = encode_segment(&batch, compression).unwrap();
+            assert_eq!(encoding, SegmentEncoding::Columnar, "{compression:?}");
+            // Linear timestamp + 3-bit dict category should be far smaller than legacy Parquet.
+            let pq = encode_parquet(&batch, compression, &[Some(false), Some(true)]).unwrap();
+            assert!(
+                bytes.len() < pq.len(),
+                "{compression:?}: {} vs {}",
+                bytes.len(),
+                pq.len()
+            );
+            assert_eq!(decode_batch("k", pq, None, true, None).unwrap(), batch);
         }
     }
 
@@ -1586,10 +1634,11 @@ mod parquet_tests {
         let (bytes, encoding) = encode_segment(&batch, Compression::None).unwrap();
         assert_eq!(encoding, SegmentEncoding::Ipc);
         assert!(!is_parquet(&bytes));
+        assert!(!is_columnar(&bytes));
     }
 
     #[test]
-    fn parquet_segments_decode_with_projection_and_window() {
+    fn columnar_and_parquet_segments_decode_with_projection_and_window() {
         let scramble = |i: usize| (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 62;
         let a = Arc::new(Int64Array::from_iter_values(
             (0..N).map(|i| scramble(i) as i64),
@@ -1606,25 +1655,42 @@ mod parquet_tests {
             ("c", c as ArrayRef),
         ])
         .unwrap();
-        let (bytes, encoding) = encode_segment(&batch, Compression::Lz4).unwrap();
-        assert_eq!(encoding, SegmentEncoding::Parquet);
+        let (col_bytes, encoding) = encode_segment(&batch, Compression::Lz4).unwrap();
+        assert_eq!(encoding, SegmentEncoding::Columnar);
+        let pq_bytes = encode_parquet(
+            &batch,
+            Compression::Lz4,
+            &[Some(true), Some(true), Some(true)],
+        )
+        .unwrap();
 
-        let back =
-            decode_batch("k", bytes.clone(), Some(vec![0, 2]), true, Some((10, 20))).unwrap();
-        assert_eq!(back, batch.project(&[0, 2]).unwrap().slice(10, 20));
-        let back = decode_batch("k", bytes.clone(), Some(vec![]), true, None).unwrap();
-        assert_eq!(back.num_rows(), N);
-        assert_eq!(back.num_columns(), 0);
-        assert!(decode_batch("k", bytes.clone(), Some(vec![3]), true, None).is_err());
-        assert!(decode_batch("k", bytes, None, true, Some((N - 5, 10))).is_err());
+        for (label, bytes) in [("columnar", col_bytes), ("parquet", pq_bytes)] {
+            let back =
+                decode_batch("k", bytes.clone(), Some(vec![0, 2]), true, Some((10, 20))).unwrap();
+            assert_eq!(
+                back,
+                batch.project(&[0, 2]).unwrap().slice(10, 20),
+                "{label}"
+            );
+            let back = decode_batch("k", bytes.clone(), Some(vec![]), true, None).unwrap();
+            assert_eq!(back.num_rows(), N, "{label}");
+            assert_eq!(back.num_columns(), 0, "{label}");
+            assert!(decode_batch("k", bytes.clone(), Some(vec![3]), true, None).is_err());
+            assert!(decode_batch("k", bytes, None, true, Some((N - 5, 10))).is_err());
+        }
     }
 
     #[test]
-    fn truncated_parquet_segments_are_corrupt() {
+    fn truncated_columnar_and_parquet_segments_are_corrupt() {
         let batch = single("x", Arc::new(Int64Array::from(vec![1; N])));
-        let (bytes, encoding) = encode_segment(&batch, Compression::Lz4).unwrap();
-        assert_eq!(encoding, SegmentEncoding::Parquet);
-        let mut cut = bytes[..bytes.len() / 2].to_vec();
+        let (col_bytes, encoding) = encode_segment(&batch, Compression::Lz4).unwrap();
+        assert_eq!(encoding, SegmentEncoding::Columnar);
+        let cut_col = col_bytes[..col_bytes.len() / 2].to_vec();
+        let err = decode_batch("k", Bytes::from(cut_col), None, true, None).unwrap_err();
+        assert!(matches!(err, QdbError::Corrupt { .. }), "{err}");
+
+        let pq_bytes = encode_parquet(&batch, Compression::Lz4, &[Some(true)]).unwrap();
+        let mut cut = pq_bytes[..pq_bytes.len() / 2].to_vec();
         cut.extend_from_slice(b"PAR1");
         let err = decode_batch("k", Bytes::from(cut), None, true, None).unwrap_err();
         assert!(matches!(err, QdbError::Corrupt { .. }), "{err}");
@@ -1783,11 +1849,60 @@ mod parquet_tests {
             ("qty", qty),
         ])
         .unwrap();
-        let (bytes, enc) = encode_segment(&batch, Compression::Lz4).unwrap();
-        assert_eq!(enc, SegmentEncoding::Parquet);
+        let (col_bytes, enc) = encode_segment(&batch, Compression::Lz4).unwrap();
+        assert_eq!(enc, SegmentEncoding::Columnar);
+        let bytes = encode_parquet(
+            &batch,
+            Compression::Lz4,
+            &[Some(true), Some(false), Some(false)],
+        )
+        .unwrap();
 
         let cols = [0, 1, 2];
         let targets = [DataType::LargeUtf8, DataType::LargeUtf8, DataType::Int64];
+        // Also verify QDB4 two-phase filtered decode preserves dicts, windows, and empty matches.
+        let col_kept = decode_columnar_filtered(
+            "k",
+            &col_bytes,
+            &cols,
+            &targets,
+            &[0],
+            Some((100, 400)),
+            &[0],
+            &[DataType::LargeUtf8],
+            &[0],
+            &|b| {
+                let d = b.column(0).as_dictionary::<arrow_array::types::Int32Type>();
+                let v = d.values().as_string::<i32>();
+                Ok(BooleanArray::from_iter(
+                    d.keys()
+                        .values()
+                        .iter()
+                        .map(|&k| Some(v.value(k as usize) == "AAA")),
+                ))
+            },
+        )
+        .unwrap();
+        assert_eq!(col_kept.num_rows(), 100);
+        assert!(matches!(
+            col_kept.column(0).data_type(),
+            DataType::Dictionary(..)
+        ));
+        assert_eq!(col_kept.column(1).data_type(), &DataType::LargeUtf8);
+        assert_eq!(
+            col_kept
+                .column(2)
+                .as_primitive::<arrow_array::types::Int64Type>()
+                .value(0),
+            100
+        );
+        assert_eq!(
+            col_kept
+                .column(2)
+                .as_primitive::<arrow_array::types::Int64Type>()
+                .value(99),
+            496
+        );
         // Filter on `ticker == "AAA"` over window `(100, 400)` keeping dict on output col 0.
         let kept = decode_parquet_filtered(
             "k",
@@ -1907,8 +2022,8 @@ mod parquet_tests {
             assert_eq!(dictionary_pays_with(&ts, &mut bits), Some(false));
         }
 
-        // On Zstd, a segment with one low-cardinality flag and an incompressible/random-walk
-        // i64 column where Parquet saves <10% over Zstd IPC must stay IPC.
+        // On Zstd, a segment with one low-cardinality flag and a random-walk i64 column
+        // compresses dramatically smaller with QDB4 columnar (1-bit flag + delta-packed walk).
         let n = 20_000usize;
         let flag = Int64Array::from_iter_values((0..n).map(|i| (i % 2) as i64));
         let mut x = 0i64;
@@ -1923,14 +2038,13 @@ mod parquet_tests {
         .unwrap();
         let seg = encode_segment_for_write(&rb, Compression::Zstd, false).unwrap();
         let ipc_zstd = encode_batch(&rb, Compression::Zstd).unwrap();
-        let pq_only = encode_parquet(&rb, Compression::Zstd, &[Some(true), Some(false)]).unwrap();
+        assert_eq!(seg.encoding(), SegmentEncoding::Columnar);
         assert!(
-            (pq_only.len() as f64) > ipc_zstd.len() as f64 * (1.0 - MIN_PARQUET_SAVING),
-            "test fixture expected Parquet savings < 10%: pq={} vs ipc={}",
-            pq_only.len(),
+            seg.len() * 3 < ipc_zstd.len() * 2,
+            "QDB4 columnar should be much smaller than Zstd IPC: {} vs {}",
+            seg.len(),
             ipc_zstd.len()
         );
-        assert_eq!(seg.encoding(), SegmentEncoding::Ipc);
 
         // Parquet column whose dictionary exceeds the 1 MiB dictionary page limit emits a
         // dictionary page for early data pages and falls back to PLAIN for later pages;
