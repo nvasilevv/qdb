@@ -3,7 +3,9 @@
 use std::io::Cursor;
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions, RecordBatchReader, make_array};
+use arrow_array::{
+    ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions, RecordBatchReader, make_array,
+};
 use arrow_buffer::Buffer;
 use arrow_data::ArrayData;
 use arrow_data::transform::MutableArrayData;
@@ -12,12 +14,15 @@ use arrow_ipc::convert::try_fb_to_schema;
 use arrow_ipc::reader::{FileDecoder, StreamReader, read_footer_length};
 use arrow_ipc::root_as_footer;
 use arrow_ipc::writer::{FileWriter, IpcWriteOptions, StreamWriter};
-use arrow_schema::{Schema, SchemaRef};
+use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::ProjectionMask;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use parquet::basic::{Compression as ParquetCompression, ZstdLevel};
+use parquet::arrow::arrow_reader::{
+    ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelection,
+    RowSelector,
+};
+use parquet::basic::{Compression as ParquetCompression, Encoding, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
 
@@ -51,31 +56,165 @@ const PARQUET_ZSTD_LEVEL: i32 = 3;
 /// IPC decodes faster and without copies.
 const MIN_PARQUET_SAVING: f64 = 0.10;
 
+/// Encoded segment ready to write to storage: either materialized bytes or an uncompressed IPC
+/// batch that can stream directly into reserved storage space (e.g. LMDB `MDB_RESERVE`).
+pub enum EncodedSegment {
+    Bytes(Bytes, SegmentEncoding),
+    UncompressedIpc { batch: RecordBatch, len: usize },
+}
+
+impl EncodedSegment {
+    pub fn encoding(&self) -> SegmentEncoding {
+        match self {
+            Self::Bytes(_, enc) => *enc,
+            Self::UncompressedIpc { .. } => SegmentEncoding::Ipc,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Bytes(b, _) => b.len(),
+            Self::UncompressedIpc { len, .. } => *len,
+        }
+    }
+}
+
 /// Encode a segment with `compression` as Arrow IPC, or as Parquet when that is smaller (see
 /// `compression` in `docs/FORMAT.md`).
+#[cfg(test)]
 pub fn encode_segment(
     batch: &RecordBatch,
     compression: Compression,
 ) -> Result<(Bytes, SegmentEncoding)> {
-    if compression == Compression::None {
-        return Ok((encode_batch(batch, compression)?, SegmentEncoding::Ipc));
+    match encode_segment_for_write(batch, compression, false)? {
+        EncodedSegment::Bytes(b, enc) => Ok((b, enc)),
+        EncodedSegment::UncompressedIpc { batch, .. } => Ok((
+            encode_batch(&batch, Compression::None)?,
+            SegmentEncoding::Ipc,
+        )),
     }
-    let ipc = encode_ipc_segment(batch, compression)?;
-    let dictionary: Vec<Option<bool>> = batch.columns().iter().map(dictionary_pays).collect();
+}
+
+/// Apply physical narrowing (`LargeUtf8 -> Utf8`, `LargeBinary -> Binary`) to a segment batch
+/// before Arrow IPC encoding (Parquet stores `Utf8` and `LargeUtf8` identically on disk, so
+/// Parquet segments skip this copy).
+fn to_physical_batch(batch: &RecordBatch) -> Result<RecordBatch> {
+    let schema = batch.schema();
+    let needs_narrow = schema
+        .fields()
+        .iter()
+        .any(|f| matches!(f.data_type(), DataType::LargeUtf8 | DataType::LargeBinary));
+    if !needs_narrow {
+        return Ok(batch.clone());
+    }
+    let mut fields = Vec::with_capacity(batch.num_columns());
+    let mut arrays = Vec::with_capacity(batch.num_columns());
+    for (field, col) in schema.fields().iter().zip(batch.columns()) {
+        let (f, a) = crate::frame::physical(field, col)?;
+        fields.push(f);
+        arrays.push(a);
+    }
+    Ok(RecordBatch::try_new_with_options(
+        crate::frame::bare_schema(fields),
+        arrays,
+        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )?)
+}
+
+/// Encode a segment for writing. When `streaming` is true and the chosen encoding is uncompressed
+/// IPC, returns [`EncodedSegment::UncompressedIpc`] with its exact serialized byte length so the
+/// storage backend can stream directly into reserved space without an intermediate buffer copy.
+pub fn encode_segment_for_write(
+    batch: &RecordBatch,
+    compression: Compression,
+    streaming: bool,
+) -> Result<EncodedSegment> {
+    let raw_ipc = |phys: &RecordBatch| -> Result<EncodedSegment> {
+        if streaming {
+            Ok(EncodedSegment::UncompressedIpc {
+                len: ipc_uncompressed_size(phys)?,
+                batch: phys.clone(),
+            })
+        } else {
+            Ok(EncodedSegment::Bytes(
+                encode_batch(phys, Compression::None)?,
+                SegmentEncoding::Ipc,
+            ))
+        }
+    };
+    if compression == Compression::None {
+        let phys = to_physical_batch(batch)?;
+        return raw_ipc(&phys);
+    }
+    let mut bitset = vec![0u64; DICT_BITSET_WORDS];
+    let dictionary: Vec<Option<bool>> = batch
+        .columns()
+        .iter()
+        .map(|c| dictionary_pays_with(c, &mut bitset))
+        .collect();
     // Parquet stores no slot for a null; Arrow keeps the full value buffer.
     let sparse = batch
         .columns()
         .iter()
         .any(|c| c.null_count() * 4 >= c.len().max(1));
-    if (dictionary.contains(&Some(true)) || sparse)
-        && let Some(parquet) = encode_parquet(batch, compression, &dictionary)
-        && (parquet.len() as f64) <= ipc.len() as f64 * (1.0 - MIN_PARQUET_SAVING)
-    {
-        return Ok((parquet, SegmentEncoding::Parquet));
+    let try_parquet = dictionary.contains(&Some(true)) || sparse;
+
+    if !try_parquet {
+        let phys = to_physical_batch(batch)?;
+        if predicted_saving(&phys) < MIN_COMPRESSION_SAVING {
+            return raw_ipc(&phys);
+        }
+        let compressed = encode_batch(&phys, compression)?;
+        if (compressed.len() as f64) > raw_size(&phys) as f64 * (1.0 - MIN_COMPRESSION_SAVING) {
+            return raw_ipc(&phys);
+        }
+        return Ok(EncodedSegment::Bytes(compressed, SegmentEncoding::Ipc));
     }
-    Ok((ipc, SegmentEncoding::Ipc))
+
+    // Parquet candidate: encode Parquet directly from `batch` (avoiding `LargeUtf8 -> Utf8`
+    // buffer copy when Parquet wins, since Parquet stores both as `BYTE_ARRAY`).
+    let parquet = encode_parquet(batch, compression, &dictionary);
+    let pred_saving = predicted_saving(batch);
+    // On LZ4, `predicted_saving` measures the same codec, so when Parquet is far below the
+    // narrowed IPC estimate (0.65x vs the 0.90x threshold) we can accept Parquet without paying
+    // for a throwaway IPC encode. Zstd always compares against exact compressed IPC.
+    if compression == Compression::Lz4
+        && let Some(ref pq) = parquet
+    {
+        let est_ipc = narrowed_raw_size(batch) as f64 * (1.0 - pred_saving);
+        if (pq.len() as f64) <= est_ipc * 0.65 {
+            return Ok(EncodedSegment::Bytes(pq.clone(), SegmentEncoding::Parquet));
+        }
+    }
+
+    // Borderline case (or Parquet unsupported for this schema): compare against actual IPC.
+    let phys = to_physical_batch(batch)?;
+    let ipc_candidate = if pred_saving < MIN_COMPRESSION_SAVING {
+        None
+    } else {
+        let compressed = encode_batch(&phys, compression)?;
+        if (compressed.len() as f64) > raw_size(&phys) as f64 * (1.0 - MIN_COMPRESSION_SAVING) {
+            None
+        } else {
+            Some(compressed)
+        }
+    };
+    let ipc_len = match &ipc_candidate {
+        Some(b) => b.len(),
+        None => ipc_uncompressed_size(&phys)?,
+    };
+    if let Some(parquet) = parquet
+        && (parquet.len() as f64) <= ipc_len as f64 * (1.0 - MIN_PARQUET_SAVING)
+    {
+        return Ok(EncodedSegment::Bytes(parquet, SegmentEncoding::Parquet));
+    }
+    match ipc_candidate {
+        Some(b) => Ok(EncodedSegment::Bytes(b, SegmentEncoding::Ipc)),
+        None => raw_ipc(&phys),
+    }
 }
 
+#[cfg(test)]
 fn encode_ipc_segment(batch: &RecordBatch, compression: Compression) -> Result<Bytes> {
     // Skip the full compression pass when a sample says it would not pay off.
     if predicted_saving(batch) < MIN_COMPRESSION_SAVING {
@@ -101,17 +240,31 @@ fn encode_parquet(
         Compression::Zstd => ParquetCompression::ZSTD(ZstdLevel::try_new(PARQUET_ZSTD_LEVEL).ok()?),
         Compression::None => ParquetCompression::UNCOMPRESSED,
     };
+    let rows = batch.num_rows().max(1);
+    let raw = raw_size(batch);
+    // Write one data page per normal segment (up to 100k rows / 16 MiB raw) instead of slicing
+    // into micro-batches, while capping page rows for very wide/large-string segments so
+    // `data_page_size_limit(8 MiB)` remains effective.
+    let page_rows = if raw <= (16 << 20) {
+        rows.min(100_000)
+    } else {
+        let per_row = (raw / rows).max(1);
+        ((8 << 20) / per_row).clamp(1024, 100_000)
+    };
     let mut props = WriterProperties::builder()
         .set_compression(codec)
         .set_statistics_enabled(EnabledStatistics::None)
-        .set_max_row_group_row_count(Some(batch.num_rows().max(1)));
+        .set_max_row_group_row_count(Some(rows))
+        .set_write_batch_size(page_rows)
+        .set_data_page_row_count_limit(page_rows)
+        .set_data_page_size_limit(8 << 20);
     for (field, dict) in batch.schema().fields().iter().zip(dictionary) {
         if *dict == Some(false) {
             let path = ColumnPath::new(vec![field.name().clone()]);
             props = props.set_column_dictionary_enabled(path, false);
         }
     }
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(raw_size(batch) / 2 + (64 << 10));
     let mut writer = ArrowWriter::try_new(&mut buf, batch.schema(), Some(props.build())).ok()?;
     writer.write(batch).ok()?;
     writer.close().ok()?;
@@ -121,42 +274,279 @@ fn encode_parquet(
     (back.schema().fields() == batch.schema().fields()).then_some(bytes)
 }
 
+/// 262,144-bit (32 KiB, L1-resident) pigeonhole bitset for fast exact rejection of
+/// high-cardinality columns in [`dictionary_pays_with`].
+const DICT_BITSET_WORDS: usize = 4096;
+const DICT_BITSET_MAX_LIMIT: usize = 180_000;
+
+#[inline]
+fn hash_u64_to_18(v: u64) -> usize {
+    // Mix both high bits (IEEE-754 sign/exponent/high mantissa) and low bits (integers).
+    let x = (v ^ (v >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (x >> 46) as usize
+}
+
+/// Mark `bit` in `bits` and increment `seen` if newly set; returns `true` once `seen > limit`.
+#[inline]
+fn bitset_mark(bits: &mut [u64], bit: usize, seen: &mut usize, limit: usize) -> bool {
+    let word = &mut bits[bit >> 6];
+    let mask = 1u64 << (bit & 63);
+    if (*word & mask) == 0 {
+        *word |= mask;
+        *seen += 1;
+        return *seen > limit;
+    }
+    false
+}
+
 /// Whether dictionary encoding shrinks a flat column: distinct values are at most a quarter of
 /// the non-null values. Parquet's writer only drops a dictionary past its page limit, which a
 /// segment of unique values never reaches. `None` for types that are not counted.
-fn dictionary_pays(column: &ArrayRef) -> Option<bool> {
+fn dictionary_pays_with(column: &ArrayRef, bits: &mut [u64]) -> Option<bool> {
     use arrow_array::Array;
     use arrow_array::cast::AsArray;
     use arrow_schema::DataType;
 
-    fn few_distinct<'a>(mut values: impl Iterator<Item = &'a [u8]>, limit: usize) -> bool {
-        let mut seen = ahash::AHashSet::new();
+    fn few_distinct_bytes<'a>(
+        mut values: impl Iterator<Item = &'a [u8]>,
+        limit: usize,
+        cap: usize,
+    ) -> bool {
+        let mut seen = ahash::AHashSet::with_capacity(cap);
         values.all(|v| !(seen.insert(v) && seen.len() > limit))
     }
-    let limit = (column.len() - column.null_count()) / 4;
-    let valid = (0..column.len()).filter(|&i| column.is_valid(i));
+
+    fn few_distinct_u64(
+        values: impl Iterator<Item = u64> + Clone,
+        limit: usize,
+        bits: &mut [u64],
+    ) -> bool {
+        let mut cap = 0;
+        if limit < DICT_BITSET_MAX_LIMIT {
+            bits.fill(0);
+            let mut seen = 0usize;
+            for v in values.clone() {
+                if bitset_mark(bits, hash_u64_to_18(v), &mut seen, limit) {
+                    // By the pigeonhole principle, distinct values >= set bits > limit.
+                    return false;
+                }
+            }
+            // Probabilistic early-accept heuristic: when set bits are at most half the limit
+            // on a large column (low fill of 262k bits), skip the exact second pass.
+            if limit >= 256 && seen * 2 <= limit {
+                return true;
+            }
+            cap = seen;
+        }
+        let mut exact = ahash::AHashSet::with_capacity(cap);
+        for v in values {
+            if exact.insert(v) && exact.len() > limit {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn few_distinct_str_or_bin<'a>(
+        values: impl Iterator<Item = &'a [u8]> + Clone,
+        non_null: usize,
+        limit: usize,
+        bits: &mut [u64],
+    ) -> bool {
+        let mut cap = 0;
+        if limit < DICT_BITSET_MAX_LIMIT && non_null > 512 {
+            bits.fill(0);
+            let state = ahash::RandomState::with_seeds(1, 2, 3, 4);
+            let mut seen = 0usize;
+            for v in values.clone() {
+                let bit = (state.hash_one(v) >> 46) as usize;
+                if bitset_mark(bits, bit, &mut seen, limit) {
+                    return false;
+                }
+            }
+            if limit >= 256 && seen * 2 <= limit {
+                return true;
+            }
+            cap = seen;
+        }
+        few_distinct_bytes(values, limit, cap)
+    }
+
+    let len = column.len();
+    let null_count = column.null_count();
+    let non_null = len - null_count;
+    let limit = non_null / 4;
+    if non_null == 0 {
+        return Some(true);
+    }
     Some(match column.data_type() {
         DataType::Utf8 => {
             let a = column.as_string::<i32>();
-            few_distinct(valid.map(|i| a.value(i).as_bytes()), limit)
+            if null_count == 0 {
+                few_distinct_str_or_bin(
+                    (0..len).map(|i| a.value(i).as_bytes()),
+                    non_null,
+                    limit,
+                    bits,
+                )
+            } else {
+                few_distinct_str_or_bin(
+                    (0..len)
+                        .filter(|&i| a.is_valid(i))
+                        .map(|i| a.value(i).as_bytes()),
+                    non_null,
+                    limit,
+                    bits,
+                )
+            }
         }
         DataType::LargeUtf8 => {
             let a = column.as_string::<i64>();
-            few_distinct(valid.map(|i| a.value(i).as_bytes()), limit)
+            if null_count == 0 {
+                few_distinct_str_or_bin(
+                    (0..len).map(|i| a.value(i).as_bytes()),
+                    non_null,
+                    limit,
+                    bits,
+                )
+            } else {
+                few_distinct_str_or_bin(
+                    (0..len)
+                        .filter(|&i| a.is_valid(i))
+                        .map(|i| a.value(i).as_bytes()),
+                    non_null,
+                    limit,
+                    bits,
+                )
+            }
         }
         DataType::Binary => {
             let a = column.as_binary::<i32>();
-            few_distinct(valid.map(|i| a.value(i)), limit)
+            if null_count == 0 {
+                few_distinct_str_or_bin((0..len).map(|i| a.value(i)), non_null, limit, bits)
+            } else {
+                few_distinct_str_or_bin(
+                    (0..len).filter(|&i| a.is_valid(i)).map(|i| a.value(i)),
+                    non_null,
+                    limit,
+                    bits,
+                )
+            }
         }
         DataType::LargeBinary => {
             let a = column.as_binary::<i64>();
-            few_distinct(valid.map(|i| a.value(i)), limit)
+            if null_count == 0 {
+                few_distinct_str_or_bin((0..len).map(|i| a.value(i)), non_null, limit, bits)
+            } else {
+                few_distinct_str_or_bin(
+                    (0..len).filter(|&i| a.is_valid(i)).map(|i| a.value(i)),
+                    non_null,
+                    limit,
+                    bits,
+                )
+            }
         }
         dt => {
             let width = dt.primitive_width()?;
             let data = column.to_data();
-            let bytes = &data.buffers()[0].as_slice()[data.offset() * width..];
-            few_distinct(valid.map(|i| &bytes[i * width..(i + 1) * width]), limit)
+            let bytes =
+                &data.buffers()[0].as_slice()[data.offset() * width..(data.offset() + len) * width];
+            match width {
+                1 => {
+                    if limit >= 256 {
+                        return Some(true);
+                    }
+                    let mut seen_bits = [0u64; 4];
+                    let mut seen = 0usize;
+                    for (i, &b) in bytes.iter().enumerate() {
+                        if null_count > 0 && !column.is_valid(i) {
+                            continue;
+                        }
+                        if bitset_mark(&mut seen_bits, b as usize, &mut seen, limit) {
+                            return Some(false);
+                        }
+                    }
+                    true
+                }
+                2 => {
+                    // Direct 65,536-bit exact lookup in the first 1024 words of `bits`.
+                    let words = &mut bits[..1024];
+                    words.fill(0);
+                    let mut seen = 0usize;
+                    for (i, &chunk) in bytes.as_chunks::<2>().0.iter().enumerate() {
+                        if null_count > 0 && !column.is_valid(i) {
+                            continue;
+                        }
+                        let v = u16::from_ne_bytes(chunk) as usize;
+                        if bitset_mark(words, v, &mut seen, limit) {
+                            return Some(false);
+                        }
+                    }
+                    true
+                }
+                4 => {
+                    let chunks = bytes.as_chunks::<4>().0;
+                    if null_count == 0 {
+                        let iter = chunks.iter().map(|&c| u64::from(u32::from_ne_bytes(c)));
+                        few_distinct_u64(iter, limit, bits)
+                    } else {
+                        let iter = chunks
+                            .iter()
+                            .enumerate()
+                            .filter(|&(i, _)| column.is_valid(i))
+                            .map(|(_, &c)| u64::from(u32::from_ne_bytes(c)));
+                        few_distinct_u64(iter, limit, bits)
+                    }
+                }
+                8 => {
+                    let chunks = bytes.as_chunks::<8>().0;
+                    // Fast exact monotonic pass for sorted timestamps (the index column): O(n)
+                    // with zero memory writes.
+                    if null_count == 0 && matches!(dt, DataType::Timestamp(..)) {
+                        if limit == 0 {
+                            return Some(false);
+                        }
+                        let mut iter = chunks.iter();
+                        if let Some(&first) = iter.next() {
+                            let mut prev = i64::from_ne_bytes(first);
+                            let mut distinct = 1usize;
+                            let mut monotonic = true;
+                            for &c in iter {
+                                let cur = i64::from_ne_bytes(c);
+                                if cur < prev {
+                                    monotonic = false;
+                                    break;
+                                }
+                                if cur != prev {
+                                    distinct += 1;
+                                    if distinct > limit {
+                                        return Some(false);
+                                    }
+                                    prev = cur;
+                                }
+                            }
+                            if monotonic {
+                                return Some(true);
+                            }
+                        }
+                    }
+                    if null_count == 0 {
+                        let iter = chunks.iter().map(|&c| u64::from_ne_bytes(c));
+                        few_distinct_u64(iter, limit, bits)
+                    } else {
+                        let iter = chunks
+                            .iter()
+                            .enumerate()
+                            .filter(|&(i, _)| column.is_valid(i))
+                            .map(|(_, &c)| u64::from_ne_bytes(c));
+                        few_distinct_u64(iter, limit, bits)
+                    }
+                }
+                _ => {
+                    let valid = (0..len).filter(|&i| column.is_valid(i));
+                    few_distinct_bytes(valid.map(|i| &bytes[i * width..(i + 1) * width]), limit, 0)
+                }
+            }
         }
     })
 }
@@ -166,11 +556,87 @@ pub fn is_parquet(bytes: &[u8]) -> bool {
     bytes.len() >= 12 && bytes.starts_with(b"PAR1") && bytes.ends_with(b"PAR1")
 }
 
-fn decode_parquet(key: &str, bytes: Bytes, projection: Option<Vec<usize>>) -> Result<RecordBatch> {
+/// Per-column decode hints for Parquet segments.
+#[derive(Clone, Default)]
+pub struct DecodeHints<'a> {
+    /// Target Arrow types for each projected column (same length as `projection`). Allows Parquet
+    /// to decode `Utf8 -> LargeUtf8` / `Binary -> LargeBinary` directly instead of casting later.
+    pub target_types: Option<&'a [DataType]>,
+    /// Indices into `projection` (`0..projection.len()`) that may stay dictionary-encoded
+    /// (`Dictionary(Int32, Utf8)`) when stored with a dictionary page in Parquet.
+    pub dict_positions: &'a [usize],
+}
+
+/// Apply compatible target-type and dictionary-preservation overrides to Parquet reader metadata
+/// without reparsing the footer.
+fn override_parquet_metadata(
+    key: &str,
+    meta: ArrowReaderMetadata,
+    projection: &[usize],
+    hints: &DecodeHints<'_>,
+) -> Result<ArrowReaderMetadata> {
     let corrupt = |e: &dyn std::fmt::Display| QdbError::corrupt(key, e);
-    let mut builder = ParquetRecordBatchReaderBuilder::try_new(bytes).map_err(|e| corrupt(&e))?;
-    let rows =
-        usize::try_from(builder.metadata().file_metadata().num_rows()).map_err(|e| corrupt(&e))?;
+    let orig = meta.schema();
+    let pq_schema = meta.parquet_schema();
+    let flat_leaves = pq_schema.num_columns() == orig.fields().len()
+        && orig.fields().iter().all(|f| !f.data_type().is_nested())
+        && meta.metadata().num_row_groups() == 1;
+    let mut fields: Option<Vec<FieldRef>> = None;
+
+    for (pos, &col) in projection.iter().enumerate() {
+        let field = orig.field(col);
+        let col_chunk = flat_leaves.then(|| meta.metadata().row_group(0).column(col));
+        let all_pages_dict = col_chunk.is_some_and(|cc| {
+            cc.dictionary_page_offset().is_some()
+                && cc.page_encoding_stats_mask().is_some_and(|mask| {
+                    mask.is_only(Encoding::RLE_DICTIONARY)
+                        || mask.is_only(Encoding::PLAIN_DICTIONARY)
+                })
+        });
+        let want_dict = hints.dict_positions.contains(&pos)
+            && all_pages_dict
+            && matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8);
+        let replacement = if want_dict {
+            Some(DataType::Dictionary(
+                Box::new(DataType::Int32),
+                Box::new(DataType::Utf8),
+            ))
+        } else if let Some(target) = hints.target_types.and_then(|t| t.get(pos)) {
+            match (field.data_type(), target) {
+                (DataType::Utf8, DataType::LargeUtf8) => Some(DataType::LargeUtf8),
+                (DataType::Binary, DataType::LargeBinary) => Some(DataType::LargeBinary),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(dt) = replacement {
+            let list = fields.get_or_insert_with(|| orig.fields().iter().cloned().collect());
+            list[col] = Arc::new(field.as_ref().clone().with_data_type(dt));
+        }
+    }
+
+    let Some(fields) = fields else {
+        return Ok(meta);
+    };
+    let supplied = Arc::new(Schema::new_with_metadata(fields, orig.metadata().clone()));
+    ArrowReaderMetadata::try_new(
+        meta.metadata().clone(),
+        ArrowReaderOptions::new().with_schema(supplied),
+    )
+    .map_err(|e| corrupt(&e))
+}
+
+fn read_parquet_with(
+    key: &str,
+    bytes: Bytes,
+    meta: ArrowReaderMetadata,
+    projection: Option<Vec<usize>>,
+    selection: Option<RowSelection>,
+    batch_size: usize,
+) -> Result<RecordBatch> {
+    let corrupt = |e: &dyn std::fmt::Display| QdbError::corrupt(key, e);
+    let mut builder = ParquetRecordBatchReaderBuilder::new_with_metadata(bytes, meta);
     if let Some(p) = projection {
         if let Some(&bad) = p.iter().find(|&&i| i >= builder.schema().fields().len()) {
             return Err(corrupt(&format!("column {bad} outside the segment")));
@@ -178,8 +644,11 @@ fn decode_parquet(key: &str, bytes: Bytes, projection: Option<Vec<usize>>) -> Re
         let mask = ProjectionMask::roots(builder.parquet_schema(), p);
         builder = builder.with_projection(mask);
     }
+    if let Some(sel) = selection {
+        builder = builder.with_row_selection(sel);
+    }
     let reader = builder
-        .with_batch_size(rows.max(1))
+        .with_batch_size(batch_size.max(1))
         .build()
         .map_err(|e| corrupt(&e))?;
     let schema = reader.schema();
@@ -187,6 +656,255 @@ fn decode_parquet(key: &str, bytes: Bytes, projection: Option<Vec<usize>>) -> Re
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| corrupt(&e))?;
     one_batch(&schema, batches)
+}
+
+fn decode_parquet(
+    key: &str,
+    bytes: Bytes,
+    projection: Option<Vec<usize>>,
+    hints: &DecodeHints<'_>,
+) -> Result<RecordBatch> {
+    let corrupt = |e: &dyn std::fmt::Display| QdbError::corrupt(key, e);
+    let meta =
+        ArrowReaderMetadata::load(&bytes, ArrowReaderOptions::new()).map_err(|e| corrupt(&e))?;
+    let rows =
+        usize::try_from(meta.metadata().file_metadata().num_rows()).map_err(|e| corrupt(&e))?;
+    let meta = match &projection {
+        Some(p) => {
+            if let Some(&bad) = p.iter().find(|&&i| i >= meta.schema().fields().len()) {
+                return Err(corrupt(&format!("column {bad} outside the segment")));
+            }
+            override_parquet_metadata(key, meta, p, hints)?
+        }
+        None => meta,
+    };
+    read_parquet_with(key, bytes, meta, projection, None, rows)
+}
+
+/// Build a `RowSelection` covering `window` (if any), validating it against `total_rows`.
+fn window_selection(
+    key: &str,
+    total_rows: usize,
+    window: Option<(usize, usize)>,
+) -> Result<Option<RowSelection>> {
+    let Some((first, rows)) = window else {
+        return Ok(None);
+    };
+    if first.checked_add(rows).is_none_or(|end| end > total_rows) {
+        return Err(QdbError::corrupt(key, "row window outside the segment"));
+    }
+    let mut selectors = Vec::with_capacity(3);
+    if first > 0 {
+        selectors.push(RowSelector::skip(first));
+    }
+    selectors.push(RowSelector::select(rows));
+    let tail = total_rows - first - rows;
+    if tail > 0 {
+        selectors.push(RowSelector::skip(tail));
+    }
+    Ok(Some(RowSelection::from(selectors)))
+}
+
+/// Two-phase Parquet decode with late materialization for a leading filter:
+/// 1. Decode only `filter_cols` (preserving dictionaries where allowed) over `window`.
+/// 2. Evaluate `eval_mask` to obtain the surviving rows.
+/// 3. Decode only `cols \ filter_cols` using `RowSelection` so rejected rows are skipped.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_parquet_filtered(
+    key: &str,
+    bytes: Bytes,
+    cols: &[usize],
+    target_types: &[DataType],
+    output_dict_positions: &[usize],
+    window: Option<(usize, usize)>,
+    filter_cols: &[usize],
+    filter_target_types: &[DataType],
+    filter_dict_positions: &[usize],
+    eval_mask: &(dyn Fn(&RecordBatch) -> Result<BooleanArray> + Sync),
+) -> Result<RecordBatch> {
+    let corrupt = |e: &dyn std::fmt::Display| QdbError::corrupt(key, e);
+    if cols.len() != target_types.len() || filter_cols.len() != filter_target_types.len() {
+        return Err(QdbError::invalid(
+            "decode_parquet_filtered target_types length must match cols",
+        ));
+    }
+    let base_meta =
+        ArrowReaderMetadata::load(&bytes, ArrowReaderOptions::new()).map_err(|e| corrupt(&e))?;
+    let n_fields = base_meta.schema().fields().len();
+    for (label, list) in [("cols", cols), ("filter_cols", filter_cols)] {
+        if let Some(&bad) = list.iter().find(|&&i| i >= n_fields) {
+            return Err(corrupt(&format!("column {bad} outside the segment")));
+        }
+        if list.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(QdbError::invalid(format!(
+                "decode_parquet_filtered requires strictly increasing {label}"
+            )));
+        }
+    }
+    let total_rows = usize::try_from(base_meta.metadata().file_metadata().num_rows())
+        .map_err(|e| corrupt(&e))?;
+    let win_sel = window_selection(key, total_rows, window)?;
+    let win_rows = window.map_or(total_rows, |(_, r)| r);
+
+    // Phase 1: decode only the filter columns.
+    let p1_hints = DecodeHints {
+        target_types: Some(filter_target_types),
+        dict_positions: filter_dict_positions,
+    };
+    let p1_meta = override_parquet_metadata(key, base_meta.clone(), filter_cols, &p1_hints)?;
+    let mut p1_batch = read_parquet_with(
+        key,
+        bytes.clone(),
+        p1_meta,
+        Some(filter_cols.to_vec()),
+        win_sel,
+        win_rows,
+    )?;
+    // Cast any non-dict schema-evolved columns (e.g. Null -> target) before evaluating filter.
+    let mut cast_cols: Option<Vec<ArrayRef>> = None;
+    for (i, want) in filter_target_types.iter().enumerate() {
+        let col = p1_batch.column(i);
+        if col.data_type() != want && !matches!(col.data_type(), DataType::Dictionary(..)) {
+            let list = cast_cols.get_or_insert_with(|| p1_batch.columns().to_vec());
+            list[i] = arrow_cast::cast(col, want)?;
+        }
+    }
+    if let Some(columns) = cast_cols {
+        let fields: Vec<FieldRef> = p1_batch
+            .schema()
+            .fields()
+            .iter()
+            .zip(&columns)
+            .map(|(f, c)| Arc::new(f.as_ref().clone().with_data_type(c.data_type().clone())))
+            .collect();
+        p1_batch = RecordBatch::try_new_with_options(
+            Arc::new(Schema::new(fields)),
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(p1_batch.num_rows())),
+        )?;
+    }
+
+    let mask = eval_mask(&p1_batch)?;
+    // `RowSelection::from_filters` requires a mask with no nulls (null = false).
+    let mask = if arrow_array::Array::null_count(&mask) > 0 {
+        arrow_select::filter::prep_null_mask_filter(&mask)
+    } else {
+        mask
+    };
+    let kept = mask.true_count();
+    let orig_schema = base_meta.schema();
+    if kept == 0 {
+        let fields: Vec<FieldRef> = cols
+            .iter()
+            .zip(target_types)
+            .map(|(&c, dt)| Arc::new(Field::new(orig_schema.field(c).name(), dt.clone(), true)))
+            .collect();
+        return Ok(RecordBatch::new_empty(Arc::new(Schema::new(fields))));
+    }
+
+    // Filter already-decoded columns that are also requested in `cols`.
+    let mut p1_filtered: Vec<Option<ArrayRef>> = vec![None; filter_cols.len()];
+    for (idx, &fc) in filter_cols.iter().enumerate() {
+        if let Some(out_pos) = cols.iter().position(|&c| c == fc) {
+            let filtered = if kept == p1_batch.num_rows() {
+                p1_batch.column(idx).clone()
+            } else {
+                arrow_select::filter::filter(p1_batch.column(idx).as_ref(), &mask)?
+            };
+            let want = &target_types[out_pos];
+            let keep_dict = output_dict_positions.contains(&out_pos)
+                && matches!(filtered.data_type(), DataType::Dictionary(..));
+            p1_filtered[idx] = Some(if keep_dict || filtered.data_type() == want {
+                filtered
+            } else {
+                arrow_cast::cast(&filtered, want)?
+            });
+        }
+    }
+    drop(p1_batch);
+
+    // Phase 2: decode only the remaining columns for surviving rows.
+    let mut rem_cols = Vec::new();
+    let mut rem_targets = Vec::new();
+    let mut rem_dict_positions = Vec::new();
+    for (out_pos, (&c, dt)) in cols.iter().zip(target_types).enumerate() {
+        if !filter_cols.contains(&c) {
+            if output_dict_positions.contains(&out_pos) {
+                rem_dict_positions.push(rem_cols.len());
+            }
+            rem_cols.push(c);
+            rem_targets.push(dt.clone());
+        }
+    }
+    let p2_batch = if rem_cols.is_empty() {
+        None
+    } else {
+        let p2_sel = if kept == win_rows {
+            window_selection(key, total_rows, window)?
+        } else {
+            let inner = RowSelection::from_filters(&[mask]);
+            if let Some((first, rows)) = window {
+                let mut sels = Vec::new();
+                if first > 0 {
+                    sels.push(RowSelector::skip(first));
+                }
+                sels.extend(inner.iter().copied());
+                let tail = total_rows - first - rows;
+                if tail > 0 {
+                    sels.push(RowSelector::skip(tail));
+                }
+                Some(RowSelection::from(sels))
+            } else {
+                Some(inner)
+            }
+        };
+        let p2_hints = DecodeHints {
+            target_types: Some(&rem_targets),
+            dict_positions: &rem_dict_positions,
+        };
+        let p2_meta = override_parquet_metadata(key, base_meta.clone(), &rem_cols, &p2_hints)?;
+        Some(read_parquet_with(
+            key,
+            bytes,
+            p2_meta,
+            Some(rem_cols.clone()),
+            p2_sel,
+            kept,
+        )?)
+    };
+
+    // Assemble columns in `cols` order, casting any schema-evolved column to `target_types`.
+    let mut out_fields = Vec::with_capacity(cols.len());
+    let mut out_cols = Vec::with_capacity(cols.len());
+    for (out_pos, (&c, want)) in cols.iter().zip(target_types).enumerate() {
+        let arr = if let Some(idx) = filter_cols.iter().position(|&fc| fc == c) {
+            p1_filtered[idx].take().expect("filtered above")
+        } else {
+            let idx = rem_cols
+                .iter()
+                .position(|&rc| rc == c)
+                .expect("in rem_cols");
+            let arr = p2_batch.as_ref().expect("phase 2").column(idx).clone();
+            let keep_dict = output_dict_positions.contains(&out_pos)
+                && matches!(arr.data_type(), DataType::Dictionary(..));
+            if keep_dict || arr.data_type() == want {
+                arr
+            } else {
+                arrow_cast::cast(&arr, want)?
+            }
+        };
+        out_fields.push(Arc::new(Field::new(
+            orig_schema.field(c).name(),
+            arr.data_type().clone(),
+            true,
+        )));
+        out_cols.push(arr);
+    }
+    Ok(RecordBatch::try_new_with_options(
+        Arc::new(Schema::new(out_fields)),
+        out_cols,
+        &RecordBatchOptions::new().with_row_count(Some(kept)),
+    )?)
 }
 
 fn one_batch(schema: &SchemaRef, mut batches: Vec<RecordBatch>) -> Result<RecordBatch> {
@@ -205,36 +923,158 @@ fn raw_size(batch: &RecordBatch) -> usize {
         .sum()
 }
 
+/// Raw buffer size adjusted for `LargeUtf8 -> Utf8` / `LargeBinary -> Binary` 32-bit offset
+/// narrowing performed by `to_physical_batch` when encoding IPC.
+fn narrowed_raw_size(batch: &RecordBatch) -> usize {
+    let mut size = raw_size(batch);
+    let offset_saving = 4usize.saturating_mul(batch.num_rows() + 1);
+    for col in batch.columns() {
+        if matches!(col.data_type(), DataType::LargeUtf8 | DataType::LargeBinary) {
+            size = size.saturating_sub(offset_saving);
+        }
+    }
+    size
+}
+
 /// Estimated share of bytes compression would save, from LZ4-compressing samples at the start,
-/// middle and end of every buffer, weighted by buffer size.
+/// middle and end of buffers (sampling a representative stride of columns on wide segments),
+/// weighted by buffer size.
 fn predicted_saving(batch: &RecordBatch) -> f64 {
-    const SAMPLE: usize = 16 << 10;
-    fn visit(data: &ArrayData, total: &mut f64, saved: &mut f64) {
-        for buffer in data.buffers() {
-            let bytes = buffer.as_slice();
-            if bytes.is_empty() {
-                continue;
-            }
-            let mut sampled = 0usize;
-            let mut compressed = 0usize;
+    const SAMPLE: usize = 4 << 10;
+    const MAX_SAMPLED_COLS: usize = 32;
+    fn sample_slice(bytes: &[u8], scratch: &mut [u8], total: &mut f64, saved: &mut f64) {
+        if bytes.is_empty() {
+            return;
+        }
+        let (sampled, compressed) = if bytes.len() <= SAMPLE {
+            let c = lz4_flex::block::compress_into(bytes, scratch).unwrap_or(bytes.len());
+            (bytes.len(), c)
+        } else {
+            let mut s = 0usize;
+            let mut c = 0usize;
             for start in [0, bytes.len() / 2, bytes.len().saturating_sub(SAMPLE)] {
                 let sample = &bytes[start..(start + SAMPLE).min(bytes.len())];
-                sampled += sample.len();
-                compressed += lz4_flex::block::compress(sample).len();
+                s += sample.len();
+                c += lz4_flex::block::compress_into(sample, scratch).unwrap_or(sample.len());
             }
-            let ratio = (compressed as f64 / sampled as f64).min(1.0);
-            *total += bytes.len() as f64;
-            *saved += bytes.len() as f64 * (1.0 - ratio);
+            (s, c)
+        };
+        let ratio = (compressed as f64 / sampled as f64).min(1.0);
+        *total += bytes.len() as f64;
+        *saved += bytes.len() as f64 * (1.0 - ratio);
+    }
+    fn visit(data: &ArrayData, scratch: &mut [u8], total: &mut f64, saved: &mut f64) {
+        match data.data_type() {
+            DataType::Utf8 | DataType::Binary if data.buffers().len() >= 2 => {
+                let off_raw = data.buffers()[0].as_slice();
+                let s = data.offset() * 4;
+                let e = (data.offset() + data.len() + 1) * 4;
+                if e <= off_raw.len() {
+                    let offs = &off_raw[s..e];
+                    sample_slice(offs, scratch, total, saved);
+                    let first = i32::from_ne_bytes(offs[..4].try_into().expect("4 bytes")) as usize;
+                    let last =
+                        i32::from_ne_bytes(offs[offs.len() - 4..].try_into().expect("4 bytes"))
+                            as usize;
+                    let vals_raw = data.buffers()[1].as_slice();
+                    if first <= last && last <= vals_raw.len() {
+                        sample_slice(&vals_raw[first..last], scratch, total, saved);
+                    }
+                    return;
+                }
+            }
+            DataType::LargeUtf8 | DataType::LargeBinary if data.buffers().len() >= 2 => {
+                let off_raw = data.buffers()[0].as_slice();
+                let s = data.offset() * 8;
+                let e = (data.offset() + data.len() + 1) * 8;
+                if e <= off_raw.len() {
+                    let offs = &off_raw[s..e];
+                    sample_slice(offs, scratch, total, saved);
+                    let first = i64::from_ne_bytes(offs[..8].try_into().expect("8 bytes")) as usize;
+                    let last =
+                        i64::from_ne_bytes(offs[offs.len() - 8..].try_into().expect("8 bytes"))
+                            as usize;
+                    let vals_raw = data.buffers()[1].as_slice();
+                    if first <= last && last <= vals_raw.len() {
+                        sample_slice(&vals_raw[first..last], scratch, total, saved);
+                    }
+                    return;
+                }
+            }
+            _ => {}
+        }
+        let prim_slice = data
+            .data_type()
+            .primitive_width()
+            .map(|w| (data.offset() * w, (data.offset() + data.len()) * w));
+        for (bi, buffer) in data.buffers().iter().enumerate() {
+            let raw = buffer.as_slice();
+            let bytes = match prim_slice {
+                Some((s, e)) if bi == 0 && e <= raw.len() => &raw[s..e],
+                _ => raw,
+            };
+            sample_slice(bytes, scratch, total, saved);
         }
         for child in data.child_data() {
-            visit(child, total, saved);
+            visit(child, scratch, total, saved);
         }
     }
+    let mut scratch = vec![0u8; lz4_flex::block::get_maximum_output_size(SAMPLE)];
     let (mut total, mut saved) = (0.0, 0.0);
-    for column in batch.columns() {
-        visit(&column.to_data(), &mut total, &mut saved);
+    let cols = batch.columns();
+    let step = (cols.len() / MAX_SAMPLED_COLS).max(1);
+    for column in cols.iter().step_by(step) {
+        visit(&column.to_data(), &mut scratch, &mut total, &mut saved);
     }
     if total == 0.0 { 0.0 } else { saved / total }
+}
+
+/// Sink that only counts bytes written, used to measure exact uncompressed IPC size without
+/// allocating or copying data buffers.
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+    #[inline]
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        self.0 += buf.len();
+        Ok(())
+    }
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Exact byte length of `batch` encoded as an uncompressed Arrow IPC file.
+pub fn ipc_uncompressed_size(batch: &RecordBatch) -> Result<usize> {
+    let mut counter = CountingWriter(0);
+    let mut writer = FileWriter::try_new_with_options(
+        &mut counter,
+        &batch.schema(),
+        IpcWriteOptions::default(),
+    )?;
+    writer.write(batch)?;
+    writer.finish()?;
+    Ok(counter.0)
+}
+
+/// Stream `batch` as an uncompressed Arrow IPC file directly into `writer` (e.g. LMDB reserved
+/// space) without materializing an intermediate buffer.
+pub fn write_ipc_uncompressed(
+    batch: &RecordBatch,
+    writer: &mut dyn std::io::Write,
+) -> std::io::Result<()> {
+    let mut w =
+        FileWriter::try_new_with_options(writer, &batch.schema(), IpcWriteOptions::default())
+            .map_err(std::io::Error::other)?;
+    w.write(batch).map_err(std::io::Error::other)?;
+    w.finish().map_err(std::io::Error::other)?;
+    Ok(())
 }
 
 pub fn encode_batch(batch: &RecordBatch, compression: Compression) -> Result<Bytes> {
@@ -279,14 +1119,25 @@ pub fn decode_batch(
 
 /// Decode a segment whose columns may view `bytes`; also returns the address range of
 /// `bytes`, for [`copy_aliased`].
+#[cfg(test)]
 pub fn decode_view(
     key: &str,
     bytes: Bytes,
     projection: Option<Vec<usize>>,
 ) -> Result<(RecordBatch, std::ops::Range<usize>)> {
+    decode_view_with(key, bytes, projection, &DecodeHints::default())
+}
+
+/// Like [`decode_view`], passing decode hints to Parquet segments.
+pub fn decode_view_with(
+    key: &str,
+    bytes: Bytes,
+    projection: Option<Vec<usize>>,
+    hints: &DecodeHints<'_>,
+) -> Result<(RecordBatch, std::ops::Range<usize>)> {
     let input = bytes.as_ptr() as usize..bytes.as_ptr() as usize + bytes.len();
     let batch = if is_parquet(&bytes) {
-        decode_parquet(key, bytes, projection)?
+        decode_parquet(key, bytes, projection, hints)?
     } else {
         decode_inner(key, bytes, projection)?
     };
@@ -393,6 +1244,36 @@ fn aliases(data: &ArrayData, input: &std::ops::Range<usize>) -> bool {
     aliases_any(data, std::slice::from_ref(input))
 }
 
+fn copy_data_deep(data: &ArrayData, ranges: &[std::ops::Range<usize>]) -> Result<ArrayData> {
+    if !aliases_any(data, ranges) {
+        return Ok(data.clone());
+    }
+    // `MutableArrayData` reuses a single dictionary's `values` child by reference; copy both the
+    // keys buffers and the dictionary values child so no storage views escape for categoricals.
+    if let DataType::Dictionary(key_dt, _) = data.data_type()
+        && data.child_data().len() == 1
+    {
+        let keys_data = ArrayData::builder((**key_dt).clone())
+            .len(data.len())
+            .offset(data.offset())
+            .buffers(data.buffers().to_vec())
+            .nulls(data.nulls().cloned())
+            .build()?;
+        let owned_keys = copy_data_deep(&keys_data, ranges)?;
+        let owned_vals = copy_data_deep(&data.child_data()[0], ranges)?;
+        return Ok(ArrayData::builder(data.data_type().clone())
+            .len(owned_keys.len())
+            .offset(owned_keys.offset())
+            .buffers(owned_keys.buffers().to_vec())
+            .nulls(owned_keys.nulls().cloned())
+            .child_data(vec![owned_vals])
+            .build()?);
+    }
+    let mut copy = MutableArrayData::new(vec![data], false, data.len());
+    copy.try_extend(0, 0, data.len())?;
+    Ok(copy.freeze())
+}
+
 /// Copy the columns of `batch` that view memory in any of `ranges` (sorted by start).
 pub fn copy_aliased_any(
     batch: RecordBatch,
@@ -409,9 +1290,7 @@ pub fn copy_aliased_any(
             if !aliases_any(&data, ranges) {
                 return Ok(column.clone());
             }
-            let mut copy = MutableArrayData::new(vec![&data], false, data.len());
-            copy.try_extend(0, 0, data.len())?;
-            Ok(make_array(copy.freeze()))
+            Ok(make_array(copy_data_deep(&data, ranges)?))
         })
         .collect::<Result<Vec<ArrayRef>>>()?;
     Ok(RecordBatch::try_new_with_options(
@@ -749,5 +1628,361 @@ mod parquet_tests {
         cut.extend_from_slice(b"PAR1");
         let err = decode_batch("k", Bytes::from(cut), None, true, None).unwrap_err();
         assert!(matches!(err, QdbError::Corrupt { .. }), "{err}");
+    }
+
+    #[test]
+    fn dictionary_pays_across_widths_and_patterns() {
+        let mut bits = vec![0u64; DICT_BITSET_WORDS];
+        let mut check = |arr: ArrayRef, want: bool, label: &str| {
+            assert_eq!(dictionary_pays_with(&arr, &mut bits), Some(want), "{label}");
+        };
+        // Exact boundary: 400 non-null -> limit = 100.
+        check(
+            Arc::new(UInt8Array::from_iter_values(
+                (0..400).map(|i| (i % 100) as u8),
+            )),
+            true,
+            "u8 at limit",
+        );
+        check(
+            Arc::new(UInt8Array::from_iter_values(
+                (0..400).map(|i| (i % 101) as u8),
+            )),
+            false,
+            "u8 above limit",
+        );
+        check(
+            Arc::new(UInt16Array::from_iter_values(
+                (0..400).map(|i| (i % 100) as u16),
+            )),
+            true,
+            "u16 at limit",
+        );
+        check(
+            Arc::new(UInt16Array::from_iter_values(
+                (0..400).map(|i| (i % 101) as u16),
+            )),
+            false,
+            "u16 above limit",
+        );
+        check(
+            Arc::new(Int32Array::from_iter_values((0..400).map(|i| i % 100))),
+            true,
+            "i32 at limit",
+        );
+        check(
+            Arc::new(Int32Array::from_iter_values((0..400).map(|i| i % 101))),
+            false,
+            "i32 above limit",
+        );
+        // Floats whose varying bits live in the top 16 bits (1.0, 2.0, ...).
+        check(
+            Arc::new(Float64Array::from_iter_values(
+                (0..400).map(|i| (i % 100) as f64),
+            )),
+            true,
+            "f64 at limit",
+        );
+        check(
+            Arc::new(Float64Array::from_iter_values(
+                (0..400).map(|i| (i % 101) as f64),
+            )),
+            false,
+            "f64 above limit",
+        );
+        // Monotonic and unsorted timestamps.
+        check(
+            Arc::new(TimestampNanosecondArray::from_iter_values(
+                (0..400_i64).map(|i| i / 4),
+            )),
+            true,
+            "monotonic ts at limit",
+        );
+        check(
+            Arc::new(TimestampNanosecondArray::from_iter_values(0..400_i64)),
+            false,
+            "monotonic ts unique",
+        );
+        check(
+            Arc::new(TimestampNanosecondArray::from_iter_values(
+                (0..400_i64).rev().map(|i| i % 100),
+            )),
+            true,
+            "unsorted ts at limit",
+        );
+        // Strings with nulls.
+        check(
+            Arc::new(StringArray::from_iter(
+                (0..1000).map(|i| (i % 2 == 0).then(|| format!("v{}", i % 100))),
+            )),
+            true,
+            "utf8 nullable low card",
+        );
+        check(
+            Arc::new(StringArray::from_iter(
+                (0..1000).map(|i| (i % 2 == 0).then(|| format!("v{i}"))),
+            )),
+            false,
+            "utf8 nullable high card",
+        );
+    }
+
+    #[test]
+    fn ipc_uncompressed_streaming_matches_encode_batch_byte_for_byte() {
+        let base = RecordBatch::try_from_iter(vec![
+            (
+                "f",
+                Arc::new(Float64Array::from(vec![
+                    Some(1.0),
+                    None,
+                    Some(f64::NAN),
+                    Some(4.0),
+                    Some(5.0),
+                ])) as ArrayRef,
+            ),
+            (
+                "s",
+                Arc::new(StringArray::from(vec![
+                    Some("a"),
+                    Some("bb"),
+                    None,
+                    Some("ccc"),
+                    Some(""),
+                ])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        for batch in [
+            base.clone(),
+            base.slice(1, 3),
+            RecordBatch::new_empty(base.schema()),
+        ] {
+            let expected = encode_batch(&batch, Compression::None).unwrap();
+            let size = ipc_uncompressed_size(&batch).unwrap();
+            assert_eq!(size, expected.len());
+            let mut out = Vec::with_capacity(size);
+            write_ipc_uncompressed(&batch, &mut out).unwrap();
+            assert_eq!(out, expected.as_ref());
+        }
+    }
+
+    #[test]
+    fn decode_parquet_filtered_preserves_dicts_windows_and_empty_matches() {
+        use arrow_array::cast::AsArray;
+        let words = ["AAA", "BBB", "CCC", "DDD"];
+        let ticker: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..2000).map(|i| words[i % words.len()]),
+        ));
+        let payload: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..2000).map(|i| format!("row-{i:04}")),
+        ));
+        let qty: ArrayRef = Arc::new(Int64Array::from_iter_values(0..2000_i64));
+        let batch = RecordBatch::try_from_iter(vec![
+            ("ticker", ticker),
+            ("payload", payload),
+            ("qty", qty),
+        ])
+        .unwrap();
+        let (bytes, enc) = encode_segment(&batch, Compression::Lz4).unwrap();
+        assert_eq!(enc, SegmentEncoding::Parquet);
+
+        let cols = [0, 1, 2];
+        let targets = [DataType::LargeUtf8, DataType::LargeUtf8, DataType::Int64];
+        // Filter on `ticker == "AAA"` over window `(100, 400)` keeping dict on output col 0.
+        let kept = decode_parquet_filtered(
+            "k",
+            bytes.clone(),
+            &cols,
+            &targets,
+            &[0],
+            Some((100, 400)),
+            &[0],
+            &[DataType::LargeUtf8],
+            &[0],
+            &|b| {
+                let d = b.column(0).as_dictionary::<arrow_array::types::Int32Type>();
+                let v = d.values().as_string::<i32>();
+                Ok(BooleanArray::from_iter(
+                    d.keys()
+                        .values()
+                        .iter()
+                        .map(|&k| Some(v.value(k as usize) == "AAA")),
+                ))
+            },
+        )
+        .unwrap();
+        assert_eq!(kept.num_rows(), 100);
+        assert!(matches!(
+            kept.column(0).data_type(),
+            DataType::Dictionary(..)
+        ));
+        assert_eq!(kept.column(1).data_type(), &DataType::LargeUtf8);
+        assert_eq!(
+            kept.column(2)
+                .as_primitive::<arrow_array::types::Int64Type>()
+                .value(0),
+            100
+        );
+        assert_eq!(
+            kept.column(2)
+                .as_primitive::<arrow_array::types::Int64Type>()
+                .value(99),
+            496
+        );
+
+        // Empty match returns 0 rows with requested target types.
+        let empty = decode_parquet_filtered(
+            "k",
+            bytes.clone(),
+            &cols,
+            &targets,
+            &[],
+            None,
+            &[0],
+            &[DataType::LargeUtf8],
+            &[0],
+            &|b| Ok(BooleanArray::from(vec![false; b.num_rows()])),
+        )
+        .unwrap();
+        assert_eq!(empty.num_rows(), 0);
+        assert_eq!(empty.column(0).data_type(), &DataType::LargeUtf8);
+
+        // Nullable mask from `eval_mask` treats nulls as false without panicking.
+        let nullable = decode_parquet_filtered(
+            "k",
+            bytes.clone(),
+            &cols,
+            &targets,
+            &[],
+            None,
+            &[0],
+            &[DataType::LargeUtf8],
+            &[0],
+            &|b| {
+                Ok(BooleanArray::from_iter(
+                    (0..b.num_rows()).map(|i| if i % 2 == 0 { None } else { Some(i == 1) }),
+                ))
+            },
+        )
+        .unwrap();
+        assert_eq!(nullable.num_rows(), 1);
+
+        // Out-of-bounds and unsorted projections return errors instead of panicking/misaligning.
+        let oob = decode_parquet_filtered(
+            "k",
+            bytes.clone(),
+            &[0, 99],
+            &[DataType::LargeUtf8, DataType::Int64],
+            &[],
+            None,
+            &[0],
+            &[DataType::LargeUtf8],
+            &[],
+            &|b| Ok(BooleanArray::from(vec![true; b.num_rows()])),
+        );
+        assert!(matches!(oob, Err(QdbError::Corrupt { .. })));
+        let unsorted = decode_parquet_filtered(
+            "k",
+            bytes,
+            &[2, 0],
+            &[DataType::Int64, DataType::LargeUtf8],
+            &[],
+            None,
+            &[0],
+            &[DataType::LargeUtf8],
+            &[],
+            &|b| Ok(BooleanArray::from(vec![true; b.num_rows()])),
+        );
+        assert!(matches!(unsorted, Err(QdbError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn small_monotonic_timestamp_and_zstd_parquet_threshold() {
+        use arrow_array::TimestampNanosecondArray;
+        let mut bits = vec![0u64; DICT_BITSET_WORDS];
+        for n in 1..=3 {
+            let ts: ArrayRef = Arc::new(TimestampNanosecondArray::from_iter_values(
+                (0..n).map(|i| i as i64 * 1_000),
+            ));
+            assert_eq!(dictionary_pays_with(&ts, &mut bits), Some(false));
+        }
+
+        // On Zstd, a segment with one low-cardinality flag and an incompressible/random-walk
+        // i64 column where Parquet saves <10% over Zstd IPC must stay IPC.
+        let n = 20_000usize;
+        let flag = Int64Array::from_iter_values((0..n).map(|i| (i % 2) as i64));
+        let mut x = 0i64;
+        let walk = Int64Array::from_iter_values((0..n).map(|i| {
+            x = x.wrapping_add(((i as i64).wrapping_mul(1103515245) >> 16) & 0xff);
+            x
+        }));
+        let rb = RecordBatch::try_from_iter(vec![
+            ("flag", Arc::new(flag) as ArrayRef),
+            ("walk", Arc::new(walk) as ArrayRef),
+        ])
+        .unwrap();
+        let seg = encode_segment_for_write(&rb, Compression::Zstd, false).unwrap();
+        let ipc_zstd = encode_batch(&rb, Compression::Zstd).unwrap();
+        let pq_only = encode_parquet(&rb, Compression::Zstd, &[Some(true), Some(false)]).unwrap();
+        assert!(
+            (pq_only.len() as f64) > ipc_zstd.len() as f64 * (1.0 - MIN_PARQUET_SAVING),
+            "test fixture expected Parquet savings < 10%: pq={} vs ipc={}",
+            pq_only.len(),
+            ipc_zstd.len()
+        );
+        assert_eq!(seg.encoding(), SegmentEncoding::Ipc);
+
+        // Parquet column whose dictionary exceeds the 1 MiB dictionary page limit emits a
+        // dictionary page for early data pages and falls back to PLAIN for later pages;
+        // `override_parquet_metadata` must detect the mixed encoding mask and skip Dictionary.
+        let n_big = 25_000usize;
+        let big_strs: Vec<String> = (0..n_big)
+            .map(|i| {
+                // First 12k rows repeat 100 short keys (written to a dictionary page), then
+                // later rows introduce 2,000 distinct 800-byte strings (> 1 MiB) forcing PLAIN.
+                if i < 12_000 {
+                    format!("short-{}", i % 100)
+                } else {
+                    format!("big-{:04}-{}", i % 2_000, "x".repeat(800))
+                }
+            })
+            .collect();
+        let big_rb = RecordBatch::try_from_iter(vec![(
+            "s",
+            Arc::new(arrow_array::LargeStringArray::from_iter_values(
+                big_strs.iter().map(String::as_str),
+            )) as ArrayRef,
+        )])
+        .unwrap();
+        let props = WriterProperties::builder()
+            .set_compression(ParquetCompression::LZ4_RAW)
+            .set_write_batch_size(2_000)
+            .set_data_page_row_count_limit(4_000)
+            .build();
+        let mut pq_buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut pq_buf, big_rb.schema(), Some(props)).unwrap();
+        writer.write(&big_rb).unwrap();
+        writer.close().unwrap();
+        let big_pq = Bytes::from(pq_buf);
+        let meta = ArrowReaderMetadata::load(&big_pq, ArrowReaderOptions::new()).unwrap();
+        let cc = meta.metadata().row_group(0).column(0);
+        assert!(
+            cc.dictionary_page_offset().is_some(),
+            "expected a dictionary page before PLAIN fallback"
+        );
+        assert!(
+            cc.page_encoding_stats_mask().is_some_and(|m| {
+                !m.is_only(Encoding::RLE_DICTIONARY) && !m.is_only(Encoding::PLAIN_DICTIONARY)
+            }),
+            "expected mixed dictionary + PLAIN data pages"
+        );
+        let hints = DecodeHints {
+            target_types: Some(&[DataType::LargeUtf8]),
+            dict_positions: &[0],
+        };
+        let (decoded, _) = decode_view_with("big_dict_fallback", big_pq, Some(vec![0]), &hints)
+            .expect("dictionary fallback column must decode cleanly");
+        assert_eq!(decoded.num_rows(), n_big);
+        assert_eq!(decoded.column(0).data_type(), &DataType::LargeUtf8);
     }
 }

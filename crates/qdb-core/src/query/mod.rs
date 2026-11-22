@@ -29,15 +29,20 @@ use arrow_schema::{Field, Schema, SchemaRef};
 use arrow_select::filter::filter_record_batch;
 use serde_json::Value as Json;
 
+use crate::codec;
 use crate::error::{QdbError, Result};
 use crate::frame;
-use crate::library::{AsOf, Library, ReadOptions, ReadPlan, RowRange, Scan, join_error};
+use crate::library::{
+    AsOf, Library, ReadOptions, ReadPlan, RowRange, Scan, SliceFilter, join_error,
+};
 use crate::model::VersionRecord;
 use agg::{AggFn, AggSpec, Aggregator, Buckets, Keying};
 use expr::{CmpOp, Expr, LogicOp, Scalar};
 
-/// Row slices fetched and processed per step.
+/// Row slices fetched and processed per step on non-pinned stores (or limited queries).
 const CHUNK_SLICES: usize = 32;
+/// Row slices per step on zero-copy LMDB scans (views hold no heap copy).
+const LMDB_CHUNK_SLICES: usize = 64;
 
 #[derive(Debug, Clone)]
 enum Origin {
@@ -92,6 +97,9 @@ pub struct QueryResult {
     /// Stored position of the first row when only positional clauses selected the rows, so a
     /// RangeIndex result can keep the labels a plain read would give.
     pub first_row: Option<u64>,
+    /// Address ranges of storage memory the batches may view (only when requested with
+    /// `allow_views` on stores whose values pin storage), sorted by start.
+    pub view_ranges: Vec<std::ops::Range<usize>>,
 }
 
 fn invalid(msg: impl Into<String>) -> QdbError {
@@ -281,7 +289,7 @@ fn rowwise(clause: &Clause, index: Option<&str>, batch: RecordBatch) -> Result<R
         }
         Clause::DateRange(lo, hi) => {
             let index = index.ok_or_else(|| invalid("date_range needs a timeseries index"))?;
-            let ns = frame::index_ns(column(&batch, index)?.as_ref())?;
+            let ns = frame::index_values(column(&batch, index)?.as_ref())?;
             let mask = BooleanArray::from_iter(ns.iter().map(|t| Some(lo <= t && t <= hi)));
             filter_record_batch(&batch, &mask)?
         }
@@ -430,16 +438,38 @@ impl Sink {
     }
 
     /// Run row-wise `prefix` over `batches` and take in the results. Aggregation runs one
-    /// partial aggregate per core, merged in row order.
+    /// partial aggregate per core, merged in row order. When `view_ranges` is non-empty and
+    /// `copy_views` is true, any kept column that still aliases storage memory is copied out in
+    /// parallel before returning so the LMDB read transaction is never held past this chunk.
     fn consume(
         &mut self,
         prefix: &[Clause],
         index: Option<&str>,
         batches: Vec<RecordBatch>,
+        view_ranges: &[std::ops::Range<usize>],
+        copy_views: bool,
     ) -> Result<()> {
         match self {
             Sink::Collect { .. } => {
-                for b in rowwise_parallel(prefix, index, batches)? {
+                let need_copy = copy_views && !view_ranges.is_empty();
+                let processed = if prefix.is_empty() && !need_copy {
+                    batches
+                } else {
+                    let parts = parallel_parts(batches, |part| {
+                        part.into_iter()
+                            .map(|b| {
+                                let b = rowwise_all(prefix, index, b)?;
+                                if need_copy {
+                                    codec::copy_aliased_any(b, view_ranges)
+                                } else {
+                                    Ok(b)
+                                }
+                            })
+                            .collect::<Result<Vec<_>>>()
+                    })?;
+                    parts.into_iter().flatten().collect()
+                };
+                for b in processed {
                     self.push(b)?;
                 }
             }
@@ -462,6 +492,11 @@ impl Sink {
     /// Whether a `head(n)` sink already has its rows, so fetching can stop.
     fn satisfied(&self) -> bool {
         matches!(self, Sink::Collect { rows, limit: Some(n), .. } if rows >= n)
+    }
+
+    /// Whether this sink stops early once it has enough rows.
+    fn has_limit(&self) -> bool {
+        matches!(self, Sink::Collect { limit: Some(_), .. })
     }
 
     /// The collected rows, or the finished aggregate.
@@ -505,9 +540,9 @@ fn data_span(batches: &[RecordBatch], index: &str) -> Result<Option<(i64, i64)>>
     else {
         return Ok(None);
     };
-    let head = frame::index_ns(column(first, index)?.slice(0, 1).as_ref())?;
-    let tail = frame::index_ns(column(last, index)?.slice(last.num_rows() - 1, 1).as_ref())?;
-    Ok(Some((head[0], tail[0])))
+    let head = frame::index_bounds_ns(column(first, index)?.as_ref())?;
+    let tail = frame::index_bounds_ns(column(last, index)?.as_ref())?;
+    Ok(head.zip(tail).map(|((h, _), (_, t))| (h, t)))
 }
 
 /// The aggregator for a group-by or resample clause, and the output's index column.
@@ -601,7 +636,7 @@ fn run_clauses(
                 let mut sink = Sink::Agg(a, None);
                 // Seed with an empty batch so an empty input still yields the right schema.
                 sink.push(RecordBatch::new_empty(frame.schema.clone()))?;
-                sink.consume(&[], index.as_deref(), input)?;
+                sink.consume(&[], index.as_deref(), input, &[], true)?;
                 frame = sink.finish()?;
                 index = new_index;
             }
@@ -761,31 +796,95 @@ fn select<'n>(frame: &mut Frame, names: impl Iterator<Item = &'n String>) -> Res
 }
 
 /// Stream the planned row slices through the row-wise `prefix` into `sink`, until it is
-/// satisfied. Returns the sink, the version read and the position in the symbol of the first
-/// row fetched (of the planned window when nothing was).
+/// satisfied. Returns the sink, the version read, the position in the symbol of the first row
+/// fetched (of the planned window when nothing was), and any kept storage view ranges.
 async fn stream(
     library: Library,
     plan: ReadPlan,
     prefix: Arc<Vec<Clause>>,
     index: Option<String>,
     mut sink: Sink,
-) -> Result<(Sink, VersionRecord, u64)> {
-    // Seed the sink with an empty batch so schemas are known even if nothing matches.
+    keep_views: bool,
+) -> Result<(Sink, VersionRecord, u64, Vec<std::ops::Range<usize>>)> {
+    // Seed the sink with an empty batch inline (0 rows; validates pushed filters and records
+    // schemas without a thread-pool round trip).
     let empty = RecordBatch::new_empty(plan.schema.clone());
-    let (p, ix) = (prefix.clone(), index.clone());
-    sink = blocking(move || {
-        sink.push(rowwise_all(&p, ix.as_deref(), empty)?)?;
-        Ok(sink)
-    })
-    .await?;
+    if let Some(sf) = &plan.slice_filter {
+        let _ = (sf.eval_mask)(&empty)?;
+    }
+    sink.push(rowwise_all(&prefix, index.as_deref(), empty)?)?;
+
     let window_start = plan.rows.0;
-    let mut scan = Scan::new(library, plan, CHUNK_SLICES);
+    let version = plan.version.clone();
+
+    // Fused parallel decode + aggregate for leading aggregations on LMDB (no `std::thread::scope`
+    // thread creation and no intermediate `Vec<RecordBatch>`).
+    if prefix.is_empty()
+        && let Sink::Agg(agg, _) = &mut sink
+    {
+        let plan_arc = Arc::new(plan);
+        if library.fuse_aggregate(&plan_arc, agg).await? {
+            return Ok((sink, version, window_start, Vec::new()));
+        }
+        let plan = Arc::try_unwrap(plan_arc)
+            .ok()
+            .expect("single owner after fuse_aggregate");
+        return stream_scan(library, plan, prefix, index, sink, keep_views).await;
+    }
+
+    stream_scan(library, plan, prefix, index, sink, keep_views).await
+}
+
+async fn stream_scan(
+    library: Library,
+    plan: ReadPlan,
+    prefix: Arc<Vec<Clause>>,
+    index: Option<String>,
+    mut sink: Sink,
+    keep_views: bool,
+) -> Result<(Sink, VersionRecord, u64, Vec<std::ops::Range<usize>>)> {
+    let window_start = plan.rows.0;
+    let version = plan.version.clone();
+    if keep_views {
+        // Fetch the entire plan in ONE storage transaction so no earlier LMDB read transaction
+        // is ever held open while a subsequent chunk waits on `LmdbStorage::grow()`.
+        let total = plan.slices.len();
+        if total == 0 {
+            return Ok((sink, version, window_start, Vec::new()));
+        }
+        let fetched = library.fetch_planned(&plan, 0..total, true).await?;
+        let first_row = fetched.first_row;
+        let mut kept_ranges = fetched.view_ranges;
+        let (p, ix) = (prefix.clone(), index.clone());
+        sink = blocking(move || {
+            sink.consume(&p, ix.as_deref(), fetched.batches, &[], false)?;
+            Ok(sink)
+        })
+        .await?;
+        if !kept_ranges.is_empty() {
+            kept_ranges.sort_unstable_by_key(|r| r.start);
+        }
+        return Ok((
+            sink,
+            version,
+            first_row.unwrap_or(window_start),
+            kept_ranges,
+        ));
+    }
+    let views = library.values_pin_storage();
+    let chunk_slices = if views && !sink.has_limit() {
+        LMDB_CHUNK_SLICES
+    } else {
+        CHUNK_SLICES
+    };
+    let mut scan = Scan::new_with_views(library, plan, chunk_slices, views);
     let mut first_row = None;
     while let Some(fetched) = scan.next_chunk().await? {
         first_row = first_row.or(fetched.first_row);
         let (p, ix) = (prefix.clone(), index.clone());
+        let ranges = fetched.view_ranges;
         sink = blocking(move || {
-            sink.consume(&p, ix.as_deref(), fetched.batches)?;
+            sink.consume(&p, ix.as_deref(), fetched.batches, &ranges, true)?;
             Ok(sink)
         })
         .await?;
@@ -793,11 +892,153 @@ async fn stream(
             break;
         }
     }
-    Ok((
-        sink,
-        scan.version().clone(),
-        first_row.unwrap_or(window_start),
-    ))
+    Ok((sink, version, first_row.unwrap_or(window_start), Vec::new()))
+}
+
+/// Whether the query needs the timeseries index column to be read from storage.
+/// A leading `groupby` whose clauses never reference the index (and with no `date_range`)
+/// does not use it at all.
+fn needs_index(
+    remaining: &[Clause],
+    first_agg: Option<usize>,
+    date_range: Option<(i64, i64)>,
+    index: Option<&str>,
+) -> bool {
+    let Some(ix) = index else {
+        return false;
+    };
+    if date_range.is_some() {
+        return true;
+    }
+    let Some(agg_pos) = first_agg else {
+        return true;
+    };
+    if !matches!(remaining[agg_pos], Clause::GroupBy(..)) {
+        return true;
+    }
+    let mut refs = Vec::new();
+    for clause in &remaining[..=agg_pos] {
+        match clause {
+            Clause::Filter(e) | Clause::Project(_, e) => e.columns(&mut refs),
+            Clause::GroupBy(c, aggs) => {
+                refs.push(c.clone());
+                refs.extend(aggs.iter().map(|a| a.column.clone()));
+            }
+            Clause::DateRange(..) => return true,
+            _ => {}
+        }
+    }
+    refs.iter().any(|c| c == ix)
+}
+
+/// If `prefix` begins with pure `Clause::Filter`s on a single-group, untrimmed plan, pull them
+/// out into a [`SliceFilter`] that runs inside segment decode (enabling Parquet late
+/// materialization and zero-copy IPC filtering).
+fn extract_slice_filter(
+    prefix: &mut Vec<Clause>,
+    schema: &Schema,
+    index_record: &crate::model::IndexRecord,
+    date_range: Option<(i64, i64)>,
+    row_range: Option<RowRange>,
+) -> Option<SliceFilter> {
+    if date_range.is_some() || row_range.is_some() || index_record.column_groups.len() != 1 {
+        return None;
+    }
+    let n_filters = prefix
+        .iter()
+        .take_while(|c| matches!(c, Clause::Filter(_)))
+        .count();
+    if n_filters == 0 {
+        return None;
+    }
+    let filters: Vec<Expr> = prefix[..n_filters]
+        .iter()
+        .map(|c| match c {
+            Clause::Filter(e) => e.clone(),
+            _ => unreachable!(),
+        })
+        .collect();
+    let mut names = Vec::new();
+    let mut dict_names = Vec::new();
+    for e in &filters {
+        e.columns(&mut names);
+        e.dict_columns(&mut dict_names);
+    }
+    let mut filter_fields: Vec<usize> = names
+        .iter()
+        .map(|n| schema.index_of(n).ok())
+        .collect::<Option<Vec<_>>>()?;
+    filter_fields.sort_unstable();
+    filter_fields.dedup();
+    if filter_fields.is_empty() {
+        return None;
+    }
+    let mut dict_fields: Vec<usize> = dict_names
+        .iter()
+        .filter_map(|n| schema.index_of(n).ok())
+        .filter(|f| filter_fields.contains(f))
+        .collect();
+    dict_fields.sort_unstable();
+    dict_fields.dedup();
+
+    // Remove the pushed filters from `prefix` so `stream` does not run them a second time.
+    prefix.drain(..n_filters);
+    let eval_mask: crate::library::MaskEval = Arc::new(move |batch: &RecordBatch| {
+        let len = batch.num_rows();
+        let mut mask = expr::mask(&expr::eval(&filters[0], batch)?, len)?;
+        if len == 0 {
+            // Validate all pushed filters against the schema on empty seeding batches.
+            for e in &filters[1..] {
+                let _ = expr::mask(&expr::eval(e, batch)?, 0)?;
+            }
+            return Ok(mask);
+        }
+        // Evaluate subsequent filters only on rows that survived earlier filters, matching
+        // sequential `rowwise_all` semantics (e.g. `q[q["e"] >= 0][q["x"] ** q["e"] > 3]`).
+        for e in &filters[1..] {
+            let kept = mask.true_count();
+            if kept == 0 {
+                break;
+            }
+            if kept == len {
+                mask = expr::mask(&expr::eval(e, batch)?, len)?;
+                continue;
+            }
+            let sub = filter_record_batch(batch, &mask)?;
+            let sub_mask = expr::mask(&expr::eval(e, &sub)?, kept)?;
+            let mut next = vec![false; len];
+            let mut j = 0;
+            for (i, slot) in next.iter_mut().enumerate() {
+                if mask.value(i) {
+                    *slot = sub_mask.value(j);
+                    j += 1;
+                }
+            }
+            mask = BooleanArray::from(next);
+        }
+        Ok(mask)
+    });
+    Some(SliceFilter {
+        filter_fields,
+        dict_fields,
+        eval_mask,
+    })
+}
+
+/// Stored schema positions that may stay dictionary-encoded throughout streaming (currently a
+/// leading `groupby` string key when no row-wise prefix transforms it).
+fn streaming_dict_fields(prefix: &[Clause], after: &[Clause], schema: &Schema) -> Vec<usize> {
+    if !prefix.is_empty() {
+        return Vec::new();
+    }
+    let Some(Clause::GroupBy(key_col, aggs)) = after.first() else {
+        return Vec::new();
+    };
+    // Only keep as dictionary if the key column is not also aggregated by another spec.
+    if aggs.iter().any(|a| a.column == *key_col) {
+        return Vec::new();
+    }
+    schema.index_of(key_col).into_iter().collect()
 }
 
 /// Output columns of a query without aggregation limited to `columns`: the requested columns
@@ -832,6 +1073,22 @@ impl Library {
         plan: &Json,
         columns: Option<&[String]>,
     ) -> Result<QueryResult> {
+        self.query_with_options(symbol, as_of, plan, columns, false, false)
+            .await
+    }
+
+    /// Like [`Library::query`], optionally keeping zero-copy storage views (when the entire read
+    /// fits in a single transaction with no post-stream clauses) and/or preserving dictionary
+    /// encoding on Parquet string output columns (for Python pandas < 3 reads).
+    pub async fn query_with_options(
+        &self,
+        symbol: &str,
+        as_of: &AsOf,
+        plan: &Json,
+        columns: Option<&[String]>,
+        allow_views: bool,
+        preserve_string_dicts: bool,
+    ) -> Result<QueryResult> {
         let clauses = parse_plan(plan)?;
         let version = self.resolve(symbol, as_of).await?;
         let (index_record, schema) = self.load_index(&version.index_key).await?;
@@ -861,6 +1118,7 @@ impl Library {
             _ => None,
         };
         let ctx = Ctx { span };
+        let include_index = needs_index(&remaining, first_agg, date_range, index.as_deref());
         let options = ReadOptions {
             as_of: AsOf::Version(version.version),
             columns: Some(read_columns(
@@ -868,16 +1126,39 @@ impl Library {
                 first_agg,
                 columns,
                 &stored,
-                index.as_deref(),
+                if include_index {
+                    index.as_deref()
+                } else {
+                    None
+                },
             )),
             date_range,
             row_range,
             allow_views: false,
         };
-        let read_plan = self.make_plan(symbol, version, index_record, schema, &options)?;
+        let mut read_plan = self.make_plan_with(
+            symbol,
+            version,
+            index_record,
+            schema.clone(),
+            &options,
+            include_index,
+        )?;
 
         let n_prefix = remaining.iter().take_while(|c| c.rowwise()).count();
         let after = remaining.split_off(n_prefix);
+        // Collected rows that no filter touched are a contiguous window of the symbol.
+        let has_prefix_filter = remaining
+            .iter()
+            .any(|c| matches!(c, Clause::Filter(_) | Clause::DateRange(..)));
+        let slice_filter = extract_slice_filter(
+            &mut remaining,
+            &schema,
+            &read_plan.index,
+            date_range,
+            row_range,
+        );
+        let mut dict_fields = streaming_dict_fields(&remaining, &after, &schema);
         let prefix = Arc::new(remaining);
         let (sink, tail) = sink_for(
             after,
@@ -886,30 +1167,83 @@ impl Library {
             &ctx,
             &read_plan.schema,
         )?;
+        let restore_schema = if preserve_string_dicts
+            && prefix.is_empty()
+            && tail.is_empty()
+            && preserves_schema
+            && matches!(sink, Sink::Collect { .. })
+        {
+            for &f in &read_plan.fields {
+                if matches!(
+                    schema.field(f).data_type(),
+                    arrow_schema::DataType::Utf8 | arrow_schema::DataType::LargeUtf8
+                ) && !dict_fields.contains(&f)
+                {
+                    dict_fields.push(f);
+                }
+            }
+            (!dict_fields.is_empty()).then(|| read_plan.schema.clone())
+        } else {
+            None
+        };
+        read_plan.dict_fields = dict_fields;
+        read_plan.slice_filter = slice_filter;
+
         let index_after = match &sink {
             Sink::Agg(_, new_index) => new_index.clone(),
             Sink::Collect { .. } => index.clone(),
         };
-        // Collected rows that no filter touched are a contiguous window of the symbol.
-        let window = matches!(sink, Sink::Collect { .. })
-            && !prefix
-                .iter()
-                .any(|c| matches!(c, Clause::Filter(_) | Clause::DateRange(..)));
+        let window = matches!(sink, Sink::Collect { .. }) && !has_prefix_filter;
+        // Keeping storage views fetches the entire plan in one LMDB transaction; only enable it
+        // when there are no unpushed row-wise filters left in `prefix` (otherwise a selective
+        // unpushed filter over multi-group slices would decode all slices before filtering,
+        // ignoring `Scan`'s chunk memory budget).
+        let has_unpushed_filter = prefix
+            .iter()
+            .any(|c| matches!(c, Clause::Filter(_) | Clause::DateRange(..)));
+        let keep_views = allow_views
+            && self.values_pin_storage()
+            && tail.is_empty()
+            && matches!(sink, Sink::Collect { .. })
+            && !sink.has_limit()
+            && !has_unpushed_filter
+            && read_plan.slices.len() <= LMDB_CHUNK_SLICES;
 
-        let (sink, version, window_start) =
-            stream(self.clone(), read_plan, prefix, index, sink).await?;
-        let (frame, index_out) = blocking(move || {
+        let (sink, version, window_start, view_ranges) =
+            stream(self.clone(), read_plan, prefix, index, sink, keep_views).await?;
+        let (frame, index_out) = if tail.is_empty() && matches!(sink, Sink::Collect { .. }) {
             let mut input = sink.finish()?;
+            if let Some(orig_schema) = restore_schema {
+                input.schema = orig_schema;
+            }
             if window {
                 input.first_row = Some(window_start);
             }
-            let (mut frame, index_out) = run_clauses(&tail, index_after, input, &ctx)?;
             if let Some(output) = output {
-                select(&mut frame, index_out.iter().chain(&output))?;
+                select(&mut input, index_after.iter().chain(&output))?;
             }
-            Ok((frame, index_out))
-        })
-        .await?;
+            (input, index_after)
+        } else {
+            blocking(move || {
+                let mut input = sink.finish()?;
+                if let Some(orig_schema) = restore_schema {
+                    input.schema = orig_schema;
+                }
+                if window {
+                    input.first_row = Some(window_start);
+                }
+                let (mut frame, index_out) = if tail.is_empty() {
+                    (input, index_after)
+                } else {
+                    run_clauses(&tail, index_after, input, &ctx)?
+                };
+                if let Some(output) = output {
+                    select(&mut frame, index_out.iter().chain(&output))?;
+                }
+                Ok((frame, index_out))
+            })
+            .await?
+        };
 
         Ok(QueryResult {
             version,
@@ -918,6 +1252,7 @@ impl Library {
             index: index_out,
             preserves_schema,
             first_row: frame.first_row,
+            view_ranges,
         })
     }
 }

@@ -9,7 +9,7 @@ use bytes::Bytes;
 use heed::types::{Bytes as RawBytes, Str};
 use heed::{CommitOrAbort, Database, Env, EnvOpenOptions, MdbError, RoTxn, WithoutTls};
 
-use crate::{PutMode, Result, Storage, StorageError};
+use crate::{PutMode, Result, Storage, StorageError, WriteValue};
 
 // Windows allocates the whole map on disk up front, so start small there; the map doubles
 // automatically when full.
@@ -129,18 +129,21 @@ impl LmdbStorage {
         F: Fn(&mut heed::RwTxn<'_>, &Database<'static, Str, RawBytes>) -> Result<(), TxnError>,
     {
         loop {
-            let attempt = {
+            let (observed_map_size, attempt) = {
                 let _guard = self
                     .inner
                     .resize_lock
                     .read()
                     .unwrap_or_else(|e| e.into_inner());
+                let observed = self.inner.env.info().map_size;
                 let mut wtxn = self.inner.env.write_txn().map_err(StorageError::backend)?;
-                op(&mut wtxn, &self.inner.db).and_then(|()| wtxn.commit().map_err(TxnError::from))
+                let res = op(&mut wtxn, &self.inner.db)
+                    .and_then(|()| wtxn.commit().map_err(TxnError::from));
+                (observed, res)
             };
             match attempt {
                 Ok(()) => return Ok(()),
-                Err(TxnError::MapFull) => self.grow(bytes)?,
+                Err(TxnError::MapFull) => self.grow(observed_map_size, bytes)?,
                 Err(TxnError::Other(e)) => return Err(e),
             }
         }
@@ -148,12 +151,17 @@ impl LmdbStorage {
 
     /// Grow the map to at least double its size and at least `2 * bytes` more, so one resize
     /// usually suffices (each resize needs a moment with no values held).
-    fn grow(&self, bytes: usize) -> Result<()> {
+    fn grow(&self, observed_map_size: usize, bytes: usize) -> Result<()> {
         let _guard = self
             .inner
             .resize_lock
             .write()
             .unwrap_or_else(|e| e.into_inner());
+        let old = self.inner.env.info().map_size;
+        if old > observed_map_size {
+            // Another writer already grew the map after our failed attempt; retry with it.
+            return Ok(());
+        }
         // Values returned by `get` pin read transactions; resizing needs none open.
         let start = Instant::now();
         while self.inner.pinned_readers.load(Ordering::Acquire) > 0 {
@@ -165,7 +173,6 @@ impl LmdbStorage {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
-        let old = self.inner.env.info().map_size;
         // LMDB requires a multiple of the page size; 1 MiB is a multiple of every page size.
         const ALIGN: usize = 1 << 20;
         let new_size = old
@@ -328,6 +335,75 @@ impl Storage for LmdbStorage {
             })
         })
         .await
+    }
+
+    async fn put_values(&self, items: Vec<(String, WriteValue, PutMode)>) -> Result<()> {
+        let this = self.clone();
+        let bytes = items.iter().map(|(k, v, _)| k.len() + v.len()).sum();
+        blocking(move || {
+            this.write_with(bytes, |wtxn, db| {
+                for (key, value, mode) in &items {
+                    match value {
+                        WriteValue::Bytes(bytes) => {
+                            if *mode != PutMode::Overwrite
+                                && mode.conflicts(db.get(wtxn, key)?, bytes)
+                            {
+                                return Err(StorageError::AlreadyExists(key.clone()).into());
+                            }
+                            db.put(wtxn, key, bytes)?;
+                        }
+                        WriteValue::Stream { len, write } => {
+                            if *mode != PutMode::Overwrite {
+                                let bytes = value.to_bytes().map_err(StorageError::backend)?;
+                                if mode.conflicts(db.get(wtxn, key)?, &bytes) {
+                                    return Err(StorageError::AlreadyExists(key.clone()).into());
+                                }
+                                db.put(wtxn, key, &bytes)?;
+                            } else {
+                                let expected = *len;
+                                db.put_reserved(wtxn, key, expected, |reserved| {
+                                    struct Counting<'a, W: ?Sized> {
+                                        inner: &'a mut W,
+                                        written: usize,
+                                    }
+                                    impl<W: std::io::Write + ?Sized> std::io::Write for Counting<'_, W> {
+                                        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                                            let n = self.inner.write(buf)?;
+                                            self.written += n;
+                                            Ok(n)
+                                        }
+                                        fn flush(&mut self) -> std::io::Result<()> {
+                                            self.inner.flush()
+                                        }
+                                    }
+                                    let mut cw = Counting {
+                                        inner: reserved,
+                                        written: 0,
+                                    };
+                                    write(&mut cw)?;
+                                    if cw.written != expected {
+                                        return Err(std::io::Error::new(
+                                            std::io::ErrorKind::InvalidData,
+                                            format!(
+                                                "streaming writer produced {} bytes, expected {expected}",
+                                                cw.written
+                                            ),
+                                        ));
+                                    }
+                                    Ok(())
+                                })?;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    fn supports_streaming_writes(&self) -> bool {
+        true
     }
 
     fn values_pin_storage(&self) -> bool {

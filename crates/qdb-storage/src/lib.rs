@@ -15,6 +15,8 @@ mod object;
 mod uri;
 
 use std::fmt::Debug;
+use std::io::Write;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -54,6 +56,51 @@ impl PutMode {
             (Self::Overwrite, _) | (_, None) => false,
             (Self::CreateNew, Some(_)) => true,
             (Self::CreateIdempotent, Some(existing)) => existing != value,
+        }
+    }
+}
+
+/// Repeatable writer used by [`WriteValue::Stream`] to write directly into reserved storage
+/// space (e.g. LMDB `MDB_RESERVE`). Must write the exact byte count declared in `len` on every
+/// invocation because transactional stores may retry after growing the map.
+pub type WriteFn = Arc<dyn Fn(&mut dyn Write) -> std::io::Result<()> + Send + Sync>;
+
+/// Payload for [`Storage::put_values`]: materialized bytes or a direct streaming writer.
+#[derive(Clone)]
+pub enum WriteValue {
+    Bytes(Bytes),
+    Stream { len: usize, write: WriteFn },
+}
+
+impl WriteValue {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Bytes(b) => b.len(),
+            Self::Stream { len, .. } => *len,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn to_bytes(&self) -> std::io::Result<Bytes> {
+        match self {
+            Self::Bytes(b) => Ok(b.clone()),
+            Self::Stream { len, write } => {
+                let mut buf = Vec::with_capacity(*len);
+                write(&mut buf)?;
+                if buf.len() != *len {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "streaming writer produced {} bytes, expected {len}",
+                            buf.len()
+                        ),
+                    ));
+                }
+                Ok(buf.into())
+            }
         }
     }
 }
@@ -148,6 +195,22 @@ pub trait Storage: Send + Sync + Debug {
             self.put(&key, value, mode).await?;
         }
         Ok(())
+    }
+
+    /// Write several objects whose payloads may stream directly into reserved storage space
+    /// (avoiding an intermediate buffer copy on backends that support it).
+    async fn put_values(&self, items: Vec<(String, WriteValue, PutMode)>) -> Result<()> {
+        let materialized = items
+            .into_iter()
+            .map(|(k, v, mode)| Ok((k, v.to_bytes().map_err(StorageError::backend)?, mode)))
+            .collect::<Result<Vec<_>>>()?;
+        self.put_many(materialized).await
+    }
+
+    /// True when [`Storage::put_values`] streams [`WriteValue::Stream`] directly into storage
+    /// without materializing an intermediate buffer.
+    fn supports_streaming_writes(&self) -> bool {
+        false
     }
 
     /// True when returned values borrow backend resources (LMDB: an open read transaction

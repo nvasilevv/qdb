@@ -1569,6 +1569,218 @@ async fn view_reads_use_a_single_transaction() {
     );
 }
 
+/// View-keeping queries over wide symbols whose estimated decoded size exceeds one `Scan` chunk
+/// (256 MiB) must still fetch everything in a single LMDB transaction so they can never deadlock
+/// against a concurrent map resize.
+#[tokio::test(flavor = "multi_thread")]
+async fn view_queries_use_a_single_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(CountingStorage {
+        inner: qdb_core::storage::open(&format!("lmdb://{}", dir.path().display())).unwrap(),
+        get_many_calls: Default::default(),
+    });
+    let arctic = Arctic::with_storage(storage.clone());
+    let lib = arctic
+        .create_library(
+            "lib",
+            LibraryOptions {
+                rows_per_segment: 50_000,
+                columns_per_segment: 127,
+                compression: Compression::Lz4,
+            },
+        )
+        .await
+        .unwrap();
+    // 100 string columns * 32 assumed bytes/col * 100_000 rows = 320 MB > 256 MiB chunk_bytes,
+    // across 2 slices (<= 64). Constant strings compress to kilobytes in Parquet.
+    let n = 100_000usize;
+    let mut fields = vec![Field::new("id", DataType::Int64, false)];
+    let mut cols: Vec<ArrayRef> = vec![Arc::new(Int64Array::from_iter_values(0..n as i64))];
+    let s_col: ArrayRef = Arc::new(StringArray::from(vec!["x"; n]));
+    for i in 0..100 {
+        fields.push(Field::new(format!("s{i}"), DataType::Utf8, false));
+        cols.push(s_col.clone());
+    }
+    let schema = Arc::new(Schema::new(fields));
+    let batch = RecordBatch::try_new(schema.clone(), cols).unwrap();
+    lib.write(
+        "wide_str",
+        InputTable {
+            schema,
+            batches: vec![batch],
+        },
+        WriteOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    let plan = serde_json::json!({"clauses": [{"type": "filter", "expr": {
+        "op": "gt", "args": [{"col": "id"}, {"value": 99_990}]
+    }}]});
+    let before = storage
+        .get_many_calls
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let res = lib
+        .query_with_options("wide_str", &AsOf::Latest, &plan, None, true, false)
+        .await
+        .unwrap();
+    let calls = storage
+        .get_many_calls
+        .load(std::sync::atomic::Ordering::SeqCst)
+        - before;
+    assert_eq!(
+        res.batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        9
+    );
+    assert_eq!(
+        calls, 1,
+        "view-mode queries must fetch all slices in a single LMDB transaction"
+    );
+
+    // An unpushed filter (multi-column-group symbol) must NOT bypass Scan chunking when
+    // estimated decoded size exceeds one chunk, even with `allow_views = true`.
+    let lib_mg = arctic
+        .create_library(
+            "lib_mg",
+            LibraryOptions {
+                rows_per_segment: 50_000,
+                columns_per_segment: 50,
+                compression: Compression::Lz4,
+            },
+        )
+        .await
+        .unwrap();
+    let mut fields2 = vec![Field::new("id", DataType::Int64, false)];
+    let mut cols2: Vec<ArrayRef> = vec![Arc::new(Int64Array::from_iter_values(0..n as i64))];
+    for i in 0..100 {
+        fields2.push(Field::new(format!("s{i}"), DataType::Utf8, false));
+        cols2.push(s_col.clone());
+    }
+    let schema2 = Arc::new(Schema::new(fields2));
+    let batch2 = RecordBatch::try_new(schema2.clone(), cols2).unwrap();
+    lib_mg
+        .write(
+            "wide_mg",
+            InputTable {
+                schema: schema2,
+                batches: vec![batch2],
+            },
+            WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+    let before_mg = storage
+        .get_many_calls
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let res_mg = lib_mg
+        .query_with_options("wide_mg", &AsOf::Latest, &plan, None, true, false)
+        .await
+        .unwrap();
+    let calls_mg = storage
+        .get_many_calls
+        .load(std::sync::atomic::Ordering::SeqCst)
+        - before_mg;
+    assert_eq!(
+        res_mg
+            .batches
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum::<usize>(),
+        9
+    );
+    assert!(
+        calls_mg >= 2,
+        "unpushed filters must stream in bounded Scan chunks, got {calls_mg} get_many calls"
+    );
+}
+
+/// A failing upload on a non-batched store must stop spawning unstarted segment jobs and clean up
+/// any segments already uploaded, rather than uploading every remaining segment.
+#[tokio::test(flavor = "multi_thread")]
+async fn write_segments_cancels_remaining_uploads_and_cleans_up_on_error() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct FailingPutStorage {
+        inner: Arc<dyn qdb_core::storage::Storage>,
+        puts: AtomicUsize,
+        fail_at: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl qdb_core::storage::Storage for FailingPutStorage {
+        async fn get(&self, key: &str) -> qdb_core::storage::Result<Option<bytes::Bytes>> {
+            self.inner.get(key).await
+        }
+        async fn put(
+            &self,
+            key: &str,
+            value: bytes::Bytes,
+            mode: qdb_core::storage::PutMode,
+        ) -> qdb_core::storage::Result<()> {
+            if key.contains("/data/") {
+                let n = self.puts.fetch_add(1, Ordering::SeqCst);
+                if n >= self.fail_at {
+                    return Err(qdb_core::storage::StorageError::Backend(
+                        "injected upload failure".into(),
+                    ));
+                }
+            }
+            self.inner.put(key, value, mode).await
+        }
+        async fn delete(&self, key: &str) -> qdb_core::storage::Result<()> {
+            self.inner.delete(key).await
+        }
+        async fn delete_many(&self, keys: &[String]) -> qdb_core::storage::Result<()> {
+            self.inner.delete_many(keys).await
+        }
+        async fn list(&self, prefix: &str) -> qdb_core::storage::Result<Vec<String>> {
+            self.inner.list(prefix).await
+        }
+        fn prefers_batched_writes(&self) -> bool {
+            false
+        }
+        fn describe(&self) -> String {
+            "failing-put".into()
+        }
+    }
+
+    let inner = qdb_core::storage::open("mem://").unwrap();
+    let storage = Arc::new(FailingPutStorage {
+        inner: inner.clone(),
+        puts: AtomicUsize::new(0),
+        fail_at: 2,
+    });
+    let arctic = Arctic::with_storage(storage.clone());
+    let lib = arctic
+        .create_library(
+            "lib",
+            LibraryOptions {
+                rows_per_segment: 10,
+                columns_per_segment: 127,
+                compression: Compression::None,
+            },
+        )
+        .await
+        .unwrap();
+    // 60 segments (> IO_CONCURRENCY = 16); failure at the 3rd data PUT must stop early and clean up.
+    let err = lib
+        .write("sym", ts_frame(0, 600, 0), ts_options())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, QdbError::Storage(_)));
+    let put_attempts = storage.puts.load(Ordering::SeqCst);
+    assert!(
+        put_attempts <= 20,
+        "expected bounded PUT attempts after early failure, got {put_attempts} of 60"
+    );
+    let remaining_data = inner.list("lib/data/").await.unwrap();
+    assert!(
+        remaining_data.is_empty(),
+        "expected failed write to clean up uploaded segments, found {remaining_data:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn scan_streams_the_same_rows_as_read() {
     for (name, backend) in backends() {
