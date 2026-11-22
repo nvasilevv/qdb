@@ -7,6 +7,7 @@ use futures::{StreamExt, TryStreamExt};
 use qdb_storage::{ReadReservation, Storage, StorageError};
 
 use crate::codec;
+use crate::columnar;
 use crate::error::{QdbError, Result};
 use crate::frame;
 use crate::model::{IndexRecord, SegmentEncoding, SegmentEntry, VersionRecord};
@@ -289,6 +290,179 @@ struct GroupFilter {
     eval_mask: MaskEval,
 }
 
+/// A pinned zero-copy plan for decoding non-null fixed-width `QDB4` columnar segments directly
+/// into caller-owned output buffers (e.g. a pyarrow pool buffer), avoiding intermediate
+/// allocations, page faults, and redundant copies.
+pub struct DirectRead {
+    version: VersionRecord,
+    schema: SchemaRef,
+    first_row: u64,
+    total_rows: usize,
+    /// Width in bytes of each output column (same length as `schema.fields()`).
+    widths: Vec<usize>,
+    /// Per-slice pinned segment bytes, parsed headers, and per-group row windows.
+    slices: Vec<DirectSlice>,
+    /// For each output column `pos`: `(group_pos_in_slice, segment_col_idx)`.
+    col_map: Vec<(usize, usize)>,
+}
+
+struct DirectSlice {
+    /// Output row offset where this slice writes.
+    out_row: usize,
+    /// Number of output rows written by this slice across every group.
+    rows: usize,
+    /// Pinned `(key, bytes, header, win_first)` per needed group (same order as `col_map`'s group_pos).
+    groups: Vec<(String, bytes::Bytes, columnar::Header, usize)>,
+}
+
+/// Wrapper for passing disjoint raw destination slices across scoped worker threads.
+#[derive(Clone, Copy)]
+struct RawDest(*mut u8);
+
+// SAFETY: callers guarantee every `(slice, col)` writes to a strictly disjoint byte range inside
+// its column buffer, and `decode_into` joins every scoped thread before returning.
+unsafe impl Send for RawDest {}
+unsafe impl Sync for RawDest {}
+
+impl DirectRead {
+    pub fn version(&self) -> &VersionRecord {
+        &self.version
+    }
+
+    pub fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    pub fn first_row(&self) -> u64 {
+        self.first_row
+    }
+
+    pub fn total_rows(&self) -> usize {
+        self.total_rows
+    }
+
+    pub fn widths(&self) -> &[usize] {
+        &self.widths
+    }
+
+    /// Decode every output column directly into caller-provided destination buffers `dests` (which
+    /// may be uninitialized, e.g. from `pyarrow.allocate_buffer`).
+    ///
+    /// `dests[col]` must be `(ptr, byte_len)` with `byte_len == self.total_rows() * self.widths()[col]`
+    /// (or `(null, 0)` when `self.total_rows() == 0`).
+    ///
+    /// # Safety
+    /// Each `dests[col]` must point to a valid, uniquely owned, writable buffer of at least
+    /// `dests[col].1` bytes for the duration of this call, and buffers for distinct columns must
+    /// not overlap.
+    pub unsafe fn decode_into(&self, dests: &[(*mut u8, usize)]) -> Result<()> {
+        if dests.len() != self.widths.len() {
+            return Err(QdbError::invalid("DirectRead destination count mismatch"));
+        }
+        if self.total_rows == 0 {
+            return Ok(());
+        }
+        for (col, (&(ptr, len), &w)) in dests.iter().zip(&self.widths).enumerate() {
+            if len != self.total_rows * w || (len > 0 && ptr.is_null()) {
+                return Err(QdbError::invalid(format!(
+                    "DirectRead destination {col} length or pointer invalid"
+                )));
+            }
+        }
+        let raw_dests: Vec<RawDest> = dests.iter().map(|&(p, _)| RawDest(p)).collect();
+        // Build flat `(slice_idx, out_col)` work units so both tall (many slices) and wide (many
+        // columns) reads parallelize evenly across cores.
+        let mut units: Vec<(usize, usize)> =
+            Vec::with_capacity(self.slices.len() * self.widths.len());
+        for (s_idx, slice) in self.slices.iter().enumerate() {
+            if slice.rows == 0 {
+                continue;
+            }
+            for col in 0..self.widths.len() {
+                units.push((s_idx, col));
+            }
+        }
+        if units.is_empty() {
+            return Ok(());
+        }
+        let total_bytes: usize = self.widths.iter().sum::<usize>() * self.total_rows;
+        let run_unit = |s_idx: usize, col: usize| -> Result<()> {
+            let slice = &self.slices[s_idx];
+            let (g_pos, seg_col) = self.col_map[col];
+            let (ref key, ref bytes, ref header, win_first) = slice.groups[g_pos];
+            let entry = header.columns[seg_col];
+            let field = header.schema.field(seg_col);
+            let payload =
+                &bytes[entry.offset as usize..entry.offset as usize + entry.length as usize];
+            let width = self.widths[col];
+            let byte_off = slice.out_row * width;
+            let byte_len = slice.rows * width;
+            let RawDest(base) = raw_dests[col];
+            // SAFETY: distinct `(s_idx, col)` map to strictly disjoint `[byte_off..byte_off+byte_len)`
+            // within column `col`'s buffer, bounded by `self.total_rows * width`, and `MaybeUninit<u8>`
+            // permits writing directly into uninitialized memory without UB.
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(
+                    base.add(byte_off).cast::<std::mem::MaybeUninit<u8>>(),
+                    byte_len,
+                )
+            };
+            let ok = columnar::decode_fixed_column_into(
+                key,
+                entry,
+                field,
+                payload,
+                header.num_rows,
+                (win_first, slice.rows),
+                dst,
+            )?;
+            if !ok {
+                return Err(QdbError::corrupt(key, "unexpected non-direct column"));
+            }
+            Ok(())
+        };
+
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(units.len());
+        if workers <= 1 || total_bytes <= INLINE_DECODE_BYTES {
+            for &(s_idx, col) in &units {
+                run_unit(s_idx, col)?;
+            }
+            return Ok(());
+        }
+
+        let per = units.len().div_ceil(workers);
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers);
+            for chunk in units.chunks(per) {
+                handles.push(s.spawn(move || -> Result<()> {
+                    for &(s_idx, col) in chunk {
+                        run_unit(s_idx, col)?;
+                    }
+                    Ok(())
+                }));
+            }
+            let mut first_err: Option<QdbError> = None;
+            for h in handles {
+                match h.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                    Err(p) => std::panic::resume_unwind(p),
+                }
+            }
+            match first_err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        })
+    }
+}
+
 /// One segment file to fetch and decode for [`Library::fetch_slices`], and the row slices
 /// (whole file or windows of it) that use it. Each file is decoded once per read.
 struct FileJob {
@@ -310,8 +484,12 @@ impl FileJob {
     fn new(segment: &SegmentEntry, group: &GroupRead, rows: usize) -> Self {
         let ranged = segment.size.filter(|&size| {
             group.range_share.is_some()
-                && segment.encoding == SegmentEncoding::Ipc
                 && size >= RANGE_READ_MIN_BYTES
+                && match segment.encoding {
+                    SegmentEncoding::Columnar => true,
+                    SegmentEncoding::Ipc => group.ipc_laid_out,
+                    SegmentEncoding::Parquet => false,
+                }
         });
         let estimate = match (ranged, segment.size) {
             (Some(size), _) => {
@@ -352,6 +530,8 @@ struct GroupRead {
     row_bytes: usize,
     /// When the columns can be read as byte ranges, the share of each file they take.
     range_share: Option<f64>,
+    /// Whether all fields in this group have fixed IPC buffer counts (`partial::laid_out`).
+    ipc_laid_out: bool,
 }
 
 /// Where the schema positions a fetch reads live in an index's segment files.
@@ -425,14 +605,12 @@ impl ColumnPlan {
                 let file_fields: Vec<usize> =
                     has_index.then_some(0).into_iter().chain(stored).collect();
                 let row_bytes = row_width(schema, file_fields.iter().copied());
+                let ipc_laid_out = file_fields
+                    .iter()
+                    .all(|&f| partial::laid_out(&schema.fields()[f]));
                 let range_share = range_reads
                     .then(|| row_width(schema, read.iter().copied()) as f64 / row_bytes as f64)
-                    .filter(|share| {
-                        *share <= RANGE_READ_MAX_SHARE
-                            && file_fields
-                                .iter()
-                                .all(|&f| partial::laid_out(&schema.fields()[f]))
-                    });
+                    .filter(|share| *share <= RANGE_READ_MAX_SHARE);
                 let group = GroupRead {
                     cols,
                     target_types,
@@ -440,6 +618,7 @@ impl ColumnPlan {
                     filter,
                     row_bytes,
                     range_share,
+                    ipc_laid_out,
                 };
                 Ok((g, group))
             })
@@ -548,7 +727,11 @@ async fn fetch_ranges(
                     .ok_or_else(|| QdbError::corrupt(key, "segment is missing"))?;
                 return Ok(Payload::Ranges(layout, pieces));
             }
-            partial::Head::NeedMore(n) if want < size => want = n.min(size),
+            partial::Head::NeedMore(n)
+                if head[0].len() == want as usize && n > want && want < size =>
+            {
+                want = n.min(size);
+            }
             partial::Head::NeedMore(_) | partial::Head::Unsupported => {
                 return Ok(Payload::Whole(storage.get(key).await?));
             }
@@ -645,6 +828,7 @@ fn cast_decoded_batch(
 fn filter_ipc_batch(
     batch: RecordBatch,
     target_types: &[DataType],
+    dict_positions: &[usize],
     eval_mask: &(dyn Fn(&RecordBatch) -> Result<BooleanArray> + Sync),
 ) -> Result<RecordBatch> {
     // Cast only Null-typed (pre-evolution) columns before filter evaluation; `expr` handles
@@ -655,7 +839,7 @@ fn filter_ipc_batch(
         .zip(target_types)
         .any(|(c, w)| c.data_type() == &DataType::Null && w != &DataType::Null)
     {
-        cast_decoded_batch(batch, target_types, &[])?
+        cast_decoded_batch(batch, target_types, dict_positions)?
     } else {
         batch
     };
@@ -676,7 +860,7 @@ fn filter_ipc_batch(
     } else {
         arrow_select::filter::filter_record_batch(&eval_batch, &mask)?
     };
-    cast_decoded_batch(filtered, target_types, &[])
+    cast_decoded_batch(filtered, target_types, dict_positions)
 }
 
 /// Decode one file for all its uses, handling views of the fetched bytes as `views` says.
@@ -694,38 +878,66 @@ async fn decode_file(
         uses,
         ..
     } = job;
-    // A few bytes of Parquet can decode to megabytes, and pushed filters run CPU work, so
-    // neither decodes inline on the async worker.
+    // A few bytes of Parquet or a large QDB4 segment can decode to megabytes, and pushed filters
+    // run CPU work, so those always decode on the blocking pool. Small IPC segments and tiny QDB4
+    // segments (<= 4096 rows) decode inline to avoid a thread hop.
     let small = filter.is_none()
         && match &payload {
             Payload::Whole(Some(bytes)) => {
-                !codec::is_parquet(bytes) && bytes.len() < INLINE_DECODE_BYTES
+                if codec::is_parquet(bytes) {
+                    false
+                } else if let Some(n) = codec::columnar_num_rows(bytes) {
+                    n <= 4096 && bytes.len() < INLINE_DECODE_BYTES
+                } else {
+                    bytes.len() < INLINE_DECODE_BYTES
+                }
             }
             Payload::Whole(None) => true,
-            Payload::Ranges(_, pieces) => {
+            Payload::Ranges(partial::Layout::Columnar(h), pieces) => {
+                h.num_rows <= 4096
+                    && pieces.iter().map(bytes::Bytes::len).sum::<usize>() < INLINE_DECODE_BYTES
+            }
+            Payload::Ranges(partial::Layout::Ipc(_), pieces) => {
                 pieces.iter().map(bytes::Bytes::len).sum::<usize>() < INLINE_DECODE_BYTES
             }
         };
     let decode = move || -> Result<(Vec<Decoded>, Option<std::ops::Range<usize>>)> {
-        // Two-phase Parquet late materialization when a leading filter is pushed down.
+        // Two-phase late materialization on Parquet or QDB4 columnar segments when a leading
+        // filter is pushed down.
         if let (Some(gf), Payload::Whole(Some(bytes))) = (&filter, &payload)
-            && codec::is_parquet(bytes)
+            && (codec::is_parquet(bytes) || codec::is_columnar(bytes))
         {
+            let is_col = codec::is_columnar(bytes);
             let parts = uses
                 .into_iter()
                 .map(|(slice, group, window)| {
-                    let part = codec::decode_parquet_filtered(
-                        &key,
-                        bytes.clone(),
-                        &cols,
-                        &target_types,
-                        &dict_positions,
-                        window,
-                        &gf.filter_cols,
-                        &gf.filter_targets,
-                        &gf.filter_dict_positions,
-                        gf.eval_mask.as_ref(),
-                    )?;
+                    let part = if is_col {
+                        codec::decode_columnar_filtered(
+                            &key,
+                            bytes,
+                            &cols,
+                            &target_types,
+                            &dict_positions,
+                            window,
+                            &gf.filter_cols,
+                            &gf.filter_targets,
+                            &gf.filter_dict_positions,
+                            gf.eval_mask.as_ref(),
+                        )?
+                    } else {
+                        codec::decode_parquet_filtered(
+                            &key,
+                            bytes.clone(),
+                            &cols,
+                            &target_types,
+                            &dict_positions,
+                            window,
+                            &gf.filter_cols,
+                            &gf.filter_targets,
+                            &gf.filter_dict_positions,
+                            gf.eval_mask.as_ref(),
+                        )?
+                    };
                     Ok((slice, group, cols.clone(), part))
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -737,19 +949,40 @@ async fn decode_file(
             target_types: Some(&target_types),
             dict_positions: &dict_positions,
         };
-        let (batch, input) = match payload {
+        let single_window = (uses.len() == 1).then(|| uses[0].2).flatten();
+        let (batch, input, window_applied) = match payload {
             Payload::Whole(bytes) => {
                 let bytes = bytes.ok_or_else(|| QdbError::corrupt(&key, "segment is missing"))?;
-                codec::decode_view_with(&key, bytes, Some(cols.clone()), &hints)?
+                let col_win = codec::is_columnar(&bytes)
+                    .then_some(single_window)
+                    .flatten();
+                let (b, inp) =
+                    codec::decode_view_windowed(&key, bytes, Some(cols.clone()), &hints, col_win)?;
+                (b, inp, col_win.is_some())
             }
-            Payload::Ranges(layout, pieces) => layout.decode(&key, &cols, pieces)?,
+            Payload::Ranges(layout, pieces) => {
+                let col_win = matches!(layout, partial::Layout::Columnar(_))
+                    .then_some(single_window)
+                    .flatten();
+                let (b, inp) = layout.decode_with(&key, &cols, pieces, &hints, col_win)?;
+                (b, inp, col_win.is_some())
+            }
         };
         let mut parts = uses
             .into_iter()
             .map(|(slice, group, window)| {
-                let part = codec::apply_window(&key, &batch, window)?;
+                let part = if window_applied {
+                    batch.clone()
+                } else {
+                    codec::apply_window(&key, &batch, window)?
+                };
                 let part = match &filter {
-                    Some(gf) => filter_ipc_batch(part, &target_types, gf.eval_mask.as_ref())?,
+                    Some(gf) => filter_ipc_batch(
+                        part,
+                        &target_types,
+                        &dict_positions,
+                        gf.eval_mask.as_ref(),
+                    )?,
                     None => cast_decoded_batch(part, &target_types, &dict_positions)?,
                 };
                 Ok((slice, group, cols.clone(), part))
@@ -1157,10 +1390,21 @@ impl Library {
                     dict_positions: &dict_positions,
                 };
                 for (slice_idx, key, bytes, window) in chunk {
-                    let (decoded, _) =
-                        codec::decode_view_with(&key, bytes, Some((*cols).clone()), &hints)?;
-                    let windowed = codec::apply_window(&key, &decoded, window)?;
-                    drop(decoded);
+                    let col_win = codec::is_columnar(&bytes).then_some(window).flatten();
+                    let (decoded, _) = codec::decode_view_windowed(
+                        &key,
+                        bytes,
+                        Some((*cols).clone()),
+                        &hints,
+                        col_win,
+                    )?;
+                    let windowed = if col_win.is_some() {
+                        decoded
+                    } else {
+                        let w = codec::apply_window(&key, &decoded, window)?;
+                        drop(decoded);
+                        w
+                    };
                     let casted = cast_decoded_batch(windowed, &target_types, &dict_positions)?;
                     let ordered = if identity_order {
                         casted
@@ -1247,6 +1491,227 @@ impl Library {
             first_row,
             view_ranges,
         })
+    }
+
+    /// Prepare a zero-copy direct-decode plan for fixed-width non-null `QDB4` segments on pinned
+    /// stores (LMDB). Returns `Ok(None)` when the fast path does not apply (non-LMDB store,
+    /// non-columnar/nullable/variable-width columns, or schema-evolved segments).
+    /// Try to prepare a [`DirectRead`] when `accept_schema(&version, &schema)` accepts the plan
+    /// and every touched segment is a non-null fixed-width `QDB4` columnar segment on a
+    /// storage-pinning backend (LMDB). Checking `accept_schema` before fetching segments prevents
+    /// wasted `get_many` / header-parse work when the caller's target layout does not apply.
+    pub async fn try_prepare_direct_read(
+        &self,
+        symbol: &str,
+        options: &ReadOptions,
+        accept_schema: impl FnOnce(&VersionRecord, &SchemaRef) -> bool,
+    ) -> Result<Option<DirectRead>> {
+        if !self.storage.values_pin_storage() {
+            return Ok(None);
+        }
+        let plan = self.plan(symbol, options).await?;
+        if !accept_schema(&plan.version, &plan.schema) {
+            return Ok(None);
+        }
+        let mut widths = Vec::with_capacity(plan.schema.fields().len());
+        for f in plan.schema.fields() {
+            let Some(w) = f.data_type().primitive_width() else {
+                return Ok(None);
+            };
+            // Only flat 1/2/4/8-byte primitives (excludes Float16 / Decimal128 / Interval).
+            if !matches!(
+                f.data_type(),
+                DataType::Float64
+                    | DataType::Float32
+                    | DataType::Int64
+                    | DataType::Int32
+                    | DataType::Int16
+                    | DataType::Int8
+                    | DataType::UInt64
+                    | DataType::UInt32
+                    | DataType::UInt16
+                    | DataType::UInt8
+                    | DataType::Timestamp(..)
+                    | DataType::Date32
+                    | DataType::Date64
+                    | DataType::Time32(..)
+                    | DataType::Time64(..)
+                    | DataType::Duration(..)
+            ) {
+                return Ok(None);
+            }
+            widths.push(w);
+        }
+        if plan.slices.is_empty() || widths.is_empty() {
+            return Ok(Some(DirectRead {
+                version: plan.version,
+                schema: plan.schema,
+                first_row: plan.rows.0,
+                total_rows: 0,
+                widths,
+                slices: Vec::new(),
+                col_map: Vec::new(),
+            }));
+        }
+
+        let columns = ColumnPlan::new(&plan.index, &plan.stored, &plan.fields, false, &[], None)?;
+        // Order of groups fetched per slice.
+        let mut group_ids: Vec<usize> = columns.groups.keys().copied().collect();
+        // If `date_range` is set, ensure group 0 (which carries column 0 = ts) is fetched.
+        if plan.date_range.is_some() && !group_ids.contains(&0) {
+            group_ids.insert(0, 0);
+        }
+        let mut col_map = Vec::with_capacity(columns.located.len());
+        for &(g, seg_col) in &columns.located {
+            let g_pos = group_ids
+                .iter()
+                .position(|&gid| gid == g)
+                .expect("group in group_ids");
+            col_map.push((g_pos, seg_col));
+        }
+
+        struct SliceMeta {
+            row_start: u64,
+            row_end: u64,
+            group_offsets: Vec<u64>,
+            index_start: Option<i64>,
+            index_end: Option<i64>,
+        }
+        // Verify all touched segments are QDB4 Columnar and collect keys for one atomic get_many.
+        let mut keys = Vec::with_capacity(plan.slices.len() * group_ids.len());
+        let mut seg_meta: Vec<SliceMeta> = Vec::with_capacity(plan.slices.len());
+        for i in 0..plan.slices.len() {
+            let slice = plan.slice(i);
+            let first_seg = &slice[0];
+            let mut group_offsets = Vec::with_capacity(group_ids.len());
+            for &g in &group_ids {
+                let seg = slice.iter().find(|s| s.group == g).ok_or_else(|| {
+                    QdbError::corrupt(&first_seg.key, format!("missing group {g}"))
+                })?;
+                if seg.encoding != SegmentEncoding::Columnar {
+                    return Ok(None);
+                }
+                group_offsets.push(seg.offset.unwrap_or(0));
+                keys.push(seg.key.clone());
+            }
+            seg_meta.push(SliceMeta {
+                row_start: first_seg.row_start,
+                row_end: first_seg.row_end,
+                group_offsets,
+                index_start: first_seg.index_start,
+                index_end: first_seg.index_end,
+            });
+        }
+
+        let values = self.storage.get_many(&keys).await?;
+        let plan_version = plan.version;
+        let plan_schema = plan.schema;
+        let plan_rows = plan.rows;
+        let plan_date_range = plan.date_range;
+
+        // Parse QDB4 headers, validate windows per group, and resolve date windows off the async
+        // worker on the blocking pool.
+        tokio::task::spawn_blocking(move || -> Result<Option<DirectRead>> {
+            let mut val_iter = keys.into_iter().zip(values);
+            let mut slices = Vec::with_capacity(seg_meta.len());
+            let mut total_rows = 0usize;
+            let mut first_row: Option<u64> = None;
+
+            for SliceMeta {
+                row_start,
+                row_end,
+                group_offsets,
+                index_start: idx_start,
+                index_end: idx_end,
+            } in seg_meta
+            {
+                let (row_lo, row_hi) = plan_rows;
+                let lo = row_lo.max(row_start) - row_start;
+                let hi = row_hi.min(row_end) - row_start;
+                let mut win_rows = (hi - lo) as usize;
+                let mut slice_first_row = row_start + lo;
+                let mut delta_first = 0usize;
+
+                let mut groups = Vec::with_capacity(group_ids.len());
+                for &seg_off in &group_offsets {
+                    let (key, val) = val_iter.next().expect("key/val aligned");
+                    let bytes = val.ok_or_else(|| QdbError::corrupt(&key, "segment is missing"))?;
+                    if !codec::is_columnar(&bytes) {
+                        return Ok(None);
+                    }
+                    let header = columnar::parse_header_full(&key, &bytes)?;
+                    let g_win_first = usize::try_from(seg_off + lo)
+                        .map_err(|_| QdbError::corrupt(&key, "row window overflow"))?;
+                    if g_win_first
+                        .checked_add(win_rows)
+                        .is_none_or(|end| end > header.num_rows)
+                    {
+                        return Err(QdbError::corrupt(&key, "row window outside the segment"));
+                    }
+                    groups.push((key, bytes, header, g_win_first));
+                }
+                // Validate every needed column is non-null, non-raw, and matches target schema type.
+                for (out_col, &(g_pos, seg_col)) in col_map.iter().enumerate() {
+                    let (_, _, ref header, _) = groups[g_pos];
+                    let Some(&entry) = header.columns.get(seg_col) else {
+                        return Ok(None);
+                    };
+                    if (entry.flags & columnar::FLAG_HAS_NULLS) != 0
+                        || entry.codec == columnar::CODEC_RAW
+                    {
+                        return Ok(None);
+                    }
+                    if header.schema.field(seg_col).data_type()
+                        != plan_schema.field(out_col).data_type()
+                    {
+                        return Ok(None);
+                    }
+                }
+                if let Some((date_lo, date_hi)) = plan_date_range
+                    && win_rows > 0
+                    && (idx_start.is_none_or(|s| s < date_lo)
+                        || idx_end.is_none_or(|e| e > date_hi))
+                {
+                    let g0 = group_ids.iter().position(|&g| g == 0).expect("group 0");
+                    let (ref k0, ref b0, ref h0, g0_first) = groups[g0];
+                    let (new_first, new_rows) = columnar::find_date_window(
+                        k0,
+                        h0,
+                        b0,
+                        (g0_first, win_rows),
+                        (date_lo, date_hi),
+                    )?;
+                    delta_first = new_first - g0_first;
+                    slice_first_row += delta_first as u64;
+                    win_rows = new_rows;
+                }
+                if delta_first > 0 {
+                    for (_, _, _, g_first) in &mut groups {
+                        *g_first += delta_first;
+                    }
+                }
+                if win_rows > 0 {
+                    first_row.get_or_insert(slice_first_row);
+                    slices.push(DirectSlice {
+                        out_row: total_rows,
+                        rows: win_rows,
+                        groups,
+                    });
+                    total_rows += win_rows;
+                }
+            }
+            Ok(Some(DirectRead {
+                version: plan_version,
+                schema: plan_schema,
+                first_row: first_row.unwrap_or(plan_rows.0),
+                total_rows,
+                widths,
+                slices,
+                col_map,
+            }))
+        })
+        .await
+        .map_err(|e| QdbError::Storage(StorageError::Backend(e.to_string())))?
     }
 
     /// Read a symbol: the selected rows and columns of one version, fetched in parallel.

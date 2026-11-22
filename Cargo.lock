@@ -1738,6 +1738,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "uuid",
+ "zstd",
 ]
 
 [[package]]

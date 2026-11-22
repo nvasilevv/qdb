@@ -1869,7 +1869,7 @@ async fn index_records(arctic: &Arctic) -> Vec<serde_json::Value> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn repetitive_data_is_stored_as_parquet_segments() {
+async fn repetitive_data_is_stored_as_columnar_segments() {
     for (name, backend) in backends() {
         let arctic = backend.arctic.clone();
         let options = LibraryOptions {
@@ -1883,14 +1883,14 @@ async fn repetitive_data_is_stored_as_parquet_segments() {
             .unwrap();
         let records = index_records(&arctic).await;
         assert_eq!(records.len(), 1);
-        assert_eq!(records[0]["format_version"], 3, "{name}");
+        assert_eq!(records[0]["format_version"], 4, "{name}");
         let segments = records[0]["segments"].as_array().unwrap();
         assert!(
-            segments.iter().all(|s| s["encoding"] == "parquet"),
+            segments.iter().all(|s| s["encoding"] == "columnar"),
             "{name}: {segments:?}"
         );
 
-        // Windows into Parquet segments (update), appends and projections read correctly.
+        // Windows into columnar segments (update), appends and projections read correctly.
         lib.update(
             "sym",
             low_cardinality_frame(2_500, 10),
@@ -1945,7 +1945,7 @@ async fn repetitive_data_is_stored_as_parquet_segments() {
             .map(|r| r["format_version"].as_u64().unwrap())
             .collect();
         versions.sort_unstable();
-        assert_eq!(versions, vec![3, 3, 3], "{name}");
+        assert_eq!(versions, vec![4, 4, 4], "{name}");
     }
 }
 

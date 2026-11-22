@@ -21,7 +21,7 @@
  │  frame: normalize input, index validation, slicing │
  │  library: write/append/update/read, snapshots, GC  │
  │  query: QueryBuilder plans (filter/agg/resample)   │
- │  codec: Arrow IPC / Parquet segments (LZ4/ZSTD)    │
+ │  codec: QDB4 columnar / Arrow IPC / legacy Parquet  │
  │  model/keys: JSON metadata objects, key layout     │
  └─────┬──────────────────────────────────────────────┘
  ┌─────▼──────────────────────────────────────────────┐
@@ -57,10 +57,12 @@ recorded in a per-version "normalization" JSON document; pyarrow's own pandas me
 - An **Arctic** is a storage location. It holds **libraries**.
 - A library holds **symbols**. Each symbol has a chain of immutable **versions**.
 - A version points at an **index object** listing its **segments**. A segment is one row
-  slice (default 100,000 rows) × one column group (default 127 columns), stored as an Arrow
-  IPC file, or as Parquet when that is at least 10% smaller (low-cardinality, repetitive or
-  null-heavy columns; see `docs/FORMAT.md`). A timeseries index column is repeated in every
-  segment of a row slice.
+  slice (default 100,000 rows) × one column group (default 127 columns), stored in QDB's native
+  `QDB4` columnar format whenever compression saves at least 5% over uncompressed IPC (using
+  ALP/ALPRD float compression, linear/FOR/delta bit-packing, dictionary and prefix-delta string
+  coding, and sparse-sentinel coding; see `docs/FORMAT.md`), or as an Arrow IPC file otherwise
+  (with legacy v3 Parquet segments still supported on read). A timeseries index column is repeated
+  in every segment of a row slice.
 - Versions share segments: `append` adds segments and reuses the old ones, `update` keeps
   the untouched rows of overlapping segments as windows into the existing files (rewriting
   only leftovers smaller than an eighth of a segment) and writes only the new rows, and
@@ -73,10 +75,11 @@ recorded in a per-version "normalization" JSON document; pyarrow's own pandas me
 `Library::query` runs a `QueryBuilder` plan against one version (`src/query/`, design and
 semantics in `docs/QUERY.md`). Leading row/date clauses and index conditions become the read
 window; only referenced columns are fetched. Leading filters on single-group segments are pushed
-into segment decode (two-phase late materialization on Parquet via `RowSelection`, and parallel
-batch filtering on IPC), and leading aggregations on LMDB run a fused parallel decode + partial
-aggregate on the blocking pool. Other queries stream row slices through `Scan` in chunks (up to
-32 slices, or 64 on LMDB; fewer when they would exceed the read memory budget; see "Threading"):
+into segment decode (two-phase late materialization with selective row gather on `QDB4` columnar
+segments and `RowSelection` on legacy Parquet, and parallel batch filtering on IPC), and leading
+aggregations on LMDB run a fused parallel decode + partial aggregate on the blocking pool. Other
+queries stream row slices through `Scan` in chunks (up to 32 slices, or 64 on LMDB; fewer when they
+would exceed the read memory budget; see "Threading"):
 row-wise clauses and partial aggregates run on the blocking pool (one part per core, merged in
 row order) while the next chunk downloads. When a view-keeping LMDB query fits in a single read
 transaction (up to 64 slices with no tail clauses or row limit), all slices are fetched in one
@@ -144,16 +147,17 @@ chunks fetched so far), up to `max(4, read_concurrency / 4)` slices for `scan` a
 queries. LMDB and in-memory stores have no budget (their values are not fresh memory); their
 streaming reads size chunks from the default.
 
-On object stores (`Storage::prefers_range_reads`), a read of a few columns of a large Arrow IPC
-segment fetches byte ranges instead of the whole object (`src/partial.rs`): first the head of
-the file (magic, schema and record batch metadata, 64 KB), then the span of each column it needs
-(object_store merges nearby spans into one request). The spans are packed into a compact body
-and a copy of the batch metadata is patched to point at them, so Arrow decodes them as usual and
-skips the columns left out. This applies to IPC segments of at least 1 MB whose index entry
-records their size, when the columns needed are estimated at no more than half of the segment
-and every column of the segment has a type laid out in fixed buffers (not dictionaries or view
-types). It costs a second round trip per segment, so small segments and reads of most columns
-fetch whole objects. Parquet segments are always fetched whole.
+On object stores (`Storage::prefers_range_reads`), a read of a few columns of a large `QDB4`
+columnar or Arrow IPC segment fetches byte ranges instead of the whole object (`src/partial.rs`):
+first the head of the file (magic, schema, and column directory or record batch metadata, 64 KB),
+then the span of each column it needs (object_store merges nearby spans into one request). For
+`QDB4`, each column payload is decoded directly from its fetched span; for IPC, the spans are
+packed into a compact body and a copy of the batch metadata is patched to point at them so Arrow
+decodes them as usual and skips the columns left out. This applies to `QDB4` and IPC segments of
+at least 1 MB whose index entry records their size, when the columns needed are estimated at no
+more than half of the segment (and for IPC, every column has a type laid out in fixed buffers). It
+costs a second round trip per segment, so small segments and reads of most columns fetch whole
+objects. Legacy Parquet segments are always fetched whole.
 
 - **LMDB reads run inline on the async worker.** They are zero-copy lookups in the memory
   map (no data is copied), and a hop to the blocking pool cost more than the lookup itself:
@@ -164,13 +168,15 @@ fetch whole objects. Parquet segments are always fetched whole.
   worker; that is the accepted trade-off.
 - **LMDB writes run on the blocking pool**, since they sync to disk. Uncompressed IPC segments
   stream directly into LMDB's reserved page space (`put_reserved`) without an extra Arrow IPC
-  buffer allocation, batching up to 512 MiB of streamed segments (or 64 MiB of freshly
-  materialized compressed buffers) per atomic write transaction, with the version record checked
-  first. Because LMDB is opened without `WRITEMAP`, a write transaction holds its dirty pages on
-  the heap until commit (up to ~512 MiB peak for large uncompressed writes).
-- **Arrow decoding** of segments of 256 KB or more runs on the blocking pool; smaller
-  segments are decoded on the calling task, where the hop would cost more than the work.
-  Parquet segments always decode on the blocking pool: a few bytes can expand to megabytes.
+  buffer allocation, batching up to 512 MiB of streamed segments (or 384 MiB of freshly
+  materialized compressed `QDB4` buffers) per atomic write transaction, with the version record
+  checked first. Because LMDB is opened without `WRITEMAP`, a write transaction holds its dirty
+  pages on the heap until commit (up to ~512 MiB peak for large uncompressed writes, or ~768 MiB
+  when combining materialized `QDB4` buffers and dirty pages on large compressed commits).
+- **Segment decoding** of segments of 256 KB or more runs on the blocking pool (small `QDB4`
+  segments of at most 4,096 rows decode inline); smaller segments are decoded on the calling task,
+  where the hop would cost more than the work. Legacy Parquet segments always decode on the
+  blocking pool: a few bytes can expand to megabytes.
 - **Query evaluation** (filters, projections, aggregation) runs on the blocking pool.
 - **Python credential callables** (`qdb.Arctic(uri, credentials=...)`) run on the blocking
   pool, where they take the GIL: they may block on the network. Python threads inside the
@@ -200,7 +206,9 @@ but read every row slice, and the pushdown tests in `tests/test_scan.py` fail.
   across writes or across multiple read transactions.
 - pandas reads of single-dtype numeric frames, mixed numeric/object-string frames, and groupby
   results—as well as single-chunk Arrow/Polars reads of fixed-width LMDB data—are written
-  straight into buffers from pyarrow's memory pool (jemalloc or mimalloc); the write-side
+  straight into buffers from pyarrow's memory pool (jemalloc or mimalloc); for fixed-width
+  non-null `QDB4` segments on LMDB, `DirectRead` decodes compressed columns in parallel straight
+  into those pool buffers with no intermediate Arrow batches or extra copies. The write-side
   transpose for frames built from 2-D arrays and the fast object-string encoder use the same
   pool. The pool reuses freed memory, which avoids a page fault per 4 KB of every large result.
   As a consequence, memory freed by a large DataFrame stays resident in the pool for a while

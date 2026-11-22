@@ -6,6 +6,7 @@
 
 mod arctic;
 mod codec;
+mod columnar;
 mod error;
 mod frame;
 mod keys;
@@ -18,7 +19,7 @@ pub use arctic::Arctic;
 pub use error::{QdbError, Result};
 pub use frame::InputTable;
 pub use library::{
-    AsOf, Description, Library, ReadOptions, ReadResult, RowRange, Scan, SnapshotInfo,
+    AsOf, Description, DirectRead, Library, ReadOptions, ReadResult, RowRange, Scan, SnapshotInfo,
     SnapshotOptions, UpdateOptions, VersionListing, WriteOptions,
 };
 pub use model::{Compression, FORMAT_VERSION, LibraryOptions, VersionRecord};

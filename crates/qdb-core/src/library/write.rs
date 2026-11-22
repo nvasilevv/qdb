@@ -11,8 +11,8 @@ use crate::error::{QdbError, Result};
 use crate::frame::{self, Frame, InputTable};
 use crate::keys;
 use crate::model::{
-    BASE_FORMAT_VERSION, IndexRecord, PARQUET_INDEX_FORMAT_VERSION, SegmentEncoding, SegmentEntry,
-    VersionRecord, WINDOWED_INDEX_FORMAT_VERSION, to_json,
+    BASE_FORMAT_VERSION, COLUMNAR_INDEX_FORMAT_VERSION, IndexRecord, PARQUET_INDEX_FORMAT_VERSION,
+    SegmentEncoding, SegmentEntry, VersionRecord, WINDOWED_INDEX_FORMAT_VERSION, to_json,
 };
 
 use super::{Library, UpdateOptions, WriteOptions, now_ns, row_slices};
@@ -24,8 +24,9 @@ const MAX_COMMIT_ATTEMPTS: usize = 32;
 /// transaction with one fsync, while bounding dirty-page memory for multi-gigabyte writes.
 const BATCH_WRITE_BYTES: usize = 512 << 20;
 /// Cap on freshly materialized (compressed) segment buffers held in RAM before flushing a
-/// batch transaction, bounding peak heap memory on large compressed writes.
-const BATCH_MATERIALIZED_BYTES: usize = 64 << 20;
+/// batch transaction, bounding peak heap memory on multi-gigabyte compressed writes while letting
+/// single writes up to 384 MiB compressed commit in one atomic LMDB transaction.
+const BATCH_MATERIALIZED_BYTES: usize = 384 << 20;
 
 /// Objects to create atomically with a version record. On stores with batched writes this
 /// includes the last data segments, so a write up to [`BATCH_WRITE_BYTES`] commits in a single
@@ -80,6 +81,11 @@ impl From<QdbError> for CommitError {
 /// Minimum index format version required to describe `segments`.
 fn index_format_version(segments: &[SegmentEntry]) -> u32 {
     if segments
+        .iter()
+        .any(|s| s.encoding == SegmentEncoding::Columnar)
+    {
+        COLUMNAR_INDEX_FORMAT_VERSION
+    } else if segments
         .iter()
         .any(|s| s.encoding == SegmentEncoding::Parquet)
     {
