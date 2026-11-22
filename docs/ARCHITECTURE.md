@@ -111,9 +111,10 @@ On remote object stores (`Storage::is_remote`), `Arctic` shares a byte- and coun
 `MetaCache` across its libraries to avoid redundant metadata GETs while staying strongly
 consistent with concurrent writers:
 
-- Version records, snapshots, and symbol manifests are validated on every lookup against the live
-  `(etag, version, size)` returned by `ListObjectsV2` (`Storage::list_entries`). Delete-then-recreate
-  cycles or concurrent updates produce a different tag or size and miss the cache immediately.
+- Version records, snapshots, and symbol manifests are validated on every lookup against the
+  live `(etag, version, size)` returned by `ListObjectsV2` (`Storage::list_entries`).
+  Delete-then-recreate cycles or concurrent updates produce a different tag or size and miss the
+  cache immediately.
 - Per-symbol version lists on format version 5 remote libraries validate cached entries with a
   `ListObjectsV2` `start-after` (`Storage::list_entries_after`) from `last_version - 1`, checking
   the latest cached version's tag, the `{lib}/versions/{sym}/~d` deletion-epoch marker, and the
@@ -243,7 +244,8 @@ but read every row slice, and the pushdown tests in `tests/test_scan.py` fail.
   pipelines concurrent downloads (paced by in-flight bytes so early segments finish quickly) with
   blocking-pool direct decodes drained on drop/unwind, and `ObjectStorage` pools reusable download
   buffers (64 KiB–16 MiB, capped by both 128 MiB and half the store's download read budget, with
-  size-class matching) to avoid per-segment `mmap`/`munmap` and minor page faults. The write-side transpose for frames built from 2-D arrays and the fast object-string encoder use the
-  same pool. The pool reuses freed memory, which avoids a page fault per 4 KB of every large
-  result. As a consequence, memory freed by a large DataFrame stays resident in the pool for a
-  while (RSS does not drop at once) and `pyarrow.total_allocated_bytes()` includes those DataFrames.
+  size-class matching) to avoid per-segment `mmap`/`munmap` and minor page faults. The write-side
+  transpose for frames built from 2-D arrays and the fast object-string encoder use the same
+  pool. The pool reuses freed memory, which avoids a page fault per 4 KB of every large result.
+  As a consequence, memory freed by a large DataFrame stays resident in the pool for a while
+  (RSS does not drop at once) and `pyarrow.total_allocated_bytes()` includes those DataFrames.

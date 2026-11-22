@@ -860,6 +860,100 @@ async fn read_only_client_list_symbols_succeeds_and_backs_off() {
     assert_eq!(ro_storage.write_attempts.load(Ordering::SeqCst), 1);
 }
 
+/// Remote store whose conditional updates never apply (no `If-Match` support, or always losing
+/// the race); every other operation passes through.
+#[derive(Debug)]
+struct NoConditionalUpdateRemote {
+    inner: Arc<CountingRemote>,
+    cas_attempts: AtomicUsize,
+}
+
+#[async_trait]
+impl Storage for NoConditionalUpdateRemote {
+    async fn get(&self, key: &str) -> qdb_core::storage::Result<Option<Bytes>> {
+        self.inner.get(key).await
+    }
+    async fn put(&self, key: &str, value: Bytes, mode: PutMode) -> qdb_core::storage::Result<()> {
+        self.inner.put(key, value, mode).await
+    }
+    async fn put_if_match(
+        &self,
+        _key: &str,
+        _value: Bytes,
+        _etag: Option<&str>,
+        _version: Option<&str>,
+    ) -> qdb_core::storage::Result<bool> {
+        self.cas_attempts.fetch_add(1, Ordering::SeqCst);
+        Ok(false)
+    }
+    async fn delete(&self, key: &str) -> qdb_core::storage::Result<()> {
+        self.inner.delete(key).await
+    }
+    async fn delete_many(&self, keys: &[String]) -> qdb_core::storage::Result<()> {
+        self.inner.delete_many(keys).await
+    }
+    async fn list(&self, prefix: &str) -> qdb_core::storage::Result<Vec<String>> {
+        self.inner.list(prefix).await
+    }
+    async fn list_entries(&self, prefix: &str) -> qdb_core::storage::Result<Vec<ListEntry>> {
+        self.inner.list_entries(prefix).await
+    }
+    async fn list_entries_after(
+        &self,
+        prefix: &str,
+        after: &str,
+    ) -> qdb_core::storage::Result<Vec<ListEntry>> {
+        self.inner.list_entries_after(prefix, after).await
+    }
+    fn is_remote(&self) -> bool {
+        true
+    }
+    fn describe(&self) -> String {
+        "no-cas-remote".into()
+    }
+}
+
+#[tokio::test]
+async fn uncommitted_manifest_update_backs_off() {
+    let backing = Arc::new(CountingRemote::new());
+    let writer = Arctic::with_storage(backing.clone())
+        .create_library("nocas", LibraryOptions::default())
+        .await
+        .unwrap();
+    for i in 0..35 {
+        writer
+            .write(
+                &format!("s{i:02}"),
+                small_frame(0, 2, 0.0),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+    }
+    // Writer creates `.m`, then leaves one tombstone behind it.
+    assert_eq!(writer.list_symbols().await.unwrap().len(), 35);
+    writer.delete("s00").await.unwrap();
+
+    let storage = Arc::new(NoConditionalUpdateRemote {
+        inner: backing,
+        cas_attempts: AtomicUsize::new(0),
+    });
+    let lib = Arctic::with_storage(storage.clone())
+        .get_library("nocas")
+        .await
+        .unwrap();
+
+    // The tombstone next to `.m` triggers one conditional update, which does not apply.
+    let syms = lib.list_symbols().await.unwrap();
+    assert_eq!(syms.len(), 34);
+    assert!(!syms.contains(&"s00".to_string()));
+    assert_eq!(storage.cas_attempts.load(Ordering::SeqCst), 1);
+
+    // The next call backs off instead of retrying the update.
+    assert_eq!(lib.list_symbols().await.unwrap(), syms);
+    assert_eq!(storage.cas_attempts.load(Ordering::SeqCst), 1);
+}
+
 /// Simulates real GCS semantics under `object_store` 0.14.2: `list_entries` / `list_entries_after`
 /// return `version: None` (matching XML `ListContents`), ONLY `get_with_meta` returns the
 /// `x-goog-generation` in `version`, and `put_if_match` requires `version` (rejecting with
@@ -1435,6 +1529,9 @@ struct NonAtomicFullListStorage {
     inner: Arc<CountingRemote>,
     inject_once: std::sync::atomic::AtomicBool,
     deleter: std::sync::Mutex<Option<Library>>,
+    /// Reader (sharing the outer reader's cache) that runs a complete listing while the torn
+    /// listing is still in flight.
+    overlapping: std::sync::Mutex<Option<Library>>,
 }
 
 #[async_trait]
@@ -1469,6 +1566,10 @@ impl Storage for NonAtomicFullListStorage {
                     }
                 }
                 entries.sort_by(|a, b| a.key.cmp(&b.key));
+                let overlapping = self.overlapping.lock().unwrap().clone();
+                if let Some(reader) = overlapping {
+                    reader.list_versions(Some("s")).await.unwrap();
+                }
             }
         }
         Ok(entries)
@@ -1503,16 +1604,21 @@ async fn non_atomic_full_listing_never_caches_phantom_deleted_version() {
     }
     let storage = Arc::new(NonAtomicFullListStorage {
         inner: backing,
-        inject_once: std::sync::atomic::AtomicBool::new(true),
+        inject_once: std::sync::atomic::AtomicBool::new(false),
         deleter: std::sync::Mutex::new(Some(writer)),
+        overlapping: std::sync::Mutex::new(None),
     });
-    let reader = Arctic::with_storage(storage)
+    let reader = Arctic::with_storage(storage.clone())
         .get_library("paged")
         .await
         .unwrap();
+    // Warm the reader's version-record cache, so a phantom entry in a cached version list would
+    // resolve to the cached (deleted) record instead of a 404.
+    assert_eq!(reader.list_versions(Some("s")).await.unwrap().len(), 4);
 
-    // First call experiences the torn multi-page listing; because pre_delete_epoch != post_delete_epoch,
-    // it MUST NOT cache the stale list under the new epoch!
+    // This call experiences the torn multi-page listing: the stale list must not be cached
+    // under the new epoch.
+    storage.inject_once.store(true, Ordering::SeqCst);
     let _ = reader.list_versions(Some("s")).await.unwrap();
 
     // Steady-state next call must NOT return phantom deleted version 1.
@@ -1524,6 +1630,51 @@ async fn non_atomic_full_listing_never_caches_phantom_deleted_version() {
         .map(|v| v.version)
         .collect();
     assert_eq!(live, vec![3, 2, 0]);
+}
+
+#[tokio::test]
+async fn overlapping_full_listings_never_promote_a_torn_listing() {
+    let backing = Arc::new(CountingRemote::new());
+    let writer = Arctic::with_storage(backing.clone())
+        .create_library("paged2", LibraryOptions::default())
+        .await
+        .unwrap();
+    for i in 0..4 {
+        writer
+            .write("s", small_frame(0, 3, i as f64), Default::default())
+            .await
+            .unwrap();
+    }
+    let storage = Arc::new(NonAtomicFullListStorage {
+        inner: backing,
+        inject_once: std::sync::atomic::AtomicBool::new(false),
+        deleter: std::sync::Mutex::new(Some(writer)),
+        overlapping: std::sync::Mutex::new(None),
+    });
+    let reader = Arctic::with_storage(storage.clone())
+        .get_library("paged2")
+        .await
+        .unwrap();
+    // Warm the version-record cache (see the test above).
+    assert_eq!(reader.list_versions(Some("s")).await.unwrap().len(), 4);
+
+    // While the torn listing is in flight, a second call completes a clean listing and records
+    // the post-delete epoch. The torn listing started before that observation, so it must not
+    // be promoted to the `start-after` cache.
+    *storage.overlapping.lock().unwrap() = Some(reader.clone());
+    storage.inject_once.store(true, Ordering::SeqCst);
+    let _ = reader.list_versions(Some("s")).await.unwrap();
+
+    for _ in 0..3 {
+        let live: Vec<u64> = reader
+            .list_versions(Some("s"))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|v| v.version)
+            .collect();
+        assert_eq!(live, vec![3, 2, 0]);
+    }
 }
 
 #[tokio::test]

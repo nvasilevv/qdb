@@ -191,11 +191,7 @@ impl Library {
                     .await
                 {
                     Ok(()) => true,
-                    Err(StorageError::AlreadyExists(_)) => false,
-                    Err(_) => {
-                        self.meta_cache.record_compact_failure(&self.name);
-                        false
-                    }
+                    Err(_) => false,
                 },
                 Some(entry) => {
                     let cas_etag = manifest_data
@@ -207,23 +203,20 @@ impl Library {
                         .and_then(|m| m.cas_version.as_deref())
                         .or(entry.version.as_deref());
                     if cas_etag.is_some() || cas_version.is_some() {
-                        match self
-                            .storage
+                        self.storage
                             .put_if_match(&manifest_key, payload, cas_etag, cas_version)
                             .await
-                        {
-                            Ok(ok) => ok,
-                            Err(_) => {
-                                self.meta_cache.record_compact_failure(&self.name);
-                                false
-                            }
-                        }
+                            .unwrap_or(false)
                     } else {
                         false
                     }
                 }
             };
-            if committed {
+            if !committed {
+                // A lost race, missing write permission, or a store without conditional updates:
+                // back off rather than retrying the PUT on every `list_symbols`.
+                self.meta_cache.record_compact_failure(&self.name);
+            } else {
                 // Delete add markers BEFORE tombstones and skip deleting tombstones if deleting
                 // add markers fails, so a partial delete never leaves a stale `.a/` marker
                 // without its `.d/` tombstone.
