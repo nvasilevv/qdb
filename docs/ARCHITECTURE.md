@@ -27,8 +27,9 @@
  ┌─────▼──────────────────────────────────────────────┐
  │ qdb-storage                    crates/qdb-storage  │
  │  trait Storage { get, put(Overwrite | CreateNew |  │
- │                  CreateIdempotent), delete,        │
- │                  delete_many, list }               │
+ │                  CreateIdempotent), put_if_match,  │
+ │                  delete, delete_many, list,        │
+ │                  list_entries }                    │
  │  MemoryStorage · LmdbStorage (heed) ·              │
  │  ObjectStorage (object_store: fs, S3, Azure, GCS)  │
  └────────────────────────────────────────────────────┘
@@ -36,10 +37,11 @@
 
 ## Layers
 
-**qdb-storage** knows nothing about dataframes. A backend needs four things: get, atomic put,
-atomic create-if-absent and prefix listing. Adding a backend means implementing `Storage` and
-a URI scheme in `uri.rs`; the conformance suite in `crates/qdb-storage/tests` defines the
-required behaviour.
+**qdb-storage** knows nothing about dataframes. A backend needs four core operations: get, atomic
+put, atomic create-if-absent, and prefix listing (plus optional conditional update `put_if_match`
+and `list_entries_after` for format v5 remote manifest compaction and incremental version-list
+validation). Adding a backend means implementing `Storage` and a URI scheme in `uri.rs`; the
+conformance suite in `crates/qdb-storage/tests` defines the required behaviour.
 
 **qdb-core** is the engine. Its unit of exchange is an Arrow `RecordBatch`, so it has no
 dependency on Python, pandas or Polars. Any other front end (a Rust API, a CLI, another
@@ -105,6 +107,29 @@ can never both create version *N*.
 Readers never block writers: everything except version and symbol-registry entries is
 immutable once written.
 
+On remote object stores (`Storage::is_remote`), `Arctic` shares a byte- and count-bounded LRU
+`MetaCache` across its libraries to avoid redundant metadata GETs while staying strongly
+consistent with concurrent writers:
+
+- Version records, snapshots, and symbol manifests are validated on every lookup against the live
+  `(etag, version, size)` returned by `ListObjectsV2` (`Storage::list_entries`). Delete-then-recreate
+  cycles or concurrent updates produce a different tag or size and miss the cache immediately.
+- Per-symbol version lists on format version 5 remote libraries validate cached entries with a
+  `ListObjectsV2` `start-after` (`Storage::list_entries_after`) from `last_version - 1`, checking
+  the latest cached version's tag, the `{lib}/versions/{sym}/~d` deletion-epoch marker, and the
+  absence of any `{lib}/versions/{sym}/~p/` pending-delete marker (written before deleting version
+  records, removed after `~d` is bumped, and reaped on later deletes if expired after a crash).
+  Full listings promote to the `start-after` cache only after observing the same `~d` epoch
+  without pending `~p/` markers across two consecutive listings, preventing torn multi-page
+  listings from caching deleted versions while keeping every call to a single `ListObjectsV2`.
+- Index objects carry fresh UUIDv4 keys and are strictly immutable, so they are cached by key.
+- Format version 5 libraries use unique per-write add markers (`{lib}/symbols/.a/{sym}/{uuid}`),
+  pre- and post-delete tombstones (`{lib}/symbols/.d/{sym}/{uuid}`), and best-effort lock-free
+  conditional PUT compaction (`CreateNew` / `put_if_match` using ETag and/or GCS generation from
+  `GET` metadata) into `{lib}/symbols/.m` on remote stores (triggered lazily on `list_symbols` and
+  opportunistically every 64 commits), keeping `list_symbols` to a single small listing while never
+  failing read-only callers or losing concurrently recreated symbols.
+
 ### Lost responses
 
 An object store can apply a write and lose the response. The client then either retries the
@@ -150,7 +175,9 @@ streaming reads size chunks from the default.
 On object stores (`Storage::prefers_range_reads`), a read of a few columns of a large `QDB4`
 columnar or Arrow IPC segment fetches byte ranges instead of the whole object (`src/partial.rs`):
 first the head of the file (magic, schema, and column directory or record batch metadata, 64 KB),
-then the span of each column it needs (object_store merges nearby spans into one request). For
+then the span of each column it needs that does not already lie inside that initial 64 KB head
+(object_store merges nearby spans into one request; spans already covered by the head—such as a
+compact `CODEC_LINEAR_I64` timestamp index—are reused without a second HTTP request). For
 `QDB4`, each column payload is decoded directly from its fetched span; for IPC, the spans are
 packed into a compact body and a copy of the batch metadata is patched to point at them so Arrow
 decodes them as usual and skips the columns left out. This applies to `QDB4` and IPC segments of
@@ -205,11 +232,18 @@ but read every row slice, and the pushdown tests in `tests/test_scan.py` fail.
   returning to Python. Map growth waits for pinned reads, so storage values are never held
   across writes or across multiple read transactions.
 - pandas reads of single-dtype numeric frames, mixed numeric/object-string frames, and groupby
-  results—as well as single-chunk Arrow/Polars reads of fixed-width LMDB data—are written
-  straight into buffers from pyarrow's memory pool (jemalloc or mimalloc); for fixed-width
-  non-null `QDB4` segments on LMDB, `DirectRead` decodes compressed columns in parallel straight
-  into those pool buffers with no intermediate Arrow batches or extra copies. The write-side
-  transpose for frames built from 2-D arrays and the fast object-string encoder use the same
-  pool. The pool reuses freed memory, which avoids a page fault per 4 KB of every large result.
-  As a consequence, memory freed by a large DataFrame stays resident in the pool for a while
-  (RSS does not drop at once) and `pyarrow.total_allocated_bytes()` includes those DataFrames.
+  results—as well as single-chunk Arrow/Polars reads of fixed-width data—are written straight into
+  buffers from pyarrow's memory pool (jemalloc or mimalloc); for fixed-width non-null `QDB4`
+  segments, `DirectRead` (on LMDB) and `StreamingDirectPlan` (on remote/object stores) decode
+  compressed columns in parallel straight into those pool buffers with no intermediate Arrow
+  batches or extra copies. On non-pinned stores, reads plan once and reuse both the `ReadPlan`
+  and any already-fetched whole segments on fallback (caching immutable non-direct
+  `(index_key, fields)` keys so nullable or schema-evolved columns skip direct decode on repeat
+  reads without disabling direct decode for non-null column subsets); `StreamingDirectPlan`
+  pipelines concurrent downloads (paced by in-flight bytes so early segments finish quickly) with
+  blocking-pool direct decodes drained on drop/unwind, and `ObjectStorage` pools reusable download
+  buffers (64 KiB–16 MiB, capped by both 128 MiB and half the store's download read budget, with
+  size-class matching) to avoid per-segment `mmap`/`munmap` and minor page faults. The write-side transpose for frames built from 2-D arrays and the fast object-string encoder use the
+  same pool. The pool reuses freed memory, which avoids a page fault per 4 KB of every large
+  result. As a consequence, memory freed by a large DataFrame stays resident in the pool for a
+  while (RSS does not drop at once) and `pyarrow.total_allocated_bytes()` includes those DataFrames.

@@ -19,8 +19,9 @@ pub use arctic::Arctic;
 pub use error::{QdbError, Result};
 pub use frame::InputTable;
 pub use library::{
-    AsOf, Description, DirectRead, Library, ReadOptions, ReadResult, RowRange, Scan, SnapshotInfo,
-    SnapshotOptions, UpdateOptions, VersionListing, WriteOptions,
+    AsOf, Description, DirectPlanOrFallback, DirectRead, Library, PreparedRead, ReadOptions,
+    ReadResult, RowRange, Scan, SnapshotInfo, SnapshotOptions, StreamingDirectPlan, UpdateOptions,
+    VersionListing, WriteOptions,
 };
 pub use model::{Compression, FORMAT_VERSION, LibraryOptions, VersionRecord};
 pub use qdb_storage as storage;

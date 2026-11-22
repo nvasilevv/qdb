@@ -26,10 +26,14 @@ struct Ranged {
     inner: MemoryStorage,
     whole: AtomicUsize,
     ranged: AtomicUsize,
+    range_calls: AtomicUsize,
+    range_spans: AtomicUsize,
 }
 
 impl Ranged {
     fn reset(&self) -> (usize, usize) {
+        self.range_calls.store(0, Ordering::SeqCst);
+        self.range_spans.store(0, Ordering::SeqCst);
         (
             self.whole.swap(0, Ordering::SeqCst),
             self.ranged.swap(0, Ordering::SeqCst),
@@ -62,6 +66,8 @@ impl Storage for Ranged {
             .collect();
         let bytes: usize = pieces.iter().map(Bytes::len).sum();
         self.ranged.fetch_add(bytes, Ordering::SeqCst);
+        self.range_calls.fetch_add(1, Ordering::SeqCst);
+        self.range_spans.fetch_add(ranges.len(), Ordering::SeqCst);
         Ok(Some(pieces))
     }
     fn prefers_range_reads(&self) -> bool {
@@ -246,4 +252,54 @@ async fn reads_of_most_columns_or_small_segments_fetch_whole_objects() {
     let (whole, ranged) = storage.reset();
     assert!(whole > 0);
     assert_eq!(ranged, 0);
+}
+
+#[tokio::test]
+async fn range_read_reuses_columns_inside_head() {
+    let storage = Arc::new(Ranged::default());
+    let lib = library(storage.clone()).await;
+    let ts = WriteOptions {
+        index_column: Some("ts".into()),
+        ..Default::default()
+    };
+    // Single large QDB4 segment: `ts` uses CODEC_LINEAR_I64 (16 bytes) right after the header,
+    // well inside the initial 64 KiB head read.
+    lib.write("sym", frame(0, ROWS, 1), ts).await.unwrap();
+
+    // Reading only `c3` needs `ts` + `c3`. `ts` lies inside the 64 KiB head, so the follow-up
+    // `get_ranges` must request only 1 span (`c3`), making 2 calls / 2 spans total per segment.
+    storage.reset();
+    lib.read(
+        "sym",
+        ReadOptions {
+            columns: columns(&["c3"]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let calls = storage.range_calls.load(Ordering::SeqCst);
+    let spans = storage.range_spans.load(Ordering::SeqCst);
+    assert_eq!(calls, 2, "expected 1 head + 1 follow-up get_ranges call");
+    assert_eq!(
+        spans, 2,
+        "expected head span + 1 column span (`ts` reused from head)"
+    );
+
+    // Reading only `ts` needs zero follow-up `get_ranges` calls because `ts` fits inside the head.
+    storage.reset();
+    lib.read(
+        "sym",
+        ReadOptions {
+            columns: columns(&["ts"]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        storage.range_calls.load(Ordering::SeqCst),
+        1,
+        "reading only `ts` should need only the head range call"
+    );
 }

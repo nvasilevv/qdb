@@ -83,12 +83,63 @@ impl LibraryKeys {
         format!("{}{}", self.symbols_prefix(), escape(symbol))
     }
 
+    /// Compacted symbol-list manifest on format v5 libraries. Starts with `.`, which
+    /// [`escape`] encodes as `%2E`, so it can never collide with an escaped symbol name.
+    pub fn symbol_manifest(&self) -> String {
+        format!("{}.m", self.symbols_prefix())
+    }
+
+    /// Unique per-write add marker for `symbol` on format v5 libraries. Using a unique UUID per
+    /// write ensures compaction only deletes the exact markers it observed and can never remove a
+    /// concurrent delete-then-recreate write's marker.
+    pub fn symbol_add(&self, symbol: &str) -> String {
+        format!(
+            "{}.a/{}/{}",
+            self.symbols_prefix(),
+            escape(symbol),
+            uuid::Uuid::new_v4().simple()
+        )
+    }
+
+    /// Unique deletion tombstone for `symbol` on format v5 libraries.
+    pub fn symbol_tombstone(&self, symbol: &str) -> String {
+        format!(
+            "{}.d/{}/{}",
+            self.symbols_prefix(),
+            escape(symbol),
+            uuid::Uuid::new_v4().simple()
+        )
+    }
+
     pub fn versions_prefix(&self, symbol: &str) -> String {
         format!("{}/versions/{}/", self.root, escape(symbol))
     }
 
     pub fn version(&self, symbol: &str, version: u64) -> String {
         format!("{}{version:020}", self.versions_prefix(symbol))
+    }
+
+    /// Per-symbol deletion epoch marker on format v5 libraries.
+    /// `'~'` (`0x7E`) sorts strictly after all digits `'0'..'9'`, so `ListObjectsV2`
+    /// `start-after` on any version key always observes this marker alongside new versions.
+    pub fn version_delete_epoch(&self, symbol: &str) -> String {
+        format!("{}~d", self.versions_prefix(symbol))
+    }
+
+    /// Prefix for pending version-deletion markers on format v5 libraries. Written before
+    /// `delete_many` and removed after `~d` is bumped; while any key under this prefix exists,
+    /// readers refuse to cache version lists so a crash mid-deletion can never leave phantom
+    /// versions cached.
+    pub fn version_delete_pending_prefix(&self, symbol: &str) -> String {
+        format!("{}~p/", self.versions_prefix(symbol))
+    }
+
+    pub fn version_delete_pending(&self, symbol: &str, now_secs: u64) -> String {
+        format!(
+            "{}{now_secs:012}_{}",
+            self.version_delete_pending_prefix(symbol),
+            uuid::Uuid::new_v4().simple()
+        )
     }
 
     pub fn new_index(&self, symbol: &str) -> String {
@@ -123,9 +174,57 @@ pub fn version_from_key(key: &str) -> Option<u64> {
     key.rsplit('/').next()?.parse().ok()
 }
 
+/// Age in seconds of a timestamped pending version-deletion marker (`~p/{unix_secs:012}_{uuid}`),
+/// or `None` if the key does not carry a timestamp prefix.
+pub fn pending_delete_age_secs(pending_prefix: &str, key: &str, now_secs: u64) -> Option<u64> {
+    let rest = key.strip_prefix(pending_prefix)?;
+    let (ts_str, _) = rest.split_once('_')?;
+    let ts: u64 = ts_str.parse().ok()?;
+    Some(now_secs.saturating_sub(ts))
+}
+
 /// The unescaped name at the end of a key.
 pub fn name_from_key(key: &str) -> Option<String> {
     unescape(key.rsplit('/').next()?)
+}
+
+/// Classification of a key listed under `{lib}/symbols/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SymbolKeyKind {
+    Manifest,
+    /// Unique per-write v5 add marker (`{lib}/symbols/.a/{sym}/{uuid}`).
+    Add(String),
+    Tombstone(String),
+    /// Legacy fixed-key symbol marker (`{lib}/symbols/{sym}`).
+    Symbol(String),
+    Other,
+}
+
+/// Parse one key under `symbols_prefix` (`{lib}/symbols/`).
+pub fn parse_symbol_entry(prefix: &str, key: &str) -> SymbolKeyKind {
+    let Some(rest) = key.strip_prefix(prefix) else {
+        return SymbolKeyKind::Other;
+    };
+    if rest == ".m" {
+        return SymbolKeyKind::Manifest;
+    }
+    if let Some(after) = rest.strip_prefix(".a/") {
+        let Some((escaped, _)) = after.split_once('/') else {
+            return SymbolKeyKind::Other;
+        };
+        return unescape(escaped).map_or(SymbolKeyKind::Other, SymbolKeyKind::Add);
+    }
+    if let Some(after) = rest.strip_prefix(".d/") {
+        let Some((escaped, _)) = after.split_once('/') else {
+            return SymbolKeyKind::Other;
+        };
+        return unescape(escaped).map_or(SymbolKeyKind::Other, SymbolKeyKind::Tombstone);
+    }
+    // Escaped symbol names never start with `.` (`escape` turns `.` into `%2E`).
+    if rest.starts_with('.') || rest.contains('/') {
+        return SymbolKeyKind::Other;
+    }
+    unescape(rest).map_or(SymbolKeyKind::Other, SymbolKeyKind::Symbol)
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use arrow_array::{ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions};
 use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
@@ -13,7 +14,9 @@ use crate::frame;
 use crate::model::{IndexRecord, SegmentEncoding, SegmentEntry, VersionRecord};
 use crate::partial;
 
-use super::{AsOf, Description, Library, ReadOptions, ReadResult, join_error, row_slices};
+use super::{
+    AsOf, Description, Library, MetaCache, ReadOptions, ReadResult, join_error, row_slices,
+};
 
 /// Segments fetched per `get_many` on reads.
 const FETCH_BATCH: usize = 64;
@@ -463,6 +466,603 @@ impl DirectRead {
     }
 }
 
+/// Element widths for schemas eligible for direct fixed-width primitive decoding.
+fn direct_primitive_widths(schema: &Schema) -> Option<Vec<usize>> {
+    let mut widths = Vec::with_capacity(schema.fields().len());
+    for f in schema.fields() {
+        let w = f.data_type().primitive_width()?;
+        // Only flat 1/2/4/8-byte primitives (excludes Float16 / Decimal128 / Interval).
+        if !matches!(
+            f.data_type(),
+            DataType::Float64
+                | DataType::Float32
+                | DataType::Int64
+                | DataType::Int32
+                | DataType::Int16
+                | DataType::Int8
+                | DataType::UInt64
+                | DataType::UInt32
+                | DataType::UInt16
+                | DataType::UInt8
+                | DataType::Timestamp(..)
+                | DataType::Date32
+                | DataType::Date64
+                | DataType::Time32(..)
+                | DataType::Time64(..)
+                | DataType::Duration(..)
+        ) {
+            return None;
+        }
+        widths.push(w);
+    }
+    Some(widths)
+}
+
+/// One row-slice window written from a fetched segment file in [`StreamingDirectPlan`].
+struct StreamingDirectUse {
+    out_row: usize,
+    win_first: usize,
+    rows: usize,
+}
+
+/// One segment file fetched and decoded straight into output column buffers.
+struct StreamingDirectJob {
+    key: String,
+    /// Sorted segment column positions to read from this file.
+    cols: Vec<usize>,
+    /// Parallel to `cols`: `(out_col_idx, width, expected_type)`.
+    targets: Vec<(usize, usize, DataType)>,
+    uses: Vec<StreamingDirectUse>,
+    estimate: usize,
+    ranged: Option<u64>,
+}
+
+/// Tracks in-flight `spawn_blocking` workers that hold raw pointers into caller-owned buffers.
+/// Combined with [`DrainGuard`], guarantees every blocking task exits before
+/// [`StreamingDirectPlan::fetch_and_decode_into`] returns, unwinds, or is cancelled (dropped).
+struct BlockingTaskTracker {
+    active: Mutex<usize>,
+    zero: Condvar,
+}
+
+impl BlockingTaskTracker {
+    fn new() -> Self {
+        Self {
+            active: Mutex::new(0),
+            zero: Condvar::new(),
+        }
+    }
+
+    fn enter(self: &Arc<Self>) -> BlockingTaskGuard {
+        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        *guard += 1;
+        BlockingTaskGuard {
+            tracker: self.clone(),
+        }
+    }
+
+    fn wait_zero(&self) {
+        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        while *guard > 0 {
+            guard = self.zero.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+struct BlockingTaskGuard {
+    tracker: Arc<BlockingTaskTracker>,
+}
+
+impl Drop for BlockingTaskGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .tracker
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = guard.saturating_sub(1);
+        if *guard == 0 {
+            self.tracker.zero.notify_all();
+        }
+    }
+}
+
+struct DrainGuard {
+    tracker: Arc<BlockingTaskTracker>,
+    cancel: Arc<AtomicBool>,
+    cancel_notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for DrainGuard {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        self.cancel_notify.notify_waiters();
+        self.tracker.wait_zero();
+    }
+}
+
+/// An already-planned read ready to execute via [`Library::read_prepared`], optionally carrying
+/// raw whole-segment bytes already downloaded before falling back from [`StreamingDirectPlan`].
+pub struct PreparedRead {
+    plan: ReadPlan,
+    prefetched: HashMap<String, bytes::Bytes>,
+}
+
+impl std::fmt::Debug for PreparedRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedRead")
+            .field("symbol", &self.plan.version.symbol)
+            .field("version", &self.plan.version.version)
+            .field("prefetched", &self.prefetched.len())
+            .finish()
+    }
+}
+
+/// Result of [`Library::prepare_streaming_direct_read`]: either a direct-decode plan or a
+/// [`PreparedRead`] ready to execute without re-planning.
+pub enum DirectPlanOrFallback {
+    Direct(StreamingDirectPlan),
+    Fallback(PreparedRead),
+}
+
+/// Pipelined direct-decode plan for fixed-width non-null `QDB4` columnar segments on non-pinned
+/// stores (S3, R2, GCS, Azure, file, memory).
+///
+/// Overlaps concurrent downloads with parallel blocking-pool decoding directly into caller-owned
+/// output buffers (e.g. pyarrow memory-pool buffers), eliminating intermediate Arrow `RecordBatch`
+/// allocations, page faults, and redundant full-frame copies.
+pub struct StreamingDirectPlan {
+    storage: Arc<dyn Storage>,
+    meta_cache: Arc<MetaCache>,
+    plan: ReadPlan,
+    first_row: u64,
+    total_rows: usize,
+    widths: Vec<usize>,
+    jobs: Vec<Arc<StreamingDirectJob>>,
+}
+
+impl StreamingDirectPlan {
+    pub fn version(&self) -> &VersionRecord {
+        &self.plan.version
+    }
+
+    pub fn schema(&self) -> &SchemaRef {
+        &self.plan.schema
+    }
+
+    pub fn first_row(&self) -> u64 {
+        self.first_row
+    }
+
+    pub fn total_rows(&self) -> usize {
+        self.total_rows
+    }
+
+    pub fn widths(&self) -> &[usize] {
+        &self.widths
+    }
+
+    /// Convert this plan into a general [`PreparedRead`] without re-planning.
+    pub fn into_fallback(self) -> PreparedRead {
+        PreparedRead {
+            plan: self.plan,
+            prefetched: HashMap::new(),
+        }
+    }
+
+    /// Fetch every planned segment and decode it directly into `dests`.
+    ///
+    /// Returns `Ok(None)` when all segments decoded directly into `dests`, or
+    /// `Ok(Some(PreparedRead))` when any segment is not direct-decodable (e.g. contains nulls,
+    /// uses `CODEC_RAW`, or has a schema-evolved column type) so the caller can finish via
+    /// [`Library::read_prepared`] without re-planning or re-downloading already-fetched segments.
+    ///
+    /// # Safety
+    /// Each `dests[col]` must point to a valid, uniquely owned, writable buffer of at least
+    /// `self.total_rows() * self.widths()[col]` bytes for the full duration of the returned
+    /// future, and buffers for distinct columns must not overlap. Dropping or unwinding the
+    /// future blocks until all spawned blocking decode tasks have exited.
+    pub async unsafe fn fetch_and_decode_into(
+        self,
+        dests: &[(*mut u8, usize)],
+    ) -> Result<Option<PreparedRead>> {
+        if dests.len() != self.widths.len() {
+            return Err(QdbError::invalid("DirectRead destination count mismatch"));
+        }
+        if self.total_rows == 0 {
+            return Ok(None);
+        }
+        for (col, (&(ptr, len), &w)) in dests.iter().zip(&self.widths).enumerate() {
+            if len != self.total_rows * w || (len > 0 && ptr.is_null()) {
+                return Err(QdbError::invalid(format!(
+                    "DirectRead destination {col} length or pointer invalid"
+                )));
+            }
+        }
+        let raw_dests = Arc::new(
+            dests
+                .iter()
+                .map(|&(p, _)| RawDest(p))
+                .collect::<Vec<RawDest>>(),
+        );
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_notify = Arc::new(tokio::sync::Notify::new());
+        let tracker = Arc::new(BlockingTaskTracker::new());
+        let _drain_guard = DrainGuard {
+            tracker: tracker.clone(),
+            cancel: cancel.clone(),
+            cancel_notify: cancel_notify.clone(),
+        };
+        let prefetched: Arc<Mutex<HashMap<String, bytes::Bytes>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let budget = self.storage.read_budget().cloned();
+        // Pace large full-segment downloads to ~112 MiB in flight (~16 concurrent 7 MiB
+        // segments, still respecting `read_concurrency`) so the first segments finish promptly
+        // and CPU decoding overlaps fully with network I/O without thrashing connections or
+        // blowing past the download buffer pool. Small objects and range reads keep full
+        // `read_concurrency`.
+        const STREAMING_INFLIGHT_BYTES: usize = 112 << 20;
+        let max_conc = self.storage.read_concurrency();
+        let avg_est = if self.jobs.is_empty() {
+            1
+        } else {
+            let total_est: usize = self.jobs.iter().map(|j| j.estimate).sum();
+            (total_est / self.jobs.len()).max(1)
+        };
+        let in_flight = if self.jobs.iter().all(|j| j.ranged.is_none()) && avg_est >= (2 << 20) {
+            max_conc.min((STREAMING_INFLIGHT_BYTES / avg_est).max(4))
+        } else {
+            max_conc
+        };
+        let decode_concurrency = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let decode_sem = Arc::new(tokio::sync::Semaphore::new(decode_concurrency));
+
+        let tasks = self.jobs.iter().cloned().map(|job| {
+            let storage = self.storage.clone();
+            let budget = budget.clone();
+            let raw_dests = raw_dests.clone();
+            let cancel = cancel.clone();
+            let cancel_notify = cancel_notify.clone();
+            let tracker = tracker.clone();
+            let decode_sem = decode_sem.clone();
+            let prefetched = prefetched.clone();
+            async move {
+                if cancel.load(Ordering::Acquire) {
+                    return Ok::<bool, QdbError>(false);
+                }
+                let reservation = match &budget {
+                    Some(b) => {
+                        let notified = cancel_notify.notified();
+                        tokio::pin!(notified);
+                        if cancel.load(Ordering::Acquire) {
+                            return Ok(false);
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = &mut notified => return Ok(false),
+                            r = b.reserve(job.estimate) => Some(r),
+                        }
+                    }
+                    None => None,
+                };
+                if cancel.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+                let payload = {
+                    let notified = cancel_notify.notified();
+                    tokio::pin!(notified);
+                    if cancel.load(Ordering::Acquire) {
+                        return Ok(false);
+                    }
+                    match job.ranged {
+                        Some(size) => {
+                            let res = tokio::select! {
+                                biased;
+                                _ = &mut notified => return Ok(false),
+                                r = fetch_ranges(storage.as_ref(), &job.key, &job.cols, size) => r,
+                            };
+                            match res {
+                                Ok(p) => p,
+                                Err(e) => {
+                                    cancel.store(true, Ordering::Release);
+                                    cancel_notify.notify_waiters();
+                                    return Err(e);
+                                }
+                            }
+                        }
+                        None => {
+                            let res = tokio::select! {
+                                biased;
+                                _ = &mut notified => return Ok(false),
+                                r = storage.get(&job.key) => r,
+                            };
+                            match res {
+                                Ok(bytes) => Payload::Whole(bytes),
+                                Err(e) => {
+                                    cancel.store(true, Ordering::Release);
+                                    cancel_notify.notify_waiters();
+                                    return Err(e.into());
+                                }
+                            }
+                        }
+                    }
+                };
+                if cancel.load(Ordering::Acquire) {
+                    if let Payload::Whole(Some(bytes)) = payload {
+                        let mut guard = prefetched.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.insert(job.key.clone(), bytes);
+                    }
+                    return Ok(false);
+                }
+                if matches!(payload, Payload::Whole(None)) {
+                    cancel.store(true, Ordering::Release);
+                    cancel_notify.notify_waiters();
+                    return Err(QdbError::corrupt(&job.key, "segment is missing"));
+                }
+                let _permit = {
+                    let notified = cancel_notify.notified();
+                    tokio::pin!(notified);
+                    if cancel.load(Ordering::Acquire) {
+                        if let Payload::Whole(Some(bytes)) = payload {
+                            let mut guard = prefetched.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.insert(job.key.clone(), bytes);
+                        }
+                        return Ok(false);
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = &mut notified => {
+                            if let Payload::Whole(Some(bytes)) = payload {
+                                let mut guard = prefetched.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.insert(job.key.clone(), bytes);
+                            }
+                            return Ok(false);
+                        }
+                        p = decode_sem.acquire() => p.expect("decode semaphore is never closed"),
+                    }
+                };
+                if cancel.load(Ordering::Acquire) {
+                    if let Payload::Whole(Some(bytes)) = payload {
+                        let mut guard = prefetched.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.insert(job.key.clone(), bytes);
+                    }
+                    return Ok(false);
+                }
+                let job_for_decode = job.clone();
+                let cancel_for_decode = cancel.clone();
+                let task_guard = tracker.enter();
+                let joined = tokio::task::spawn_blocking(move || {
+                    let _guard = task_guard;
+                    let out = decode_streaming_direct_job(
+                        &job_for_decode,
+                        payload,
+                        &raw_dests,
+                        &cancel_for_decode,
+                    );
+                    drop(reservation);
+                    out
+                })
+                .await;
+                let res = match joined {
+                    Ok(r) => r,
+                    Err(e) => {
+                        cancel.store(true, Ordering::Release);
+                        cancel_notify.notify_waiters();
+                        return Err(join_error(e));
+                    }
+                };
+                match res {
+                    Ok(None) => Ok(true),
+                    Ok(Some(returned_payload)) => {
+                        cancel.store(true, Ordering::Release);
+                        cancel_notify.notify_waiters();
+                        if let Payload::Whole(Some(bytes)) = returned_payload {
+                            let mut guard = prefetched.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.insert(job.key.clone(), bytes);
+                        }
+                        Ok(false)
+                    }
+                    Err(e) => {
+                        cancel.store(true, Ordering::Release);
+                        cancel_notify.notify_waiters();
+                        Err(e)
+                    }
+                }
+            }
+        });
+
+        let outcomes: Vec<Result<bool>> = futures::stream::iter(tasks)
+            .buffer_unordered(in_flight)
+            .collect()
+            .await;
+
+        let mut all_direct = true;
+        for outcome in outcomes {
+            if !outcome? {
+                all_direct = false;
+            }
+        }
+        if all_direct && !cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        self.meta_cache
+            .mark_non_direct_index(&self.plan.version.index_key, &self.plan.fields);
+        let saved = std::mem::take(&mut *prefetched.lock().unwrap_or_else(|e| e.into_inner()));
+        Ok(Some(PreparedRead {
+            plan: self.plan,
+            prefetched: saved,
+        }))
+    }
+}
+
+/// Returns `Ok(None)` when decoded directly into `raw_dests`, or `Ok(Some(payload))` when the
+/// segment cannot be direct-decoded (returning `payload` so whole bytes can be reused by fallback).
+fn decode_streaming_direct_job(
+    job: &StreamingDirectJob,
+    payload: Payload,
+    raw_dests: &[RawDest],
+    cancel: &AtomicBool,
+) -> Result<Option<Payload>> {
+    if cancel.load(Ordering::Acquire) {
+        return Ok(Some(payload));
+    }
+    match payload {
+        Payload::Whole(Some(bytes)) => {
+            if !codec::is_columnar(&bytes) {
+                return Ok(Some(Payload::Whole(Some(bytes))));
+            }
+            let header = columnar::parse_header_full(&job.key, &bytes)?;
+            for (&seg_col, (_, _, want_dt)) in job.cols.iter().zip(&job.targets) {
+                let Some(&entry) = header.columns.get(seg_col) else {
+                    return Ok(Some(Payload::Whole(Some(bytes))));
+                };
+                if (entry.flags & columnar::FLAG_HAS_NULLS) != 0
+                    || entry.codec == columnar::CODEC_RAW
+                    || header.schema.field(seg_col).data_type() != want_dt
+                {
+                    return Ok(Some(Payload::Whole(Some(bytes))));
+                }
+            }
+            for u in &job.uses {
+                if u.win_first
+                    .checked_add(u.rows)
+                    .is_none_or(|end| end > header.num_rows)
+                {
+                    return Err(QdbError::corrupt(
+                        &job.key,
+                        "row window outside the segment",
+                    ));
+                }
+            }
+            for (&seg_col, &(out_col, width, _)) in job.cols.iter().zip(&job.targets) {
+                let entry = header.columns[seg_col];
+                let field = header.schema.field(seg_col);
+                let col_payload =
+                    &bytes[entry.offset as usize..entry.offset as usize + entry.length as usize];
+                let RawDest(base) = raw_dests[out_col];
+                for u in &job.uses {
+                    let byte_off = u.out_row * width;
+                    let byte_len = u.rows * width;
+                    // SAFETY: distinct `(job, use, out_col)` map to strictly disjoint ranges inside
+                    // `raw_dests[out_col]`, bounded by `total_rows * width`, and `DrainGuard`
+                    // ensures every blocking task exits before `fetch_and_decode_into` returns,
+                    // unwinds, or is dropped.
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            base.add(byte_off).cast::<std::mem::MaybeUninit<u8>>(),
+                            byte_len,
+                        )
+                    };
+                    if !columnar::decode_fixed_column_into(
+                        &job.key,
+                        entry,
+                        field,
+                        col_payload,
+                        header.num_rows,
+                        (u.win_first, u.rows),
+                        dst,
+                    )? {
+                        return Ok(Some(Payload::Whole(Some(bytes))));
+                    }
+                }
+            }
+            Ok(None)
+        }
+        Payload::Whole(None) => Err(QdbError::corrupt(&job.key, "segment is missing")),
+        Payload::Ranges(partial::Layout::Columnar(header), pieces) => {
+            for (&seg_col, (_, _, want_dt)) in job.cols.iter().zip(&job.targets) {
+                let Some(&entry) = header.columns.get(seg_col) else {
+                    return Ok(Some(Payload::Ranges(
+                        partial::Layout::Columnar(header),
+                        pieces,
+                    )));
+                };
+                if (entry.flags & columnar::FLAG_HAS_NULLS) != 0
+                    || entry.codec == columnar::CODEC_RAW
+                    || header.schema.field(seg_col).data_type() != want_dt
+                {
+                    return Ok(Some(Payload::Ranges(
+                        partial::Layout::Columnar(header),
+                        pieces,
+                    )));
+                }
+            }
+            for u in &job.uses {
+                if u.win_first
+                    .checked_add(u.rows)
+                    .is_none_or(|end| end > header.num_rows)
+                {
+                    return Err(QdbError::corrupt(
+                        &job.key,
+                        "row window outside the segment",
+                    ));
+                }
+            }
+            let mut piece_iter = pieces.into_iter();
+            let mut col_payloads = Vec::with_capacity(job.cols.len());
+            for &seg_col in &job.cols {
+                let entry = header.columns[seg_col];
+                let p = if entry.length > 0 {
+                    let p = piece_iter.next().ok_or_else(|| {
+                        QdbError::corrupt(&job.key, "fetched ranges do not match the columns")
+                    })?;
+                    if p.len() != entry.length as usize {
+                        return Err(QdbError::corrupt(
+                            &job.key,
+                            "fetched range has the wrong length",
+                        ));
+                    }
+                    p
+                } else {
+                    bytes::Bytes::new()
+                };
+                col_payloads.push(p);
+            }
+            if piece_iter.next().is_some() {
+                return Err(QdbError::corrupt(
+                    &job.key,
+                    "fetched ranges do not match the columns",
+                ));
+            }
+            for ((&seg_col, &(out_col, width, _)), col_payload) in
+                job.cols.iter().zip(&job.targets).zip(&col_payloads)
+            {
+                let entry = header.columns[seg_col];
+                let field = header.schema.field(seg_col);
+                let RawDest(base) = raw_dests[out_col];
+                for u in &job.uses {
+                    let byte_off = u.out_row * width;
+                    let byte_len = u.rows * width;
+                    // SAFETY: strictly disjoint output slice per `(job, use, out_col)`, drained
+                    // by `DrainGuard`.
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            base.add(byte_off).cast::<std::mem::MaybeUninit<u8>>(),
+                            byte_len,
+                        )
+                    };
+                    if !columnar::decode_fixed_column_into(
+                        &job.key,
+                        entry,
+                        field,
+                        col_payload,
+                        header.num_rows,
+                        (u.win_first, u.rows),
+                        dst,
+                    )? {
+                        return Ok(Some(Payload::Ranges(
+                            partial::Layout::Columnar(header),
+                            col_payloads,
+                        )));
+                    }
+                }
+            }
+            Ok(None)
+        }
+        p @ Payload::Ranges(partial::Layout::Ipc(_), _) => Ok(Some(p)),
+    }
+}
+
 /// One segment file to fetch and decode for [`Library::fetch_slices`], and the row slices
 /// (whole file or windows of it) that use it. Each file is decoded once per read.
 struct FileJob {
@@ -721,10 +1321,31 @@ async fn fetch_ranges(
         match partial::parse_head(key, &head[0])? {
             partial::Head::Layout(layout) => {
                 let spans = layout.spans(key, cols)?;
-                let pieces = storage
-                    .get_ranges(key, &spans)
-                    .await?
-                    .ok_or_else(|| QdbError::corrupt(key, "segment is missing"))?;
+                // Reuse any column spans already covered by the initial head read (e.g. a
+                // compact linear timestamp index) instead of issuing redundant range requests.
+                let head_bytes = &head[0];
+                let head_len = head_bytes.len() as u64;
+                let missing: Vec<std::ops::Range<u64>> =
+                    spans.iter().filter(|r| r.end > head_len).cloned().collect();
+                let mut fetched = if missing.is_empty() {
+                    Vec::new().into_iter()
+                } else {
+                    storage
+                        .get_ranges(key, &missing)
+                        .await?
+                        .ok_or_else(|| QdbError::corrupt(key, "segment is missing"))?
+                        .into_iter()
+                };
+                let mut pieces = Vec::with_capacity(spans.len());
+                for r in spans {
+                    if r.end <= head_len {
+                        pieces.push(head_bytes.slice(r.start as usize..r.end as usize));
+                    } else {
+                        pieces.push(fetched.next().ok_or_else(|| {
+                            QdbError::corrupt(key, "fetched ranges do not match the columns")
+                        })?);
+                    }
+                }
                 return Ok(Payload::Ranges(layout, pieces));
             }
             partial::Head::NeedMore(n)
@@ -1045,6 +1666,31 @@ impl Library {
         dict_fields: &[usize],
         slice_filter: Option<&SliceFilter>,
     ) -> Result<(Vec<RecordBatch>, Vec<std::ops::Range<usize>>)> {
+        self.fetch_slices_with_cache(
+            index,
+            schema,
+            slices,
+            fields,
+            views,
+            dict_fields,
+            slice_filter,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_slices_with_cache(
+        &self,
+        index: &IndexRecord,
+        schema: &SchemaRef,
+        slices: &[&[SegmentEntry]],
+        fields: &[usize],
+        views: bool,
+        dict_fields: &[usize],
+        slice_filter: Option<&SliceFilter>,
+        prefetched: Option<&HashMap<String, bytes::Bytes>>,
+    ) -> Result<(Vec<RecordBatch>, Vec<std::ops::Range<usize>>)> {
         let range_reads = !self.storage.values_pin_storage() && self.storage.prefers_range_reads();
         let columns = ColumnPlan::new(
             index,
@@ -1055,7 +1701,9 @@ impl Library {
             slice_filter,
         )?;
         let files = file_jobs(slices, &columns)?;
-        let decoded = self.fetch_files(files, views).await?;
+        let decoded = self
+            .fetch_files_with_cache(files, views, prefetched)
+            .await?;
         let mut ranges: Vec<std::ops::Range<usize>> =
             decoded.iter().filter_map(|(_, r)| r.clone()).collect();
         ranges.sort_by_key(|r| r.start);
@@ -1132,10 +1780,11 @@ impl Library {
     /// Fetches and decodes complete in any order (results are keyed by slice and group),
     /// so a slow request holds only its own slot: an ordered pipeline would stall every
     /// other slot behind it once they finished.
-    async fn fetch_files(
+    async fn fetch_files_with_cache(
         &self,
         files: Vec<FileJob>,
         views: bool,
+        prefetched: Option<&HashMap<String, bytes::Bytes>>,
     ) -> Result<Vec<(Vec<Decoded>, Option<std::ops::Range<usize>>)>> {
         let pinned = self.storage.values_pin_storage();
         let view_mode = match (pinned, views) {
@@ -1172,20 +1821,35 @@ impl Library {
         let fetches = batches.into_iter().map(|batch| {
             let storage = self.storage.clone();
             let budget = budget.clone();
+            // Reuse whole-object bytes already downloaded by a direct-decode attempt before it
+            // fell back, so nullable/evolved segments are never downloaded twice.
+            let cached_whole: Option<Vec<Option<bytes::Bytes>>> = prefetched.and_then(|map| {
+                if batch.len() == 1 && batch[0].ranged.is_none() {
+                    map.get(&batch[0].key).map(|b| vec![Some(b.clone())])
+                } else {
+                    None
+                }
+            });
             async move {
                 let mut reservation = match &budget {
-                    Some(b) => Some(b.reserve(batch.iter().map(|j| j.estimate).sum()).await),
-                    None => None,
-                };
-                let payloads = match batch.as_slice() {
-                    [job] if job.ranged.is_some() => {
-                        let size = job.ranged.unwrap_or_default();
-                        vec![fetch_ranges(storage.as_ref(), &job.key, &job.cols, size).await?]
+                    Some(b) if cached_whole.is_none() => {
+                        Some(b.reserve(batch.iter().map(|j| j.estimate).sum()).await)
                     }
-                    _ => {
-                        let keys: Vec<String> = batch.iter().map(|j| j.key.clone()).collect();
-                        let values = storage.get_many(&keys).await?;
-                        values.into_iter().map(Payload::Whole).collect()
+                    _ => None,
+                };
+                let payloads = if let Some(values) = cached_whole {
+                    values.into_iter().map(Payload::Whole).collect()
+                } else {
+                    match batch.as_slice() {
+                        [job] if job.ranged.is_some() => {
+                            let size = job.ranged.unwrap_or_default();
+                            vec![fetch_ranges(storage.as_ref(), &job.key, &job.cols, size).await?]
+                        }
+                        _ => {
+                            let keys: Vec<String> = batch.iter().map(|j| j.key.clone()).collect();
+                            let values = storage.get_many(&keys).await?;
+                            values.into_iter().map(Payload::Whole).collect()
+                        }
                     }
                 };
                 let files: Vec<FetchedFile> = batch
@@ -1465,9 +2129,20 @@ impl Library {
         which: std::ops::Range<usize>,
         views: bool,
     ) -> Result<Fetched> {
+        self.fetch_planned_with_cache(plan, which, views, None)
+            .await
+    }
+
+    async fn fetch_planned_with_cache(
+        &self,
+        plan: &ReadPlan,
+        which: std::ops::Range<usize>,
+        views: bool,
+        prefetched: Option<&HashMap<String, bytes::Bytes>>,
+    ) -> Result<Fetched> {
         let selected: Vec<&[SegmentEntry]> = which.clone().map(|i| plan.slice(i)).collect();
         let (batches, view_ranges) = self
-            .fetch_slices(
+            .fetch_slices_with_cache(
                 &plan.index,
                 &plan.stored,
                 &selected,
@@ -1475,6 +2150,7 @@ impl Library {
                 views,
                 &plan.dict_fields,
                 plan.slice_filter.as_ref(),
+                prefetched,
             )
             .await?;
         let mut out = Vec::with_capacity(batches.len());
@@ -1513,35 +2189,9 @@ impl Library {
         if !accept_schema(&plan.version, &plan.schema) {
             return Ok(None);
         }
-        let mut widths = Vec::with_capacity(plan.schema.fields().len());
-        for f in plan.schema.fields() {
-            let Some(w) = f.data_type().primitive_width() else {
-                return Ok(None);
-            };
-            // Only flat 1/2/4/8-byte primitives (excludes Float16 / Decimal128 / Interval).
-            if !matches!(
-                f.data_type(),
-                DataType::Float64
-                    | DataType::Float32
-                    | DataType::Int64
-                    | DataType::Int32
-                    | DataType::Int16
-                    | DataType::Int8
-                    | DataType::UInt64
-                    | DataType::UInt32
-                    | DataType::UInt16
-                    | DataType::UInt8
-                    | DataType::Timestamp(..)
-                    | DataType::Date32
-                    | DataType::Date64
-                    | DataType::Time32(..)
-                    | DataType::Time64(..)
-                    | DataType::Duration(..)
-            ) {
-                return Ok(None);
-            }
-            widths.push(w);
-        }
+        let Some(widths) = direct_primitive_widths(&plan.schema) else {
+            return Ok(None);
+        };
         if plan.slices.is_empty() || widths.is_empty() {
             return Ok(Some(DirectRead {
                 version: plan.version,
@@ -1712,6 +2362,197 @@ impl Library {
         })
         .await
         .map_err(|e| QdbError::Storage(StorageError::Backend(e.to_string())))?
+    }
+
+    /// Plan a read once, returning either a pipelined [`StreamingDirectPlan`] (for fixed-width
+    /// `QDB4` columnar segments on non-pinned stores when `date_range` is not set and
+    /// `accept_schema` accepts the planned result schema) or a [`PreparedRead`] ready for
+    /// [`Library::read_prepared`] without re-planning.
+    pub async fn prepare_streaming_direct_read(
+        &self,
+        symbol: &str,
+        options: &ReadOptions,
+        accept_schema: impl FnOnce(&VersionRecord, &SchemaRef) -> bool,
+    ) -> Result<DirectPlanOrFallback> {
+        let plan = self.plan(symbol, options).await?;
+        let fallback = |plan: ReadPlan| {
+            Ok(DirectPlanOrFallback::Fallback(PreparedRead {
+                plan,
+                prefetched: HashMap::new(),
+            }))
+        };
+        if self.storage.values_pin_storage()
+            || options.date_range.is_some()
+            || plan.date_range.is_some()
+            || self
+                .meta_cache
+                .is_non_direct_index(&plan.version.index_key, &plan.fields)
+            || !accept_schema(&plan.version, &plan.schema)
+        {
+            return fallback(plan);
+        }
+        let Some(widths) = direct_primitive_widths(&plan.schema) else {
+            return fallback(plan);
+        };
+        if plan.slices.is_empty() || widths.is_empty() {
+            let first_row = plan.rows.0;
+            return Ok(DirectPlanOrFallback::Direct(StreamingDirectPlan {
+                storage: self.storage.clone(),
+                meta_cache: self.meta_cache.clone(),
+                plan,
+                first_row,
+                total_rows: 0,
+                widths,
+                jobs: Vec::new(),
+            }));
+        }
+
+        let range_reads = self.storage.prefers_range_reads();
+        let columns = ColumnPlan::new(
+            &plan.index,
+            &plan.stored,
+            &plan.fields,
+            range_reads,
+            &[],
+            None,
+        )?;
+        // Map `(group, seg_col)` -> unique `out_col` (guaranteed unique because `plan.fields` is
+        // deduplicated in `make_plan_with`).
+        let mut out_col_for: HashMap<(usize, usize), usize> =
+            HashMap::with_capacity(columns.located.len());
+        for (out_col, &(g, seg_col)) in columns.located.iter().enumerate() {
+            if out_col_for.insert((g, seg_col), out_col).is_some() {
+                return fallback(plan);
+            }
+        }
+        let mut group_targets: HashMap<usize, Vec<(usize, usize, DataType)>> =
+            HashMap::with_capacity(columns.groups.len());
+        for (&g, group) in &columns.groups {
+            let mut targets = Vec::with_capacity(group.cols.len());
+            for &seg_col in &group.cols {
+                let &out_col = out_col_for
+                    .get(&(g, seg_col))
+                    .ok_or_else(|| QdbError::corrupt("index", "column missing from direct plan"))?;
+                targets.push((
+                    out_col,
+                    widths[out_col],
+                    plan.schema.field(out_col).data_type().clone(),
+                ));
+            }
+            group_targets.insert(g, targets);
+        }
+
+        let mut jobs: Vec<StreamingDirectJob> = Vec::new();
+        let mut by_file: HashMap<(String, usize), usize> = HashMap::new();
+        let mut total_rows = 0usize;
+        let mut first_row: Option<u64> = None;
+        let (row_lo, row_hi) = plan.rows;
+
+        for i in 0..plan.slices.len() {
+            let slice = plan.slice(i);
+            let first_seg = &slice[0];
+            let lo = row_lo.max(first_seg.row_start) - first_seg.row_start;
+            let hi = row_hi.min(first_seg.row_end) - first_seg.row_start;
+            let rows = (hi - lo) as usize;
+            if rows == 0 {
+                continue;
+            }
+            let out_row = total_rows;
+            first_row.get_or_insert(first_seg.row_start + lo);
+            total_rows += rows;
+
+            let slice_rows = (first_seg.row_end - first_seg.row_start) as usize;
+            for (&g, group) in &columns.groups {
+                let seg = slice.iter().find(|s| s.group == g).ok_or_else(|| {
+                    QdbError::corrupt(&first_seg.key, format!("missing group {g}"))
+                })?;
+                if seg.encoding != SegmentEncoding::Columnar {
+                    return fallback(plan);
+                }
+                let win_first = usize::try_from(seg.offset.unwrap_or(0) + lo)
+                    .map_err(|_| QdbError::corrupt(&seg.key, "row window overflow"))?;
+                let at = *by_file.entry((seg.key.clone(), g)).or_insert_with(|| {
+                    let ranged = seg.size.filter(|&size| {
+                        group.range_share.is_some() && size >= RANGE_READ_MIN_BYTES
+                    });
+                    let estimate = match (ranged, seg.size) {
+                        (Some(size), _) => {
+                            (size as f64 * group.range_share.unwrap_or(1.0)) as usize
+                                + partial::HEAD_BYTES as usize
+                        }
+                        (None, Some(size)) => size as usize,
+                        (None, None) => {
+                            let file_rows = seg.offset.unwrap_or(0) as usize + slice_rows;
+                            file_rows.saturating_mul(group.row_bytes)
+                        }
+                    };
+                    jobs.push(StreamingDirectJob {
+                        key: seg.key.clone(),
+                        cols: group.cols.clone(),
+                        targets: group_targets[&g].clone(),
+                        uses: Vec::new(),
+                        estimate,
+                        ranged,
+                    });
+                    jobs.len() - 1
+                });
+                jobs[at].uses.push(StreamingDirectUse {
+                    out_row,
+                    win_first,
+                    rows,
+                });
+            }
+        }
+
+        let first_row = first_row.unwrap_or(plan.rows.0);
+        Ok(DirectPlanOrFallback::Direct(StreamingDirectPlan {
+            storage: self.storage.clone(),
+            meta_cache: self.meta_cache.clone(),
+            plan,
+            first_row,
+            total_rows,
+            widths,
+            jobs: jobs.into_iter().map(Arc::new).collect(),
+        }))
+    }
+
+    /// Execute an already-planned [`PreparedRead`], reusing any segment payloads already fetched.
+    pub async fn read_prepared(
+        &self,
+        prepared: PreparedRead,
+        allow_views: bool,
+        preserve_string_dicts: bool,
+    ) -> Result<ReadResult> {
+        let mut plan = prepared.plan;
+        if preserve_string_dicts {
+            plan.dict_fields = plan
+                .fields
+                .iter()
+                .copied()
+                .filter(|&f| {
+                    matches!(
+                        plan.stored.field(f).data_type(),
+                        DataType::Utf8 | DataType::LargeUtf8
+                    )
+                })
+                .collect();
+        }
+        let prefetched = (!prepared.prefetched.is_empty()).then_some(&prepared.prefetched);
+        let fetched = self
+            .fetch_planned_with_cache(&plan, 0..plan.slices.len(), allow_views, prefetched)
+            .await?;
+        Ok(ReadResult {
+            first_row: fetched.first_row.unwrap_or(plan.rows.0),
+            version: plan.version,
+            schema: plan.schema,
+            batches: fetched.batches,
+            view_ranges: fetched.view_ranges,
+        })
+    }
+
+    /// Whether this library's storage pins memory across reads (LMDB).
+    pub fn is_pinned_storage(&self) -> bool {
+        self.storage.values_pin_storage()
     }
 
     /// Read a symbol: the selected rows and columns of one version, fetched in parallel.
