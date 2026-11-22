@@ -18,9 +18,10 @@ use super::{
 /// Compact uncompacted symbol delta objects into `{lib}/symbols/.m` once at least this many
 /// accumulate on a remote object store.
 const SYMBOL_COMPACT_THRESHOLD: usize = 32;
-/// Age after which an orphaned `~p/{ts}_{uuid}` pending-delete marker (left by a crashed deleter)
-/// is safe to reap on a subsequent delete after `~d` is bumped.
-const STALE_PENDING_DELETE_SECS: u64 = 300;
+/// Age, by the reaping client's clock, after which a `~d/{ts}_{uuid}` pending-delete marker is
+/// treated as left by a crashed deleter and removed by a later delete of the same symbol once it
+/// has bumped `~e`. Assumes deletes finish, and client clocks agree, within this window.
+const STALE_PENDING_DELETE_SECS: u64 = 3600;
 
 impl Library {
     // ---------------------------------------------------------------- listing
@@ -64,7 +65,6 @@ impl Library {
         let entries = self.storage.list_entries(&prefix).await?;
         let mut manifest_entry: Option<ListEntry> = None;
         let mut add_syms: Vec<String> = Vec::new();
-        let mut legacy_syms: HashSet<String> = HashSet::new();
         let mut tombstone_syms: HashSet<String> = HashSet::new();
         let mut add_delta_keys: Vec<String> = Vec::new();
         let mut tombstone_delta_keys: Vec<String> = Vec::new();
@@ -79,11 +79,6 @@ impl Library {
                 SymbolKeyKind::Tombstone(sym) => {
                     tombstone_syms.insert(sym);
                     tombstone_delta_keys.push(entry.key);
-                }
-                SymbolKeyKind::Symbol(sym) => {
-                    legacy_syms.insert(sym.clone());
-                    add_syms.push(sym);
-                    add_delta_keys.push(entry.key);
                 }
                 SymbolKeyKind::Other => {}
             }
@@ -125,7 +120,6 @@ impl Library {
 
         // Ground-truth check every tombstoned symbol against `{lib}/versions/{sym}/`: if live
         // versions exist (e.g. deleted then re-created), keep/include it; otherwise drop it.
-        let mut dropped_legacy: Vec<String> = Vec::new();
         if !tombstone_syms.is_empty() {
             let checks = tombstone_syms.into_iter().map(|sym| async move {
                 let exists = self.has_symbol(&sym).await?;
@@ -137,9 +131,6 @@ impl Library {
                 if exists {
                     live.insert(sym);
                 } else {
-                    if legacy_syms.contains(&sym) {
-                        dropped_legacy.push(sym.clone());
-                    }
                     live.remove(&sym);
                 }
             }
@@ -155,7 +146,9 @@ impl Library {
 
         // Before writing a compacted manifest, verify newly added symbols (not yet in the
         // manifest) against `{lib}/versions/{sym}/` so a stale `.a/` marker observed across
-        // concurrent compaction pages can never resurrect a deleted symbol into `.m`.
+        // concurrent compaction pages can never resurrect a deleted symbol into `.m`. A call that
+        // does not compact skips this check, so a multi-page listing torn by a concurrent
+        // compaction can return a just-deleted symbol once; the next call drops it.
         if should_compact && !unique_new_adds.is_empty() {
             let checks = unique_new_adds.into_iter().map(|sym| async move {
                 let exists = self.has_symbol(&sym).await?;
@@ -165,9 +158,6 @@ impl Library {
                 futures::stream::iter(checks).buffer_unordered(self.storage.read_concurrency());
             while let Some((sym, exists)) = stream.try_next().await? {
                 if !exists {
-                    if legacy_syms.contains(&sym) {
-                        dropped_legacy.push(sym.clone());
-                    }
                     live.remove(&sym);
                 }
             }
@@ -240,21 +230,6 @@ impl Library {
                         .is_err()
                 {
                     self.meta_cache.record_compact_failure(&self.name);
-                }
-                // Re-verify any dropped symbol whose legacy fixed-name marker (`symbols/{sym}`)
-                // was deleted; unique v5 `.a/{sym}/{uuid}` markers cannot collide with newer
-                // writes.
-                for sym in dropped_legacy {
-                    if matches!(self.has_symbol(&sym).await, Ok(true)) {
-                        let _ = self
-                            .storage
-                            .put(
-                                &self.keys.symbol_add(&sym),
-                                bytes::Bytes::new(),
-                                PutMode::Overwrite,
-                            )
-                            .await;
-                    }
                 }
             }
         }
@@ -375,8 +350,8 @@ impl Library {
                     .await?;
             }
             // Write a timestamped pending-delete marker BEFORE deleting version records. Readers
-            // seeing any key under `~p/` refuse to cache version lists, preventing phantom cached
-            // versions even if this process crashes before bumping `~d`.
+            // seeing any key under `~d/` refuse to cache version lists, preventing phantom cached
+            // versions even if this process crashes before bumping `~e`.
             let key = self.keys.version_delete_pending(symbol, now_secs);
             self.storage
                 .put(&key, bytes::Bytes::new(), PutMode::Overwrite)
@@ -415,34 +390,38 @@ impl Library {
             self.meta_cache
                 .invalidate_version_list(&self.keys.versions_prefix(symbol));
         }
-        match self.version_numbers(symbol).await {
-            Ok(nums) if nums.is_empty() => {
-                if !v5_layout
-                    && let Err(e) = self.storage.delete(&self.keys.symbol(symbol)).await
-                    && post_err.is_none()
-                {
-                    post_err = Some(e.into());
-                }
-                if v5_layout
-                    && let Err(e) = self
-                        .storage
-                        .put(
-                            &self.keys.symbol_tombstone(symbol),
-                            bytes::Bytes::new(),
-                            PutMode::Overwrite,
-                        )
-                        .await
-                    && post_err.is_none()
-                {
-                    post_err = Some(e.into());
-                }
-            }
-            Ok(_) => {}
+        let listed_empty = match self.version_numbers(symbol).await {
+            Ok(nums) => nums.is_empty(),
             Err(e) => {
                 if post_err.is_none() {
                     post_err = Some(e);
                 }
+                false
             }
+        };
+        if listed_empty
+            && !v5_layout
+            && let Err(e) = self.storage.delete(&self.keys.symbol(symbol)).await
+            && post_err.is_none()
+        {
+            post_err = Some(e.into());
+        }
+        // Tombstone again once the versions are gone, even if the listing above failed: a
+        // concurrent compaction may already have removed the pre-emptive tombstone. A spare
+        // tombstone is harmless, since `list_symbols` checks tombstoned symbols against versions.
+        if v5_layout
+            && (remaining_numbers.is_empty() || listed_empty)
+            && let Err(e) = self
+                .storage
+                .put(
+                    &self.keys.symbol_tombstone(symbol),
+                    bytes::Bytes::new(),
+                    PutMode::Overwrite,
+                )
+                .await
+            && post_err.is_none()
+        {
+            post_err = Some(e.into());
         }
         let gc_res = self.storage.delete_many(&garbage).await;
         if let Err(e) = gc_res {

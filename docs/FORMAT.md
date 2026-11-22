@@ -22,8 +22,8 @@ be 1–255 bytes with no control characters. `_qdb` is reserved as a library nam
 | `{lib}/symbols/.a/{sym}/{uuid}` | empty per-write add marker (format version 5) | created once, deleted on compaction |
 | `{lib}/symbols/.d/{sym}/{uuid}` | empty deletion tombstone (format version 5) | created once, deleted on compaction |
 | `{lib}/versions/{sym}/{version:020}` | `VersionRecord` | created once (atomic create) |
-| `{lib}/versions/{sym}/~p/{ts}_{uuid}` | pending version-deletion marker (format version 5) | created before delete, removed after `~d` |
-| `{lib}/versions/{sym}/~d` | random deletion-epoch nonce (format version 5) | overwritten on version delete |
+| `{lib}/versions/{sym}/~d/{ts}_{uuid}` | pending version-deletion marker (format version 5) | created before delete, removed after `~e` |
+| `{lib}/versions/{sym}/~e` | random deletion-epoch nonce (format version 5) | overwritten on version delete |
 | `{lib}/index/{sym}/{uuid}` | `IndexRecord` | immutable |
 | `{lib}/data/{sym}/{uuid}` | `QDB4` columnar, Arrow IPC, or legacy Parquet segment | immutable |
 | `{lib}/snapshots/{snap}` | `SnapshotRecord` | created once |
@@ -43,7 +43,7 @@ numerically. The latest version is the highest-numbered version key.
 Libraries created on local stores (`mem://`, `file://`, `lmdb://`) write `format_version: 1`.
 Libraries created on remote object stores (`s3://`, `r2://`, `gs://`, `az://`) write
 `format_version: 5` to opt into symbol-list compaction (`SymbolListManifest` and tombstones under
-`{lib}/symbols/`) and version-deletion epoch markers (`{lib}/versions/{sym}/~d`, which sort after
+`{lib}/symbols/`) and version-deletion epoch markers (`{lib}/versions/{sym}/~e`, which sort after
 all decimal version keys so readers can validate cached version lists with `ListObjectsV2`
 `start-after`). Existing v1–v4 remote libraries stay uncompacted and continue to work without
 migration.
@@ -230,9 +230,8 @@ stores; also readable if copied to local disk):
 - Writers place a unique empty add marker at `{lib}/symbols/.a/{sym}/{uuid}` on commit (and
   periodically trigger best-effort compaction so markers stay bounded on write-heavy workloads).
   Deleting the last live version of a symbol writes a pre-emptive tombstone at
-  `{lib}/symbols/.d/{sym}/{uuid}` before removing the version objects and always writes a
-  post-delete tombstone once the version prefix is empty (so a concurrent compaction during
-  deletion cannot lose the tombstone).
+  `{lib}/symbols/.d/{sym}/{uuid}` before removing the version objects and a second one after
+  (so a concurrent compaction during deletion cannot lose the tombstone).
 - `list_symbols` lists `{lib}/symbols/`, merges the manifest (if present) with any pending add
   markers, checks every tombstoned symbol against `{lib}/versions/{sym}/` (keeping it if live
   versions exist, dropping it otherwise), and—on remote stores, once at least 32 deltas accumulate
@@ -242,3 +241,21 @@ stores; also readable if copied to local disk):
   fresh random `nonce`. Compaction errors (such as read-only credentials) never fail `list_symbols`,
   and only the CAS winner deletes observed add markers first and observed tombstones only after
   add-marker deletion succeeds.
+- Compaction needs a store that enforces these conditional PUTs (`If-None-Match: *`, `If-Match`,
+  or the GCS generation precondition), as S3, R2, GCS and Azure do. On a store that ignores them,
+  two compactors can both commit and the second can drop a symbol only the first one saw.
+
+### Version-list markers
+
+Libraries with `LibraryConfig.format_version >= 5` keep two kinds of marker next to the version
+records. Both sort after every decimal version key, and `~d/` sorts before `~e`:
+
+- Deleting versions writes `{lib}/versions/{sym}/~d/{unix_secs:012}_{uuid}`, deletes the version
+  records, overwrites `{lib}/versions/{sym}/~e` with a fresh random nonce, then removes its `~d/`
+  marker.
+- Readers cache a symbol's version list only when no `~d/` marker is present, and revalidate it
+  with a `start-after` listing from the second-newest cached version. That listing returns the
+  newest version, `~e` and any `~d/` marker; a changed `~e` or any `~d/` marker drops the cache.
+- A `~d/` marker older than one hour, by the clock of the client that sees it, is treated as left
+  by a crashed deleter and removed by the next delete of that symbol. This assumes deletes finish,
+  and client clocks agree, within an hour.

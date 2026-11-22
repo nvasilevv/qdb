@@ -119,19 +119,19 @@ impl LibraryKeys {
         format!("{}{version:020}", self.versions_prefix(symbol))
     }
 
-    /// Per-symbol deletion epoch marker on format v5 libraries.
-    /// `'~'` (`0x7E`) sorts strictly after all digits `'0'..'9'`, so `ListObjectsV2`
-    /// `start-after` on any version key always observes this marker alongside new versions.
+    /// Per-symbol deletion epoch marker on format v5 libraries. `'~'` (`0x7E`) sorts after every
+    /// digit, so a `start-after` listing from any version key also returns this marker, and
+    /// `~e` sorts after the `~d/` pending-delete markers (see below).
     pub fn version_delete_epoch(&self, symbol: &str) -> String {
-        format!("{}~d", self.versions_prefix(symbol))
+        format!("{}~e", self.versions_prefix(symbol))
     }
 
-    /// Prefix for pending version-deletion markers on format v5 libraries. Written before
-    /// `delete_many` and removed after `~d` is bumped; while any key under this prefix exists,
-    /// readers refuse to cache version lists so a crash mid-deletion can never leave phantom
-    /// versions cached.
+    /// Prefix for pending version-deletion markers on format v5 libraries. Written before the
+    /// version records are deleted and removed after `~e` is bumped; while one exists, readers do
+    /// not cache the version list. They sort before `~e`, so a listing reads them no later than
+    /// the epoch, even across a page boundary.
     pub fn version_delete_pending_prefix(&self, symbol: &str) -> String {
-        format!("{}~p/", self.versions_prefix(symbol))
+        format!("{}~d/", self.versions_prefix(symbol))
     }
 
     pub fn version_delete_pending(&self, symbol: &str, now_secs: u64) -> String {
@@ -174,7 +174,7 @@ pub fn version_from_key(key: &str) -> Option<u64> {
     key.rsplit('/').next()?.parse().ok()
 }
 
-/// Age in seconds of a timestamped pending version-deletion marker (`~p/{unix_secs:012}_{uuid}`),
+/// Age in seconds of a timestamped pending version-deletion marker (`~d/{unix_secs:012}_{uuid}`),
 /// or `None` if the key does not carry a timestamp prefix.
 pub fn pending_delete_age_secs(pending_prefix: &str, key: &str, now_secs: u64) -> Option<u64> {
     let rest = key.strip_prefix(pending_prefix)?;
@@ -195,8 +195,7 @@ pub enum SymbolKeyKind {
     /// Unique per-write v5 add marker (`{lib}/symbols/.a/{sym}/{uuid}`).
     Add(String),
     Tombstone(String),
-    /// Legacy fixed-key symbol marker (`{lib}/symbols/{sym}`).
-    Symbol(String),
+    /// Anything else. Format v5 libraries never hold v1–v4 `{lib}/symbols/{sym}` markers.
     Other,
 }
 
@@ -220,11 +219,7 @@ pub fn parse_symbol_entry(prefix: &str, key: &str) -> SymbolKeyKind {
         };
         return unescape(escaped).map_or(SymbolKeyKind::Other, SymbolKeyKind::Tombstone);
     }
-    // Escaped symbol names never start with `.` (`escape` turns `.` into `%2E`).
-    if rest.starts_with('.') || rest.contains('/') {
-        return SymbolKeyKind::Other;
-    }
-    unescape(rest).map_or(SymbolKeyKind::Other, SymbolKeyKind::Symbol)
+    SymbolKeyKind::Other
 }
 
 #[cfg(test)]

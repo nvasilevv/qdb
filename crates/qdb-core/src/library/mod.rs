@@ -233,11 +233,11 @@ struct CachedVersionList {
 }
 
 /// Two-phase state for per-symbol version-list caching so a non-atomic / multi-page full listing
-/// can never cache torn pre-delete versions under a post-delete `~d` epoch while keeping every
+/// can never cache torn pre-delete versions under a post-delete `~e` epoch while keeping every
 /// `version_entries` call to a single `ListObjectsV2` request.
 #[derive(Debug, Clone)]
 enum CachedVersionState {
-    /// First clean full listing with `>= 2` versions observed this `~d` epoch; the next clean
+    /// First clean full listing with `>= 2` versions observed this `~e` epoch; the next clean
     /// full listing with the same epoch promotes to `Ready`.
     ObservedEpoch(Option<ContentTag>),
     /// Confirmed consistent full listing safe to validate incrementally via `start-after`.
@@ -325,7 +325,7 @@ impl<V> ByteLru<V> {
 /// lookup against the live `(etag, version, size)` returned by `ListObjectsV2`, so concurrent
 /// writers and delete-then-recreate cycles never observe stale data. Per-symbol version lists are
 /// validated via `ListObjectsV2` `start-after` against the latest cached version's tag, the
-/// `{lib}/versions/{sym}/~d` deletion epoch marker, and the absence of `{lib}/versions/{sym}/~p/`
+/// `{lib}/versions/{sym}/~e` deletion epoch marker, and the absence of `{lib}/versions/{sym}/~d/`
 /// pending-delete markers. Index objects carry fresh UUIDv4 keys and are strictly immutable.
 #[derive(Debug)]
 pub(crate) struct MetaCache {
@@ -600,7 +600,7 @@ impl Library {
     }
 
     /// Whether this library uses the format v5 on-disk layout (`{lib}/symbols/.m`, `.a/`, `.d/`,
-    /// and `{lib}/versions/{sym}/~p/`, `~d`). Driven strictly by the stored `format_version`,
+    /// and `{lib}/versions/{sym}/~d/`, `~e`). Driven strictly by the stored `format_version`,
     /// independent of whether the current `Storage` wrapper reports `is_remote()`.
     pub(crate) fn uses_v5_layout(&self) -> bool {
         self.format_version >= SYMBOL_MANIFEST_FORMAT_VERSION
@@ -644,9 +644,11 @@ impl Library {
 
         let delete_epoch_key = self.keys.version_delete_epoch(symbol);
         let delete_pending_prefix = self.keys.version_delete_pending_prefix(symbol);
-        // Split a listing into sorted versions, the `~d` deletion epoch, and whether the markers
-        // allow caching (no `~p/` pending delete, and a `~d` that carries a content tag). Both
-        // markers sort after every decimal version key, so they are on the listing's last page.
+        // Split a listing into sorted versions, the `~e` deletion epoch, and whether the markers
+        // allow caching (no `~d/` pending delete, and a `~e` that carries a content tag). Both
+        // markers sort after every decimal version key, and `~d/` before `~e`: a deleter writes
+        // `~d/` before deleting versions and removes it only after bumping `~e`, so a listing that
+        // reads `~d/` no later than `~e` sees either the marker or the new epoch.
         let split = |entries: Vec<ListEntry>| {
             let mut versions: Vec<(u64, ListEntry)> = Vec::new();
             let mut epoch: Option<ContentTag> = None;
@@ -674,7 +676,7 @@ impl Library {
         let state = self.meta_cache.get_version_list(&prefix);
 
         // Fast path: list only from `last_v - 1` onward via `start-after`. Any active or crashed
-        // version deletion leaves a `~p/` marker and any completed one changes `~d`, while a
+        // version deletion leaves a `~d/` marker and any completed one changes `~e`, while a
         // symbol delete/recreate changes `last_v`'s presence or tag; each falls through to a full
         // listing.
         if let Some(CachedVersionState::Ready(cached)) = &state
@@ -711,7 +713,7 @@ impl Library {
         }
 
         // Full listing. A multi-page listing is not atomic: a version delete that starts and
-        // finishes while it runs can leave deleted versions on early pages next to the new `~d`
+        // finishes while it runs can leave deleted versions on early pages next to the new `~e`
         // on the last page. So a full listing is cached only when an earlier full listing, which
         // completed before this one started, saw the same epoch with no pending delete.
         let entries = self.storage.list_entries(&prefix).await?;

@@ -2555,6 +2555,11 @@ impl Library {
         self.storage.values_pin_storage()
     }
 
+    /// True on remote object stores (S3, R2, GCS, Azure); see [`Storage::is_remote`].
+    pub fn is_remote_storage(&self) -> bool {
+        self.storage.is_remote()
+    }
+
     /// Read a symbol: the selected rows and columns of one version, fetched in parallel.
     pub async fn read(&self, symbol: &str, options: ReadOptions) -> Result<ReadResult> {
         self.read_inner(symbol, options, false).await

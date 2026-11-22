@@ -687,7 +687,7 @@ async fn version_list_start_after_tail_and_delete_epoch_invalidation() {
     assert_eq!(v2, vec![5, 4, 3, 2, 1, 0]);
     assert_eq!(storage.lists_after.load(Ordering::SeqCst), 1);
 
-    // Another client deletes an OLDER version (v2): `~d` deletion epoch forces cache invalidation.
+    // Another client deletes an OLDER version (v2): `~e` deletion epoch forces cache invalidation.
     writer.delete_versions("s", &[2]).await.unwrap();
     let v3: Vec<u64> = reader
         .list_versions(Some("s"))
@@ -1182,10 +1182,10 @@ async fn pending_delete_marker_disables_version_list_cache_on_crash() {
     // Warm reader cache (v0..=v3).
     assert_eq!(reader.list_versions(Some("s")).await.unwrap().len(), 4);
 
-    // Simulate a deleter that wrote `~p/{uuid}` and deleted v1, then crashed BEFORE bumping `~d`.
+    // Simulate a deleter that wrote `~d/{uuid}` and deleted v1, then crashed BEFORE bumping `~e`.
     storage
         .put(
-            "crash/versions/s/~p/crashed-deleter",
+            "crash/versions/s/~d/crashed-deleter",
             Bytes::new(),
             PutMode::Overwrite,
         )
@@ -1196,7 +1196,7 @@ async fn pending_delete_marker_disables_version_list_cache_on_crash() {
         .await
         .unwrap();
 
-    // Reader must see `~p/` in `start-after`, invalidate cache, and return [3, 2, 0] (NO phantom v1).
+    // Reader must see `~d/` in `start-after`, invalidate cache, and return [3, 2, 0] (NO phantom v1).
     let live: Vec<u64> = reader
         .list_versions(Some("s"))
         .await
@@ -1269,7 +1269,7 @@ async fn v5_library_opened_via_non_remote_storage_reads_manifest_and_writes_tomb
     assert_eq!(syms.len(), 35);
     assert!(!syms.iter().any(|s| s.starts_with('.')));
 
-    // Deleting through the non-remote wrapper must still write a v5 tombstone and `~d` so remote
+    // Deleting through the non-remote wrapper must still write a v5 tombstone and `~e` so remote
     // readers never see stale state.
     local_lib.delete("s03").await.unwrap();
     assert_eq!(local_lib.list_symbols().await.unwrap().len(), 34);
@@ -1423,6 +1423,8 @@ struct HookOnVersionDelete {
     inner: Arc<CountingRemote>,
     fired: std::sync::atomic::AtomicBool,
     observer: std::sync::Mutex<Option<Library>>,
+    /// Fail the first version listing after the hooked `delete_many`.
+    fail_next_version_list: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]
@@ -1466,6 +1468,12 @@ impl Storage for HookOnVersionDelete {
         self.inner.list(prefix).await
     }
     async fn list_entries(&self, prefix: &str) -> qdb_core::storage::Result<Vec<ListEntry>> {
+        if prefix.contains("/versions/")
+            && self.fired.load(Ordering::SeqCst)
+            && self.fail_next_version_list.swap(false, Ordering::SeqCst)
+        {
+            return Err(StorageError::Backend("503 SlowDown".into()));
+        }
         self.inner.list_entries(prefix).await
     }
     async fn list_entries_after(
@@ -1507,6 +1515,7 @@ async fn preemptive_tombstone_compacted_during_delete_never_strands_symbol() {
         inner: backing.clone(),
         fired: std::sync::atomic::AtomicBool::new(false),
         observer: std::sync::Mutex::new(Some(observer.clone())),
+        fail_next_version_list: std::sync::atomic::AtomicBool::new(false),
     });
     let deleter = Arctic::with_storage(hooked)
         .get_library("strand")
@@ -1521,8 +1530,47 @@ async fn preemptive_tombstone_compacted_during_delete_never_strands_symbol() {
     assert_eq!(syms.len(), 34);
 }
 
+#[tokio::test]
+async fn failed_listing_after_delete_never_strands_symbol() {
+    let backing = Arc::new(CountingRemote::new());
+    let observer = Arctic::with_storage(backing.clone())
+        .create_library("strand2", LibraryOptions::default())
+        .await
+        .unwrap();
+    for i in 0..35 {
+        observer
+            .write(
+                &format!("s{i:02}"),
+                small_frame(0, 2, 0.0),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(observer.list_symbols().await.unwrap().len(), 35);
+
+    // A concurrent compaction removes the pre-emptive tombstone while the versions still exist,
+    // then the deleter's post-delete version listing fails.
+    let hooked = Arc::new(HookOnVersionDelete {
+        inner: backing.clone(),
+        fired: std::sync::atomic::AtomicBool::new(false),
+        observer: std::sync::Mutex::new(Some(observer.clone())),
+        fail_next_version_list: std::sync::atomic::AtomicBool::new(true),
+    });
+    let deleter = Arctic::with_storage(hooked)
+        .get_library("strand2")
+        .await
+        .unwrap();
+    assert!(deleter.delete("s05").await.is_err());
+
+    assert!(!observer.has_symbol("s05").await.unwrap());
+    let syms = observer.list_symbols().await.unwrap();
+    assert!(!syms.contains(&"s05".to_string()), "s05 stranded: {syms:?}");
+    assert_eq!(syms.len(), 34);
+}
+
 /// Simulates a non-atomic multi-page full listing where a delete starts and completes mid-list,
-/// so page 1 returns a soon-deleted version while the end of the listing sees the post-delete `~d`
+/// so page 1 returns a soon-deleted version while the end of the listing sees the post-delete `~e`
 /// epoch (Council R2 Opus #2 / Fable L1).
 #[derive(Debug)]
 struct NonAtomicFullListStorage {
@@ -1556,12 +1604,12 @@ impl Storage for NonAtomicFullListStorage {
         if prefix.contains("/versions/s/") && self.inject_once.swap(false, Ordering::SeqCst) {
             let del = self.deleter.lock().unwrap().clone();
             if let Some(del) = del {
-                // Delete v1 AFTER page 1 captured v1, then append the new `~d` as page 2 would see it.
+                // Delete v1 AFTER page 1 captured v1, then append the new `~e` as page 2 would see it.
                 del.delete_versions("s", &[1]).await.unwrap();
                 let post = self.inner.list_entries(prefix).await?;
-                entries.retain(|e| !e.key.ends_with("/~d") && !e.key.contains("/~p/"));
+                entries.retain(|e| !e.key.ends_with("/~e") && !e.key.contains("/~d/"));
                 for e in post {
-                    if e.key.ends_with("/~d") || e.key.contains("/~p/") {
+                    if e.key.ends_with("/~e") || e.key.contains("/~d/") {
                         entries.push(e);
                     }
                 }
@@ -1867,13 +1915,13 @@ async fn expired_pending_delete_marker_reaped_on_next_delete() {
             .await
             .unwrap();
     }
-    // Inject an expired timestamped `~p/` marker (timestamp = 1s since epoch) and a fresh one.
+    // Inject an expired timestamped `~d/` marker (timestamp = 1s since epoch) and a fresh one.
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let expired_key = "reap/versions/s/~p/000000000001_expired";
-    let fresh_key = format!("reap/versions/s/~p/{now_secs:012}_fresh");
+    let expired_key = "reap/versions/s/~d/000000000001_expired";
+    let fresh_key = format!("reap/versions/s/~d/{now_secs:012}_fresh");
     storage
         .put(expired_key, Bytes::new(), PutMode::Overwrite)
         .await
@@ -1886,7 +1934,7 @@ async fn expired_pending_delete_marker_reaped_on_next_delete() {
     lib.delete_versions("s", &[0]).await.unwrap();
 
     // Expired marker must be reaped; fresh concurrent marker must be preserved.
-    let remaining = storage.list("reap/versions/s/~p/").await.unwrap();
+    let remaining = storage.list("reap/versions/s/~d/").await.unwrap();
     assert!(!remaining.contains(&expired_key.to_string()));
     assert!(remaining.contains(&fresh_key));
 }
@@ -1952,4 +2000,142 @@ async fn non_direct_index_cache_scoped_to_requested_columns() {
         ok_clean,
         "non-null column subset must still decode directly even after nullable column fell back"
     );
+}
+
+/// Version-list marker names under `{lib}/versions/{sym}/`: pending deletions and the epoch.
+const PENDING_MARKER_DIR: &str = "~d/";
+const EPOCH_MARKER: &str = "~e";
+
+/// Splits one listing of `versions/s/` into two pages right after the first marker key, and lets
+/// an in-flight delete finish (bump the epoch, remove its pending marker) between the two pages.
+#[derive(Debug)]
+struct MarkerBoundaryPaged {
+    inner: Arc<CountingRemote>,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+impl MarkerBoundaryPaged {
+    async fn paged(
+        &self,
+        prefix: &str,
+        entries: Vec<ListEntry>,
+    ) -> qdb_core::storage::Result<Vec<ListEntry>> {
+        if !(prefix.ends_with("/versions/s/") && self.armed.swap(false, Ordering::SeqCst)) {
+            return Ok(entries);
+        }
+        let markers = format!("{prefix}~");
+        let cut = entries
+            .iter()
+            .position(|e| e.key.starts_with(&markers))
+            .map_or(entries.len(), |i| i + 1);
+        let mut page = entries[..cut].to_vec();
+        let last = page.last().map(|e| e.key.clone()).unwrap_or_default();
+        // The deleter finishes between the two page requests.
+        let pending = self
+            .inner
+            .list(&format!("{prefix}{PENDING_MARKER_DIR}"))
+            .await?;
+        self.inner
+            .put(
+                &format!("{prefix}{EPOCH_MARKER}"),
+                Bytes::from_static(b"new-epoch"),
+                PutMode::Overwrite,
+            )
+            .await?;
+        self.inner.delete_many(&pending).await?;
+        page.extend(self.inner.list_entries_after(prefix, &last).await?);
+        Ok(page)
+    }
+}
+
+#[async_trait]
+impl Storage for MarkerBoundaryPaged {
+    async fn get(&self, key: &str) -> qdb_core::storage::Result<Option<Bytes>> {
+        self.inner.get(key).await
+    }
+    async fn put(&self, key: &str, value: Bytes, mode: PutMode) -> qdb_core::storage::Result<()> {
+        self.inner.put(key, value, mode).await
+    }
+    async fn delete(&self, key: &str) -> qdb_core::storage::Result<()> {
+        self.inner.delete(key).await
+    }
+    async fn delete_many(&self, keys: &[String]) -> qdb_core::storage::Result<()> {
+        self.inner.delete_many(keys).await
+    }
+    async fn list(&self, prefix: &str) -> qdb_core::storage::Result<Vec<String>> {
+        self.inner.list(prefix).await
+    }
+    async fn list_entries(&self, prefix: &str) -> qdb_core::storage::Result<Vec<ListEntry>> {
+        let entries = self.inner.list_entries(prefix).await?;
+        self.paged(prefix, entries).await
+    }
+    async fn list_entries_after(
+        &self,
+        prefix: &str,
+        after: &str,
+    ) -> qdb_core::storage::Result<Vec<ListEntry>> {
+        let entries = self.inner.list_entries_after(prefix, after).await?;
+        self.paged(prefix, entries).await
+    }
+    fn is_remote(&self) -> bool {
+        true
+    }
+    fn describe(&self) -> String {
+        "marker-boundary-paged".into()
+    }
+}
+
+#[tokio::test]
+async fn page_boundary_between_version_markers_never_validates_stale_list() {
+    let backing = Arc::new(CountingRemote::new());
+    let writer = Arctic::with_storage(backing.clone())
+        .create_library("pb", LibraryOptions::default())
+        .await
+        .unwrap();
+    for i in 0..5 {
+        writer
+            .write("s", small_frame(0, 3, i as f64), Default::default())
+            .await
+            .unwrap();
+    }
+    // An earlier delete leaves an epoch marker, so the reader caches a list under that epoch.
+    writer.delete_versions("s", &[0]).await.unwrap();
+    let storage = Arc::new(MarkerBoundaryPaged {
+        inner: backing.clone(),
+        armed: std::sync::atomic::AtomicBool::new(false),
+    });
+    let reader = Arctic::with_storage(storage.clone())
+        .get_library("pb")
+        .await
+        .unwrap();
+    // Promote the version list to the `start-after` cache and cache the records.
+    for _ in 0..3 {
+        assert_eq!(reader.list_versions(Some("s")).await.unwrap().len(), 4);
+    }
+
+    // A deleter has written its pending marker and deleted v1 before the reader's next call,
+    // but has not bumped the epoch yet.
+    backing
+        .put(
+            &format!("pb/versions/s/{PENDING_MARKER_DIR}000000000001_x"),
+            Bytes::new(),
+            PutMode::Overwrite,
+        )
+        .await
+        .unwrap();
+    backing
+        .delete("pb/versions/s/00000000000000000001")
+        .await
+        .unwrap();
+
+    // The reader's listing splits between the two markers while the delete finishes.
+    storage.armed.store(true, Ordering::SeqCst);
+    let live: Vec<u64> = reader
+        .list_versions(Some("s"))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|v| v.version)
+        .collect();
+    assert_eq!(live, vec![4, 3, 2]);
 }

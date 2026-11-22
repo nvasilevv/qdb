@@ -794,9 +794,10 @@ impl PyLibrary {
         )?;
         let lib = self.inner.clone();
         let preserve_dicts = pandas_block && object_strings;
-        if lib.is_pinned_storage() {
+        if lib.is_pinned_storage() || !lib.is_remote_storage() {
             // Fast path for non-null fixed-width QDB4 reads on LMDB: decode straight from the mmap
             // into one pyarrow pool buffer with zero intermediate column allocations or page faults.
+            // Other local stores (`mem://`, `file://`) take the general read below.
             let lib_direct = lib.clone();
             let sym_direct = symbol.clone();
             let opts_direct = options.clone();
@@ -872,9 +873,9 @@ impl PyLibrary {
             return read_result(py, result, pandas_block, object_strings, None);
         }
 
-        // Non-pinned stores (S3, R2, GCS, Azure, file, memory): plan ONCE, attempting pipelined
-        // direct-decode into a pyarrow pool buffer when eligible, and reusing the already-built
-        // plan (and any already-fetched segment bytes) on fallback.
+        // Remote stores (S3, R2, GCS, Azure): plan once, attempting pipelined direct decode into a
+        // pyarrow pool buffer when eligible, and reusing the plan (and any already-fetched segment
+        // bytes) on fallback.
         let lib_stream = lib.clone();
         let sym_stream = symbol.clone();
         let opts_stream = options.clone();

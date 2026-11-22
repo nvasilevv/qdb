@@ -117,11 +117,11 @@ consistent with concurrent writers:
   cache immediately.
 - Per-symbol version lists on format version 5 remote libraries validate cached entries with a
   `ListObjectsV2` `start-after` (`Storage::list_entries_after`) from `last_version - 1`, checking
-  the latest cached version's tag, the `{lib}/versions/{sym}/~d` deletion-epoch marker, and the
-  absence of any `{lib}/versions/{sym}/~p/` pending-delete marker (written before deleting version
-  records, removed after `~d` is bumped, and reaped on later deletes if expired after a crash).
-  Full listings promote to the `start-after` cache only after observing the same `~d` epoch
-  without pending `~p/` markers across two consecutive listings, preventing torn multi-page
+  the latest cached version's tag, the `{lib}/versions/{sym}/~e` deletion-epoch marker, and the
+  absence of any `{lib}/versions/{sym}/~d/` pending-delete marker (written before deleting version
+  records, removed after `~e` is bumped, and reaped by later deletes after an hour).
+  Full listings promote to the `start-after` cache only after observing the same `~e` epoch
+  without pending `~d/` markers across two consecutive listings, preventing torn multi-page
   listings from caching deleted versions while keeping every call to a single `ListObjectsV2`.
 - Index objects carry fresh UUIDv4 keys and are strictly immutable, so they are cached by key.
 - Format version 5 libraries use unique per-write add markers (`{lib}/symbols/.a/{sym}/{uuid}`),
@@ -235,9 +235,9 @@ but read every row slice, and the pushdown tests in `tests/test_scan.py` fail.
 - pandas reads of single-dtype numeric frames, mixed numeric/object-string frames, and groupby
   results—as well as single-chunk Arrow/Polars reads of fixed-width data—are written straight into
   buffers from pyarrow's memory pool (jemalloc or mimalloc); for fixed-width non-null `QDB4`
-  segments, `DirectRead` (on LMDB) and `StreamingDirectPlan` (on remote/object stores) decode
+  segments, `DirectRead` (on LMDB) and `StreamingDirectPlan` (on remote object stores) decode
   compressed columns in parallel straight into those pool buffers with no intermediate Arrow
-  batches or extra copies. On non-pinned stores, reads plan once and reuse both the `ReadPlan`
+  batches or extra copies. On remote stores, reads plan once and reuse both the `ReadPlan`
   and any already-fetched whole segments on fallback (caching immutable non-direct
   `(index_key, fields)` keys so nullable or schema-evolved columns skip direct decode on repeat
   reads without disabling direct decode for non-null column subsets); `StreamingDirectPlan`
