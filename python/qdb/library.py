@@ -10,7 +10,15 @@ import pandas as pd
 import pyarrow as pa
 
 from qdb import _qdb
-from qdb._normalization import block_to_pandas, denormalize, index_name, normalize
+from qdb._normalization import (
+    _PANDAS_MAJOR,
+    arrow_pool_to_table,
+    block_to_pandas,
+    denormalize,
+    index_name,
+    mixed_to_pandas,
+    normalize,
+)
 from qdb._scan import scan
 from qdb.exceptions import InvalidInput
 from qdb.options import LibraryOptions, OutputFormat
@@ -142,7 +150,9 @@ def _query_data(result: Any, fmt: OutputFormat) -> Any:
         # engine's position of the first row when only positional clauses selected the
         # rows, else 0.
         return block_to_pandas(out, info.normalization, info.index_column, out.first_row)
-    table = pa.table(out.take_table())
+    if out.has_mixed:
+        return mixed_to_pandas(out, info.normalization, info.index_column, out.first_row)
+    table = arrow_pool_to_table(out) if out.has_arrow_pool else pa.table(out.take_table())
     if result.preserves_schema:
         # Only rows were dropped: the stored normalization still applies. A RangeIndex keeps
         # the labels of a plain read for positional selections; filters renumber from the
@@ -295,18 +305,26 @@ class Library:
         fmt = OutputFormat.resolve(output_format, self._output_format)
         if isinstance(columns, str):
             raise InvalidInput("columns must be a list of names, not a string")
+        is_pandas = fmt is OutputFormat.PANDAS
         result = self._inner.read(
             symbol,
             columns=None if columns is None else list(columns),
-            pandas_block=fmt is OutputFormat.PANDAS,
+            pandas_block=is_pandas,
+            object_strings=is_pandas and _PANDAS_MAJOR < 3,
             **_as_of(as_of),
             **kwargs,
         )
         info = result.version
         if result.has_block:
             data = block_to_pandas(result, info.normalization, info.index_column, result.first_row)
+        elif result.has_mixed:
+            data = mixed_to_pandas(result, info.normalization, info.index_column, result.first_row)
         else:
-            table = pa.table(result.take_table())
+            table = (
+                arrow_pool_to_table(result)
+                if result.has_arrow_pool
+                else pa.table(result.take_table())
+            )
             data = denormalize(table, info.normalization, info.index_column, result.first_row, fmt)
         return self._item(info, data)
 
@@ -369,11 +387,13 @@ class Library:
             clauses = _anchor_resamples(clauses, desc.schema, desc.index_column, desc.date_range)
             if as_of is None:
                 version = {"version": desc.version}  # the version the anchors came from
+        is_pandas = fmt is OutputFormat.PANDAS
         result = self._inner.query(
             symbol,
             _wire(clauses),
             columns=None if columns is None else list(columns),
-            pandas_block=fmt is OutputFormat.PANDAS,
+            pandas_block=is_pandas,
+            object_strings=is_pandas and _PANDAS_MAJOR < 3,
             **version,
         )
         return self._item(result.data.version, _query_data(result, fmt))

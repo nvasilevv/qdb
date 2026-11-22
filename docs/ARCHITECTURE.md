@@ -72,15 +72,21 @@ recorded in a per-version "normalization" JSON document; pyarrow's own pandas me
 
 `Library::query` runs a `QueryBuilder` plan against one version (`src/query/`, design and
 semantics in `docs/QUERY.md`). Leading row/date clauses and index conditions become the read
-window; only referenced columns are fetched. Row slices stream through the engine's `Scan`
-in chunks (up to 32 slices, fewer when they would exceed the read memory budget; see
-"Threading"): row-wise clauses and partial aggregates run on the blocking pool (one part
-per core, merged in row order) while the next chunk downloads.
+window; only referenced columns are fetched. Leading filters on single-group segments are pushed
+into segment decode (two-phase late materialization on Parquet via `RowSelection`, and parallel
+batch filtering on IPC), and leading aggregations on LMDB run a fused parallel decode + partial
+aggregate on the blocking pool. Other queries stream row slices through `Scan` in chunks (up to
+32 slices, or 64 on LMDB; fewer when they would exceed the read memory budget; see "Threading"):
+row-wise clauses and partial aggregates run on the blocking pool (one part per core, merged in
+row order) while the next chunk downloads. When a view-keeping LMDB query fits in a single read
+transaction (up to 64 slices with no tail clauses or row limit), all slices are fetched in one
+transaction and copied once at the Python boundary.
 
 `Scan` (`Library::scan`) is the one streaming read: a `ReadPlan` (version, columns, selected
 row slices, trimming, shared with `read`) is fetched a chunk of slices at a time, with the next
-chunk prefetched as a task and aborted when the scan is dropped. Its batches are always owned,
-so no LMDB transaction is held between chunks.
+chunk prefetched as a task and aborted when the scan is dropped. Its public batches are always
+owned, so no LMDB transaction is held between chunks (only internal view-keeping query scans
+disable prefetching).
 
 ## Concurrency
 
@@ -156,7 +162,12 @@ fetch whole objects. Parquet segments are always fetched whole.
   pool, so an async worker never waits on the lock (a waiting resize can therefore never
   stall the runtime). On a cold page cache an inline lookup can take a page fault on the
   worker; that is the accepted trade-off.
-- **LMDB writes run on the blocking pool**, since they sync to disk.
+- **LMDB writes run on the blocking pool**, since they sync to disk. Uncompressed IPC segments
+  stream directly into LMDB's reserved page space (`put_reserved`) without an extra Arrow IPC
+  buffer allocation, batching up to 512 MiB of streamed segments (or 64 MiB of freshly
+  materialized compressed buffers) per atomic write transaction, with the version record checked
+  first. Because LMDB is opened without `WRITEMAP`, a write transaction holds its dirty pages on
+  the heap until commit (up to ~512 MiB peak for large uncompressed writes).
 - **Arrow decoding** of segments of 256 KB or more runs on the blocking pool; smaller
   segments are decoded on the calling task, where the hop would cost more than the work.
   Parquet segments always decode on the blocking pool: a few bytes can expand to megabytes.
@@ -183,12 +194,14 @@ but read every row slice, and the pushdown tests in `tests/test_scan.py` fail.
   of an object's columns keeps those views (no copy). When the kept columns use less than half
   of the object (a projection, or a small window left by `update`), they are copied out so the
   rest of the object is freed rather than held for as long as the result lives.
-- Reads from LMDB are zero-copy: values point into the memory map while a read transaction is
-  pinned, and the engine copies out (once) only the columns a result keeps. Map growth waits
-  for pinned reads, so storage values are never held across writes.
-- pandas reads of single-dtype numeric frames are written straight into the layout of a pandas
-  block, in a buffer from pyarrow's memory pool (jemalloc or mimalloc); the write-side transpose
-  for frames built from 2-D arrays uses the same pool. The pool reuses freed memory, which
-  avoids a page fault per 4 KB of every large result. As a consequence, memory freed by a large
-  DataFrame stays resident in the pool for a while (RSS does not drop at once) and
-  `pyarrow.total_allocated_bytes()` includes those DataFrames.
+- Reads from LMDB are zero-copy: values point into the memory map while a single read
+  transaction is pinned, and the engine copies out (once) only the columns a result keeps before
+  returning to Python. Map growth waits for pinned reads, so storage values are never held
+  across writes or across multiple read transactions.
+- pandas reads of single-dtype numeric frames, mixed numeric/object-string frames, and groupby
+  results—as well as single-chunk Arrow/Polars reads of fixed-width LMDB data—are written
+  straight into buffers from pyarrow's memory pool (jemalloc or mimalloc); the write-side
+  transpose for frames built from 2-D arrays and the fast object-string encoder use the same
+  pool. The pool reuses freed memory, which avoids a page fault per 4 KB of every large result.
+  As a consequence, memory freed by a large DataFrame stays resident in the pool for a while
+  (RSS does not drop at once) and `pyarrow.total_allocated_bytes()` includes those DataFrames.

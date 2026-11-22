@@ -1,3 +1,4 @@
+import ctypes
 import functools
 import sys
 
@@ -7,7 +8,7 @@ import pandas.testing
 import pyarrow as pa
 import pytest
 
-from qdb import _qdb
+from qdb import Arctic, QueryBuilder, _qdb
 from qdb.exceptions import (
     InvalidInput,
     SchemaMismatch,
@@ -15,6 +16,7 @@ from qdb.exceptions import (
     UnsortedIndex,
     VersionNotFound,
 )
+from qdb.query import _wire
 
 # Index frequency is not stored (ArcticDB does not store it either).
 assert_frame_equal = functools.partial(pandas.testing.assert_frame_equal, check_freq=False)
@@ -487,3 +489,323 @@ def test_transpose_rejects_non_native_byte_order():
     matrix = np.arange(6, dtype=">f8").reshape(3, 2)
     with pytest.raises(Exception, match="byte order"):
         _qdb.split_columns_into(matrix, "f8", pa.allocate_buffer(48))
+
+
+def test_tiled_transpose_handles_non_tile_aligned_wide_matrices(small_lib):
+    # Exercises partial tiles across both row (32) and column (16) tile boundaries.
+    rng = np.random.default_rng(123)
+    values = rng.normal(size=(75, 43))
+    df = pd.DataFrame(values, columns=[f"c{i}" for i in range(43)])
+    small_lib.write("tiled", df)
+    assert_frame_equal(small_lib.read("tiled").data, df)
+
+
+def test_strings_from_objects_overflow_and_nulls(small_lib):
+    # First 64 samples are tiny so pool buffer overflows on later long strings.
+    values = ["a"] * 100 + ["x" * 200] * 50 + [None, float("nan"), "end"]
+    df = pd.DataFrame({"s": pd.Series(values, dtype=object)})
+    small_lib.write("overflow_str", df)
+    out = small_lib.read("overflow_str").data
+    expected = [None if (isinstance(v, float) and np.isnan(v)) else v for v in values]
+    assert [None if pd.isna(v) else v for v in out["s"].tolist()] == expected
+
+
+def test_lmdb_arrow_pool_and_mixed_and_groupby_fast_paths(tmp_path):
+    arctic = Arctic(f"lmdb://{tmp_path / 'db'}")
+    lib = arctic.create_library("t")
+    idx = pd.date_range("2024-01-01", periods=500, freq="s", name="ts")
+    num_df = pd.DataFrame(
+        {"a": np.arange(500, dtype=np.float64), "b": np.arange(500, dtype=np.int64)},
+        index=idx,
+    )
+    lib.write("num", num_df)
+
+    # Pool-backed single-chunk Arrow read from LMDB, plus mixed numeric-only block on pandas 2 & 3.
+    raw = lib._inner.read("num", pandas_block=False)
+    assert raw.has_arrow_pool
+    assert lib._inner.read("num", pandas_block=True, object_strings=False).has_mixed
+    assert_frame_equal(lib.read("num").data, num_df)
+    tbl = lib.read("num", output_format="pyarrow").data
+    assert all(col.num_chunks == 1 for col in tbl.columns)
+    assert tbl.column("a").to_pylist() == num_df["a"].tolist()
+    assert tbl.column("b").to_pylist() == num_df["b"].tolist()
+
+    # Mixed numeric + string DataFrame + groupby fast path.
+    mix_df = pd.DataFrame(
+        {
+            "ticker": ["AAA", "BBB", "CCC", "DDD"] * 125,
+            "note": [f"row-{i}" for i in range(500)],
+            "qty": np.arange(500, dtype=np.int64),
+        },
+        index=idx,
+    )
+    lib.write("mix", mix_df)
+    assert_frame_equal(lib.read("mix").data, mix_df)
+
+    qb = QueryBuilder().groupby("ticker").agg({"qty": "sum"})
+    got = lib.read("mix", query_builder=qb).data
+    expected = mix_df.groupby("ticker")[["qty"]].sum()
+    assert_frame_equal(got, expected)
+
+    # Filtered string query with regex_match and isin matches pandas.
+    qb_re = QueryBuilder()
+    qb_re = qb_re[qb_re["note"].regex_match("7$")]
+    assert_frame_equal(
+        lib.read("mix", query_builder=qb_re).data, mix_df[mix_df["note"].str.contains("7$")]
+    )
+    qb_in = QueryBuilder()
+    qb_in = qb_in[qb_in["ticker"].isin(["AAA", "CCC"])]
+    assert_frame_equal(
+        lib.read("mix", query_builder=qb_in).data, mix_df[mix_df["ticker"].isin(["AAA", "CCC"])]
+    )
+
+    # Filtered string query with subset / reordered `columns=` and 0-row matches must keep schema
+    # and batch columns aligned even when `object_strings=True` preserves Parquet dictionaries.
+    qb_eq = QueryBuilder()
+    qb_eq = qb_eq[qb_eq["ticker"] == "AAA"]
+    assert_frame_equal(
+        lib.read("mix", columns=["qty"], query_builder=qb_eq).data,
+        mix_df.loc[mix_df["ticker"] == "AAA", ["qty"]],
+    )
+    assert_frame_equal(
+        lib.read("mix", columns=["qty", "ticker"], query_builder=qb_eq).data,
+        mix_df.loc[mix_df["ticker"] == "AAA", ["qty", "ticker"]],
+    )
+    qb_none = QueryBuilder()
+    qb_none = qb_none[qb_none["ticker"] == "NO_SUCH_TICKER"]
+    empty_out = lib.read("mix", columns=["qty"], query_builder=qb_none).data
+    assert list(empty_out.columns) == ["qty"]
+    assert len(empty_out) == 0
+
+    # Exercise the mixed object-string path directly on pandas 3 as well as pandas < 3.
+    mix_obj_df = pd.DataFrame(
+        {
+            "ticker": pd.Series(["AAA", "BBB", "CCC", "DDD"] * 125, index=idx, dtype=object),
+            "note": pd.Series([f"row-{i}" for i in range(500)], index=idx, dtype=object),
+            "qty": np.arange(500, dtype=np.int64),
+        },
+        index=idx,
+    )
+    lib.write("mix_obj", mix_obj_df)
+    raw_mix = lib._inner.read("mix_obj", pandas_block=True, object_strings=True)
+    assert raw_mix.has_mixed
+    raw_q_sub = lib._inner.query(
+        "mix_obj",
+        _wire(qb_eq._clauses),
+        columns=["qty"],
+        pandas_block=True,
+        object_strings=True,
+    )
+    assert raw_q_sub.data.has_block
+    assert raw_q_sub.data.block_columns == ["qty"]
+    raw_q_reorder = lib._inner.query(
+        "mix_obj",
+        _wire(qb_eq._clauses),
+        columns=["qty", "ticker"],
+        pandas_block=True,
+        object_strings=True,
+    )
+    assert raw_q_reorder.data.has_mixed
+    assert raw_q_reorder.data.block_columns == ["qty", "ticker"]
+    cols, _ = raw_q_reorder.data.take_mixed()
+    assert cols[0][0] == "i8"
+    assert cols[1][0] is None and all(v == "AAA" for v in cols[1][1])
+
+    # Fallback-to-PyTable path with `object_strings=True` across mixed Parquet-dict + IPC segments
+    # (a bool column forces PyTable fallback, reconciling schema metadata across all batches).
+    idx_a = pd.date_range("2024-02-01", periods=200, freq="s", name="ts")
+    idx_b = pd.date_range("2024-02-01 00:10:00", periods=20, freq="s", name="ts")
+    df_pq = pd.DataFrame(
+        {
+            "s": pd.Series(["AAA", "BBB"] * 100, index=idx_a, dtype=object),
+            "b": [True, False] * 100,
+        },
+        index=idx_a,
+    )
+    df_ipc = pd.DataFrame(
+        {
+            "s": pd.Series([f"uniq-{i}" for i in range(20)], index=idx_b, dtype=object),
+            "b": [False, True] * 10,
+        },
+        index=idx_b,
+    )
+    lib.write("fallback_mix", df_pq)
+    lib.append("fallback_mix", df_ipc)
+    fb_raw = lib._inner.read("fallback_mix", pandas_block=True, object_strings=True)
+    assert not fb_raw.has_block and not fb_raw.has_mixed
+    fb_tbl = pa.table(fb_raw.take_table())
+    assert fb_tbl.num_rows == 220
+    assert fb_tbl.column("s").to_pylist()[:2] == ["AAA", "BBB"]
+    assert fb_tbl.column("s").to_pylist()[-1] == "uniq-19"
+    qb_fb = QueryBuilder()
+    qb_fb = qb_fb[qb_fb["b"]]
+    fb_q = lib._inner.query(
+        "fallback_mix", _wire(qb_fb._clauses), pandas_block=True, object_strings=True
+    )
+    fb_q_tbl = pa.table(fb_q.data.take_table())
+    assert fb_q_tbl.num_rows == 110
+
+
+def test_strings_from_objects_edge_cases_and_safety(small_lib):
+    # Genuine NULL (`0x0`) PyObject* slots via ctypes.memset must be treated as missing.
+    arr = np.empty(6, dtype=object)
+    arr[0] = "alpha"
+    arr[3] = "beta"
+    ptr_size = ctypes.sizeof(ctypes.c_void_p)
+    ctypes.memset(arr.ctypes.data + 1 * ptr_size, 0, ptr_size)
+    ctypes.memset(arr.ctypes.data + 5 * ptr_size, 0, ptr_size)
+    out = _qdb.strings_from_objects(arr)
+    # Restore valid None entries before GC frees `arr`.
+    arr[1] = None
+    arr[5] = None
+    assert out is not None
+    assert out.to_pylist() == ["alpha", None, None, "beta", None, None]
+
+    # Empty object array returns None cleanly (falls back to pyarrow).
+    assert _qdb.strings_from_objects(np.empty(0, dtype=object)) is None
+
+    # Lone UTF-16 surrogate raises UnicodeEncodeError cleanly without leaving error pending.
+    bad = np.array(["\ud800", "ok"], dtype=object)
+    with pytest.raises(UnicodeEncodeError):
+        _qdb.strings_from_objects(bad)
+    # Subsequent Python/pyarrow call must work cleanly.
+    ok = _qdb.strings_from_objects(np.array(["ok", "fine"], dtype=object))
+    assert ok.to_pylist() == ["ok", "fine"]
+
+    # Heavy-tailed string length (10 MB string at index 0, None elsewhere) must not over-allocate.
+    sparse_huge = np.empty(100_000, dtype=object)
+    sparse_huge[0] = "x" * (10 << 20)
+    before = pa.total_allocated_bytes()
+    res = _qdb.strings_from_objects(sparse_huge)
+    assert res is not None and res[0].as_py() == sparse_huge[0] and res[1].as_py() is None
+    assert pa.total_allocated_bytes() - before < (200 << 20)
+    del res
+
+    # `split_columns_into` handles unaligned mutable buffers and rejects overlapping buffers.
+    src = np.arange(20, dtype=np.float64).reshape(5, 4)
+    backing = bytearray(src.nbytes + 1)
+    unaligned = pa.py_buffer(memoryview(backing)[1:])
+    assert unaligned.is_mutable and unaligned.address % 8 != 0
+    _qdb.split_columns_into(src, "f8", unaligned)
+    cols = np.frombuffer(unaligned, dtype=np.float64).reshape(4, 5)
+    np.testing.assert_array_equal(cols.T, src)
+    with pytest.raises(Exception, match="overlap"):
+        _qdb.split_columns_into(src, "f8", pa.py_buffer(src))
+
+
+def test_zero_row_resample_categorical_and_multi_dict_segments(tmp_path):
+    arctic = Arctic(f"lmdb://{tmp_path / 'db'}")
+    lib = arctic.create_library("t")
+    cats = ["red", "blue", "green"]
+    idx1 = pd.date_range("2024-01-01", periods=200, freq="s", name="ts")
+    df1 = pd.DataFrame(
+        {
+            "a": np.arange(200, dtype=np.float64),
+            "ticker": ["AAA", "BBB"] * 100,
+            "cat": pd.Categorical(["red", "blue"] * 100, categories=cats),
+        },
+        index=idx1,
+    )
+    lib.write("s", df1)
+
+    # Append a second segment with a disjoint dictionary set.
+    idx2 = pd.date_range("2024-01-01 00:10:00", periods=200, freq="s", name="ts")
+    df2 = pd.DataFrame(
+        {
+            "a": np.arange(200, 400, dtype=np.float64),
+            "ticker": ["CCC", "DDD"] * 100,
+            "cat": pd.Categorical(["green", "red"] * 100, categories=cats),
+        },
+        index=idx2,
+    )
+    lib.append("s", df2)
+    full = pd.concat([df1, df2])
+
+    # 0-row resample routed through pandas_block::fill must succeed cleanly.
+    qb_empty = QueryBuilder()
+    qb_empty = qb_empty[qb_empty["a"] > 1e9].resample("1min").agg({"a": "sum"})
+    empty_res = lib.read("s", query_builder=qb_empty).data
+    assert len(empty_res) == 0
+
+    # Categorical filter (`Dictionary(Int8, Utf8)`) matches pandas.
+    qb_cat = QueryBuilder()
+    qb_cat = qb_cat[qb_cat["cat"] == "red"]
+    assert_frame_equal(lib.read("s", query_builder=qb_cat).data, full[full["cat"] == "red"])
+
+    # Multi-segment differing Parquet dictionaries filter & groupby accurately.
+    qb_in = QueryBuilder()
+    qb_in = qb_in[qb_in["ticker"].isin(["AAA", "DDD"])]
+    assert_frame_equal(
+        lib.read("s", query_builder=qb_in).data,
+        full[full["ticker"].isin(["AAA", "DDD"])],
+    )
+    qb_gb = QueryBuilder().groupby("ticker").agg({"a": "sum"})
+    assert_frame_equal(
+        lib.read("s", query_builder=qb_gb).data,
+        full.groupby("ticker")[["a"]].sum(),
+    )
+
+    # Non-native byte-order DatetimeIndex round-trips accurately.
+    idx1_ns = idx1.as_unit("ns")
+    be_idx = pd.DatetimeIndex(idx1_ns.asi8.astype(">i8").view(">M8[ns]"), name="ts")
+    df_be = pd.DataFrame({"x": np.arange(200, dtype=np.float64)}, index=be_idx)
+    lib.write("be_ts", df_be)
+    assert_frame_equal(
+        lib.read("be_ts").data,
+        pd.DataFrame({"x": np.arange(200, dtype=np.float64)}, index=idx1_ns),
+        check_freq=False,
+    )
+
+    # Sequential chained filters must only evaluate later clauses on rows surviving earlier ones.
+    pow_df = pd.DataFrame({"x": [2, 3, 4, 5], "e": [1, -1, 2, -2]})
+    lib.write("pow_filter", pow_df)
+    qb_pow = QueryBuilder()
+    qb_pow = qb_pow[qb_pow["e"] >= 0]
+    qb_pow = qb_pow[(qb_pow["x"] ** qb_pow["e"]) > 3]
+    assert_frame_equal(
+        lib.read("pow_filter", query_builder=qb_pow).data.reset_index(drop=True),
+        pd.DataFrame({"x": [4], "e": [2]}),
+    )
+
+    # Comparing two integer Categorical columns (`Dictionary(Int8, Int64)`) must work.
+    icat_df = pd.DataFrame(
+        {
+            "c1": pd.Categorical([1, 2, 3, 2], categories=[1, 2, 3]),
+            "c2": pd.Categorical([1, 3, 3, 1], categories=[1, 2, 3]),
+        }
+    )
+    lib.write("icat", icat_df)
+    qb_ic = QueryBuilder()
+    qb_ic = qb_ic[qb_ic["c1"] == qb_ic["c2"]]
+    assert_frame_equal(
+        lib.read("icat", query_builder=qb_ic).data.reset_index(drop=True),
+        icat_df[icat_df["c1"] == icat_df["c2"]].reset_index(drop=True),
+    )
+
+    # Registered primitive-backed Arrow ExtensionType must bypass `arrow_pool` on LMDB and
+    # round-trip cleanly via PyTable.
+    class _Int64ExtType(pa.ExtensionType):
+        def __init__(self):
+            super().__init__(pa.int64(), "qdb.test_int64_ext")
+
+        def __arrow_ext_serialize__(self):
+            return b""
+
+        @classmethod
+        def __arrow_ext_deserialize__(cls, storage_type, serialized):
+            return cls()
+
+    ext_type = _Int64ExtType()
+    pa.register_extension_type(ext_type)
+    try:
+        storage_arr = pa.array([10, 20, 30, 40], type=pa.int64())
+        ext_arr = pa.ExtensionArray.from_storage(ext_type, storage_arr)
+        tbl = pa.table({"ext": ext_arr, "v": pa.array([1.0, 2.0, 3.0, 4.0])})
+        lib.write("ext_tbl", tbl)
+        raw_ext = lib._inner.read("ext_tbl", pandas_block=False)
+        assert not raw_ext.has_arrow_pool
+        got_tbl = lib.read("ext_tbl", output_format="pyarrow").data
+        assert got_tbl.schema.field("ext").type == ext_type
+        assert got_tbl.column("ext").to_pylist() == [10, 20, 30, 40]
+    finally:
+        pa.unregister_extension_type("qdb.test_int64_ext")

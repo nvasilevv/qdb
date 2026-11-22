@@ -42,10 +42,21 @@ def _fast_array(values: pd.Series | pd.Index) -> pa.Array | None:
     else, which then goes through pyarrow's general pandas conversion.
     """
     dtype = values.dtype
-    if not isinstance(dtype, np.dtype) or dtype.kind not in "biufmM":
+    if not isinstance(dtype, np.dtype) or not dtype.isnative or dtype.kind not in "biufmM":
         return None
-    if dtype.kind in "mM" and np.datetime_data(dtype)[0] not in _ARROW_TIME_UNITS:
-        return None
+    if dtype.kind in "mM":
+        unit = np.datetime_data(dtype)[0]
+        if unit not in _ARROW_TIME_UNITS:
+            return None
+        array = values.to_numpy(copy=False)
+        if not array.flags.c_contiguous:
+            return None
+        # For a DatetimeIndex with no NaT, wrap the buffer directly without scanning for NaT.
+        if dtype.kind == "M" and isinstance(values, pd.DatetimeIndex) and not values.hasnans:
+            return pa.Array.from_buffers(
+                pa.timestamp(unit), len(array), [None, pa.py_buffer(array)]
+            )
+        return pa.array(array)
     array = values.to_numpy(copy=False)
     if not array.flags.c_contiguous:
         return None
@@ -137,8 +148,7 @@ def _object_strings(values: pd.Series | pd.Index) -> pa.Array | None:
         return None
     if not array.flags.c_contiguous:
         array = np.ascontiguousarray(array)
-    converted = _qdb.strings_from_objects(array)
-    return None if converted is None else pa.array(converted)
+    return _qdb.strings_from_objects(array)
 
 
 def _column_array(values: pd.Series | pd.Index) -> pa.Array:
@@ -191,6 +201,8 @@ def _check_column_names(df: pd.DataFrame) -> None:
 def _native_byte_order(df: pd.DataFrame) -> pd.DataFrame:
     """Columns with non-native byte order (e.g. big-endian data from files or the network),
     converted to native order; Arrow only supports native byte order."""
+    if all(not isinstance(d, np.dtype) or d.isnative for d in df.dtypes.unique()):
+        return df
     swapped = {
         name: dtype.newbyteorder("=")
         for name, dtype in df.dtypes.items()
@@ -376,6 +388,37 @@ def index_name(column: str | None) -> str | None:
     return None if column is None or column.startswith("__index_level_") else column
 
 
+def _build_block_index(
+    result: Any,
+    index_values: Any,
+    normalization: str | None,
+    first_row: int,
+    rows: int,
+) -> pd.Index:
+    """Build the pandas index for a fast-path block, mixed-column, or groupby read."""
+    if index_values is not None:
+        name = result.block_index_name
+        index_dtype = result.index_dtype
+        if index_dtype == "object":
+            return pd.Index(index_values, name=name, copy=False)
+        if index_dtype is not None:
+            values = np.frombuffer(index_values, dtype=np.dtype(index_dtype), count=rows)
+            return pd.Index(values, name=name, copy=False)
+        if result.index_tz:
+            # Converted by pyarrow itself so the tzinfo object matches the table path exactly
+            # (pytz or zoneinfo depending on the pandas/pyarrow versions).
+            stamps = pa.Array.from_buffers(
+                pa.timestamp(result.index_unit, tz=result.index_tz), rows, [None, index_values]
+            )
+            return pd.DatetimeIndex(stamps.to_pandas().array, name=name)
+        values = np.frombuffer(index_values, dtype=f"datetime64[{result.index_unit}]", count=rows)
+        return pd.DatetimeIndex(values, name=name, copy=False)
+    norm = _parse(normalization)
+    if norm.get("kind") == "pandas_df" and (norm.get("index") or {}).get("type") == "range":
+        return _range_index(norm["index"], first_row, rows)
+    return pd.RangeIndex(first_row, first_row + rows)
+
+
 def block_to_pandas(
     result: Any, normalization: str | None, index_column: str | None, first_row: int
 ) -> pd.DataFrame:
@@ -384,33 +427,47 @@ def block_to_pandas(
     The block is Python-owned, writable memory filled by the engine in the layout pandas
     uses for a 2-D block, so the DataFrame wraps it as is.
     """
-    norm = _parse(normalization)
+    _ = index_column
     data, index_values = result.take_block()
-    names = result.block_columns
+    labels = result.block_columns
     rows = result.block_rows
-    block = np.frombuffer(data, dtype=np.dtype(result.block_dtype), count=len(names) * rows)
-    block = block.reshape(len(names), rows)
-    meta = json.loads(result.pandas_metadata) if result.pandas_metadata else {}
-    labels = {c["field_name"]: c["name"] for c in meta.get("columns", [])}
-    column_index = (meta.get("column_indexes") or [{}])[0]
-    columns = pd.Index([labels.get(n, n) for n in names], name=column_index.get("name"))
-    if index_values is not None:
-        name = labels.get(index_column, index_column) if meta else index_name(index_column)
-        if result.index_tz:
-            # Converted by pyarrow itself so the tzinfo object matches the table path exactly
-            # (pytz or zoneinfo depending on the pandas/pyarrow versions).
-            stamps = pa.Array.from_buffers(
-                pa.timestamp(result.index_unit, tz=result.index_tz), rows, [None, index_values]
-            )
-            index = pd.DatetimeIndex(stamps.to_pandas().array, name=name)
-        else:
-            values = np.frombuffer(index_values, dtype=f"datetime64[{result.index_unit}]")
-            index = pd.DatetimeIndex(values, name=name, copy=False)
-    elif norm.get("kind") == "pandas_df" and (norm.get("index") or {}).get("type") == "range":
-        index = _range_index(norm["index"], first_row, rows)
-    else:
-        index = pd.RangeIndex(first_row, first_row + rows)
+    block = np.frombuffer(data, dtype=np.dtype(result.block_dtype), count=len(labels) * rows)
+    block = block.reshape(len(labels), rows)
+    columns = pd.Index(labels, name=result.block_column_index_name)
+    index = _build_block_index(result, index_values, normalization, first_row, rows)
     return pd.DataFrame(block.T, index=index, columns=columns, copy=False)
+
+
+def mixed_to_pandas(
+    result: Any, normalization: str | None, index_column: str | None, first_row: int
+) -> pd.DataFrame:
+    """Build a DataFrame from mixed numeric pool buffers and prebuilt object-string arrays."""
+    _ = index_column
+    raw_cols, index_values = result.take_mixed()
+    labels = result.block_columns
+    rows = result.block_rows
+    data: dict[str, np.ndarray] = {}
+    for label, (dtype_code, buf_or_arr) in zip(labels, raw_cols, strict=True):
+        if dtype_code is not None:
+            data[label] = np.frombuffer(buf_or_arr, dtype=np.dtype(dtype_code), count=rows)
+        else:
+            data[label] = buf_or_arr
+    index = _build_block_index(result, index_values, normalization, first_row, rows)
+    df = pd.DataFrame(data, index=index, copy=False)
+    if result.block_column_index_name is not None:
+        df.columns.name = result.block_column_index_name
+    return df
+
+
+def arrow_pool_to_table(result: Any) -> pa.Table:
+    """Wrap a pool-backed single-chunk Arrow buffer as a `pyarrow.Table` without copying."""
+    buf, raw_schema, col_spans, rows = result.take_arrow_pool()
+    schema = pa.schema(raw_schema)
+    arrays = [
+        pa.Array.from_buffers(field.type, rows, [None, buf.slice(off, nbytes)])
+        for field, (off, nbytes) in zip(schema, col_spans, strict=True)
+    ]
+    return pa.Table.from_arrays(arrays, schema=schema)
 
 
 def denormalize(

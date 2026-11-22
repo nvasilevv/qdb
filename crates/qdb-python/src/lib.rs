@@ -265,6 +265,12 @@ impl PySnapshotInfo {
     }
 }
 
+/// Mixed-column pandas fast path payload: per-column `(dtype_code_or_none, buffer_or_ndarray)`
+/// plus optional int64 timestamp index buffer.
+type MixedPayload = (Vec<(Option<String>, Py<PyAny>)>, Option<Py<PyAny>>);
+/// Pool-backed Arrow table payload: `(buffer, schema, col_spans, rows)`.
+type ArrowPoolPayload = (Py<PyAny>, PySchema, Vec<(usize, usize)>, usize);
+
 /// Result of a read: an Arrow table plus the version it came from.
 #[pyclass(module = "qdb._qdb", name = "ReadResult")]
 struct PyReadResult {
@@ -275,18 +281,28 @@ struct PyReadResult {
     first_row: u64,
     /// Pandas fast path: data columns as one column-major block (see `pandas_block.rs`).
     block: Option<(Py<PyAny>, Option<Py<PyAny>>)>,
+    /// Pandas mixed-column fast path (numeric pool buffers + object-string NumPy arrays).
+    mixed: Option<MixedPayload>,
+    /// Pool-backed single-chunk Arrow table (for `pyarrow` / `polars` reads from LMDB).
+    arrow_pool: Option<ArrowPoolPayload>,
     #[pyo3(get)]
     block_dtype: Option<String>,
     #[pyo3(get)]
     block_columns: Vec<String>,
+    #[pyo3(get)]
+    block_column_index_name: Option<String>,
+    #[pyo3(get)]
+    block_index_name: Option<String>,
     #[pyo3(get)]
     block_rows: usize,
     #[pyo3(get)]
     index_unit: Option<String>,
     #[pyo3(get)]
     index_tz: Option<String>,
+    /// Index dtype for non-datetime indexes in the mixed/groupby fast path (`"object"` for a
+    /// prebuilt NumPy object array, or a NumPy scalar dtype code like `"i8"` for a raw buffer).
     #[pyo3(get)]
-    pandas_metadata: Option<String>,
+    index_dtype: Option<String>,
 }
 
 #[pymethods]
@@ -298,10 +314,22 @@ impl PyReadResult {
             .ok_or_else(|| InvalidInput::new_err("no Arrow table (already taken or a block)"))
     }
 
-    /// Whether the result came back as a pandas block rather than an Arrow table.
+    /// Whether the result came back as a uniform numeric pandas block.
     #[getter]
     fn has_block(&self) -> bool {
         self.block.is_some()
+    }
+
+    /// Whether the result came back as mixed numeric + object-string pandas columns.
+    #[getter]
+    fn has_mixed(&self) -> bool {
+        self.mixed.is_some()
+    }
+
+    /// Whether the result came back as a pool-backed single-chunk Arrow buffer.
+    #[getter]
+    fn has_arrow_pool(&self) -> bool {
+        self.arrow_pool.is_some()
     }
 
     /// Take `(data, index)`: `data` holds `len(block_columns)` columns of `block_rows` values
@@ -312,41 +340,189 @@ impl PyReadResult {
             .take()
             .ok_or_else(|| InvalidInput::new_err("no block (already taken or a table)"))
     }
+
+    /// Take `(columns, index)` for the mixed-column pandas fast path.
+    fn take_mixed(&mut self, py: Python<'_>) -> PyResult<MixedPayload> {
+        let _ = py;
+        self.mixed
+            .take()
+            .ok_or_else(|| InvalidInput::new_err("no mixed block (already taken or a table)"))
+    }
+
+    /// Take `(buffer, schema, col_spans, rows)` for the pool-backed Arrow fast path.
+    fn take_arrow_pool(&mut self, py: Python<'_>) -> PyResult<ArrowPoolPayload> {
+        let _ = py;
+        self.arrow_pool
+            .take()
+            .ok_or_else(|| InvalidInput::new_err("no arrow pool (already taken or a table)"))
+    }
 }
 
-/// Convert a read result for Python: a pandas block when `pandas_block` is set and the
-/// layout allows it (see `pandas_block.rs`), otherwise an owned Arrow table.
-fn read_result(py: Python<'_>, result: ReadResult, pandas_block: bool) -> PyResult<PyReadResult> {
+/// Cast any dictionary-preserved columns in `result.batches` back to `result.schema` (and
+/// reconcile schema metadata) before exposing them as a general Arrow table.
+fn normalize_dict_batches(result: &mut ReadResult) -> qdb_core::Result<()> {
+    let schema = result.schema.clone();
+    for batch in &mut result.batches {
+        if batch.schema() == schema {
+            continue;
+        }
+        if batch.schema().fields() == schema.fields() {
+            *batch = arrow_array::RecordBatch::try_new_with_options(
+                schema.clone(),
+                batch.columns().to_vec(),
+                &arrow_array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+            )?;
+            continue;
+        }
+        let mut cols = Vec::with_capacity(batch.num_columns());
+        for (i, field) in schema.fields().iter().enumerate() {
+            let col = batch.column(i);
+            if col.data_type() == field.data_type() {
+                cols.push(col.clone());
+            } else {
+                cols.push(arrow_cast::cast(col, field.data_type())?);
+            }
+        }
+        *batch = arrow_array::RecordBatch::try_new_with_options(
+            schema.clone(),
+            cols,
+            &arrow_array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+        )?;
+    }
+    Ok(())
+}
+
+/// Convert a read result for Python: a pandas block or mixed-column block when `pandas_block`
+/// is set and the layout allows it, a pool-backed Arrow buffer for LMDB Arrow/Polars reads, or
+/// otherwise an owned Arrow table.
+fn read_result(
+    py: Python<'_>,
+    result: ReadResult,
+    pandas_block: bool,
+    object_strings: bool,
+    groupby_index: Option<&str>,
+) -> PyResult<PyReadResult> {
     let version = Py::new(py, PyVersionInfo::from(result.version.clone()))?;
     let first_row = result.first_row;
-    if pandas_block && let Some(layout) = pandas_block::layout(&result) {
-        let pandas_metadata = result.schema.metadata().get("pandas").cloned();
-        let (data, index, rows) = pandas_block::fill(py, result, &layout)?;
+    if pandas_block {
+        if let Some(layout) = pandas_block::layout(&result) {
+            let (data, index, rows) = pandas_block::fill(py, result, &layout)?;
+            return Ok(PyReadResult {
+                table: None,
+                version,
+                first_row,
+                block: Some((data.unbind(), index.map(Bound::unbind))),
+                mixed: None,
+                arrow_pool: None,
+                block_dtype: Some(layout.code.to_string()),
+                block_columns: layout.labels,
+                block_column_index_name: layout.column_index_name,
+                block_index_name: layout.index_label,
+                block_rows: rows,
+                index_unit: layout.index.as_ref().map(|(u, _)| u.to_string()),
+                index_tz: layout.index.and_then(|(_, tz)| tz),
+                index_dtype: None,
+            });
+        }
+        if let Some(layout) = pandas_block::layout_mixed(&result, object_strings) {
+            let (cols, index, rows) = pandas_block::fill_mixed(py, result, &layout)?;
+            let cols = cols.into_iter().map(|(d, o)| (d, o.unbind())).collect();
+            return Ok(PyReadResult {
+                table: None,
+                version,
+                first_row,
+                block: None,
+                mixed: Some((cols, index.map(Bound::unbind))),
+                arrow_pool: None,
+                block_dtype: None,
+                block_columns: layout.labels,
+                block_column_index_name: layout.column_index_name,
+                block_index_name: layout.index_label,
+                block_rows: rows,
+                index_unit: layout.index.as_ref().map(|(u, _)| u.to_string()),
+                index_tz: layout.index.and_then(|(_, tz)| tz),
+                index_dtype: None,
+            });
+        }
+    } else if let Some(idx_col) = groupby_index
+        && let Some(layout) = pandas_block::layout_groupby(&result, idx_col, object_strings)
+    {
+        let (cols, index, rows) = pandas_block::fill_groupby(py, result, &layout)?;
+        let cols = cols.into_iter().map(|(d, o)| (d, o.unbind())).collect();
+        let (index_unit, index_tz, index_dtype) = match layout.index_kind {
+            pandas_block::GroupByIndexKind::ObjectString => {
+                (None, None, Some("object".to_string()))
+            }
+            pandas_block::GroupByIndexKind::Numeric { code, .. } => {
+                (None, None, Some(code.to_string()))
+            }
+            pandas_block::GroupByIndexKind::Timestamp { unit, tz } => {
+                (Some(unit.to_string()), tz, None)
+            }
+        };
         return Ok(PyReadResult {
             table: None,
             version,
             first_row,
-            block: Some((data.unbind(), index.map(Bound::unbind))),
-            block_dtype: Some(layout.code.to_string()),
-            block_columns: layout.names,
+            block: None,
+            mixed: Some((cols, index.map(Bound::unbind))),
+            arrow_pool: None,
+            block_dtype: None,
+            block_columns: layout.labels,
+            block_column_index_name: None,
+            block_index_name: layout.index_label,
             block_rows: rows,
-            index_unit: layout.index.as_ref().map(|(u, _)| u.to_string()),
-            index_tz: layout.index.and_then(|(_, tz)| tz),
-            pandas_metadata,
+            index_unit,
+            index_tz,
+            index_dtype,
+        });
+    } else if groupby_index.is_none()
+        && let Some(layout) = pandas_block::layout_arrow_pool(&result)
+    {
+        let schema = PySchema::new(result.schema.clone());
+        let rows = layout.rows;
+        let (buf, spans) = pandas_block::fill_arrow_pool(py, result, &layout)?;
+        return Ok(PyReadResult {
+            table: None,
+            version,
+            first_row,
+            block: None,
+            mixed: None,
+            arrow_pool: Some((buf.unbind(), schema, spans, rows)),
+            block_dtype: None,
+            block_columns: Vec::new(),
+            block_column_index_name: None,
+            block_index_name: None,
+            block_rows: 0,
+            index_unit: None,
+            index_tz: None,
+            index_dtype: None,
         });
     }
-    let result = py.detach(|| result.into_owned()).map_err(to_py)?;
+    let result = py
+        .detach(|| {
+            let mut owned = result.into_owned()?;
+            if object_strings {
+                normalize_dict_batches(&mut owned)?;
+            }
+            Ok::<_, QdbError>(owned)
+        })
+        .map_err(to_py)?;
     Ok(PyReadResult {
         table: Some(PyTable::try_new(result.batches, result.schema)?),
         version,
         first_row,
         block: None,
+        mixed: None,
+        arrow_pool: None,
         block_dtype: None,
         block_columns: Vec::new(),
+        block_column_index_name: None,
+        block_index_name: None,
         block_rows: 0,
         index_unit: None,
         index_tz: None,
-        pandas_metadata: None,
+        index_dtype: None,
     })
 }
 
@@ -587,7 +763,7 @@ impl PyLibrary {
         run(py, async move { lib.update(&symbol, data, options).await }).map(Into::into)
     }
 
-    #[pyo3(signature = (symbol, version=None, snapshot=None, timestamp_ns=None, columns=None, date_range=None, row_range=None, head=None, tail=None, pandas_block=false))]
+    #[pyo3(signature = (symbol, version=None, snapshot=None, timestamp_ns=None, columns=None, date_range=None, row_range=None, head=None, tail=None, pandas_block=false, object_strings=false))]
     #[allow(clippy::too_many_arguments)]
     fn read(
         &self,
@@ -602,6 +778,7 @@ impl PyLibrary {
         head: Option<i64>,
         tail: Option<i64>,
         pandas_block: bool,
+        object_strings: bool,
     ) -> PyResult<PyReadResult> {
         let options = read_options(
             as_of(version, snapshot, timestamp_ns)?,
@@ -610,17 +787,25 @@ impl PyLibrary {
             row_range,
             head,
             tail,
-            // Views of storage memory never reach Python: the block path copies out of
-            // them, and the table path calls `into_owned` first.
-            pandas_block,
+            // Views of storage memory never reach Python: the block, mixed, and arrow-pool
+            // paths copy out of them in parallel into pyarrow pool buffers, and the fallback
+            // table path calls `into_owned` first.
+            true,
         )?;
         let lib = self.inner.clone();
-        let result = run(py, async move { lib.read(&symbol, options).await })?;
-        read_result(py, result, pandas_block)
+        let preserve_dicts = pandas_block && object_strings;
+        let result = run(py, async move {
+            if preserve_dicts {
+                lib.read_preserving_string_dicts(&symbol, options).await
+            } else {
+                lib.read(&symbol, options).await
+            }
+        })?;
+        read_result(py, result, pandas_block, object_strings, None)
     }
 
     /// Run a query plan (JSON from `qdb.QueryBuilder`) against one version of `symbol`.
-    #[pyo3(signature = (symbol, plan, columns=None, version=None, snapshot=None, timestamp_ns=None, pandas_block=false))]
+    #[pyo3(signature = (symbol, plan, columns=None, version=None, snapshot=None, timestamp_ns=None, pandas_block=false, object_strings=false))]
     #[allow(clippy::too_many_arguments)]
     fn query(
         &self,
@@ -632,30 +817,48 @@ impl PyLibrary {
         snapshot: Option<String>,
         timestamp_ns: Option<i64>,
         pandas_block: bool,
+        object_strings: bool,
     ) -> PyResult<PyQueryResult> {
         let as_of = as_of(version, snapshot, timestamp_ns)?;
         let plan: serde_json::Value = serde_json::from_str(&plan)
             .map_err(|e| InvalidInput::new_err(format!("query plan is not valid JSON: {e}")))?;
         let lib = self.inner.clone();
+        let preserve_dicts = pandas_block && object_strings;
         let result = run(py, async move {
-            lib.query(&symbol, &as_of, &plan, columns.as_deref()).await
+            lib.query_with_options(
+                &symbol,
+                &as_of,
+                &plan,
+                columns.as_deref(),
+                true,
+                preserve_dicts,
+            )
+            .await
         })?;
         // The pandas block applies while the result is still data columns over the stored
         // index: rows selected without new columns (labelled like a read, from `first_row`),
-        // or apply/resample over a timeseries index. Group-by results, and apply on a
-        // RangeIndex symbol (labelled in Python), take the table.
+        // or apply/resample over a timeseries index. Group-by results take the groupby fast path
+        // when targeting pandas.
         let block = pandas_block
             && (result.preserves_schema
                 || (result.index.is_some() && result.index == result.version.index_column));
+        let groupby_index = if pandas_block && !block {
+            result.index.clone()
+        } else {
+            None
+        };
         let data = ReadResult {
             version: result.version,
             schema: result.schema,
             batches: result.batches,
             first_row: result.first_row.unwrap_or(0),
-            view_ranges: Vec::new(),
+            view_ranges: result.view_ranges,
         };
         Ok(PyQueryResult {
-            data: Py::new(py, read_result(py, data, block)?)?,
+            data: Py::new(
+                py,
+                read_result(py, data, block, object_strings, groupby_index.as_deref())?,
+            )?,
             index: result.index,
             preserves_schema: result.preserves_schema,
             first_row: result.first_row,

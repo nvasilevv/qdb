@@ -296,6 +296,128 @@ async fn lmdb_same_path_shares_environment() {
     assert_eq!(b.get("k").await.unwrap().as_deref(), Some(&b"v"[..]));
 }
 
+#[cfg(feature = "lmdb")]
+#[tokio::test]
+async fn lmdb_streaming_writes_retry_across_map_growth() {
+    use qdb_storage::WriteValue;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = format!("lmdb://{}?map_size=1MB", dir.path().display());
+    let storage = qdb_storage::open(&uri).unwrap();
+    assert!(storage.supports_streaming_writes());
+
+    // Put a small streamed item first so it executes and increments `calls` before the 3 MiB
+    // item triggers `MapFull`, forcing the transaction to abort, grow, and re-invoke `write`.
+    let head_payload: Vec<u8> = (0..(16 << 10))
+        .map(|i: usize| (i.wrapping_mul(17)) as u8)
+        .collect();
+    let head_expected = head_payload.clone();
+    let big_payload = vec![0xABu8; 3 << 20];
+    let big_expected = big_payload.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cl = calls.clone();
+    storage
+        .put_values(vec![
+            (
+                "head-stream".into(),
+                WriteValue::Stream {
+                    len: head_payload.len(),
+                    write: Arc::new(move |w| {
+                        calls_cl.fetch_add(1, Ordering::SeqCst);
+                        w.write_all(&head_payload)
+                    }),
+                },
+                PutMode::Overwrite,
+            ),
+            (
+                "streamed".into(),
+                WriteValue::Stream {
+                    len: big_payload.len(),
+                    write: Arc::new(move |w| w.write_all(&big_payload)),
+                },
+                PutMode::Overwrite,
+            ),
+            (
+                "meta".into(),
+                WriteValue::Bytes(Bytes::from_static(b"ok")),
+                PutMode::CreateNew,
+            ),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(
+        storage.get("head-stream").await.unwrap().as_deref(),
+        Some(&head_expected[..])
+    );
+    assert_eq!(
+        storage.get("streamed").await.unwrap().as_deref(),
+        Some(&big_expected[..])
+    );
+    assert_eq!(
+        storage.get("meta").await.unwrap().as_deref(),
+        Some(&b"ok"[..])
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // Streaming writes must also honor CreateNew / CreateIdempotent conflict checks.
+    let stream_val = |data: &'static [u8]| WriteValue::Stream {
+        len: data.len(),
+        write: Arc::new(move |w| w.write_all(data)),
+    };
+    storage
+        .put_values(vec![(
+            "unique".into(),
+            stream_val(b"v1"),
+            PutMode::CreateNew,
+        )])
+        .await
+        .unwrap();
+    assert!(matches!(
+        storage
+            .put_values(vec![(
+                "unique".into(),
+                stream_val(b"v1"),
+                PutMode::CreateNew
+            )])
+            .await,
+        Err(StorageError::AlreadyExists(_))
+    ));
+    storage
+        .put_values(vec![(
+            "unique".into(),
+            stream_val(b"v1"),
+            PutMode::CreateIdempotent,
+        )])
+        .await
+        .unwrap();
+    assert!(matches!(
+        storage
+            .put_values(vec![(
+                "unique".into(),
+                stream_val(b"v2"),
+                PutMode::CreateIdempotent,
+            )])
+            .await,
+        Err(StorageError::AlreadyExists(_))
+    ));
+
+    // A streaming writer producing fewer bytes than declared must fail both `to_bytes` and LMDB.
+    let short_stream = WriteValue::Stream {
+        len: 10,
+        write: Arc::new(|w| w.write_all(b"short")),
+    };
+    assert!(short_stream.to_bytes().is_err());
+    assert!(
+        storage
+            .put_values(vec![("short".into(), short_stream, PutMode::Overwrite)])
+            .await
+            .is_err()
+    );
+    assert!(storage.get("short").await.unwrap().is_none());
+}
+
 /// Runs against a real S3-compatible endpoint when `QDB_TEST_S3_URI` is set,
 /// e.g. `s3://qdb-test/run1?endpoint=http://localhost:9000&allow_http=true&region=us-east-1`.
 #[cfg(feature = "s3")]

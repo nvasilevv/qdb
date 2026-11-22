@@ -13,10 +13,12 @@ crate-type = ["cdylib"]
 qdb-core.workspace = true
 arrow-array.workspace = true
 arrow-buffer.workspace = true
+arrow-cast.workspace = true
 arrow-data.workspace = true
 arrow-schema.workspace = true
 async-trait.workspace = true
 pyo3 = { workspace = true, features = ["abi3-py311"] }
 pyo3-arrow.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

@@ -14,17 +14,21 @@
 //! `isnull notnull` · `isin isnotin` (with `values`) · `regex_match` (with `pattern`) ·
 //! `where` (`args: [condition, if_true, if_false]`).
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
+use ahash::AHashSet;
 use arrow_arith::arity::{binary, unary};
 use arrow_arith::{boolean, numeric};
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Float64Type, Int64Type, TimestampNanosecondType, UInt64Type};
-use arrow_array::{
-    Array, ArrayRef, BooleanArray, Datum, Float64Array, Int64Array, NullArray, RecordBatch,
-    StringArray, TimestampNanosecondArray, UInt32Array, UInt64Array,
+use arrow_array::types::{
+    ArrowPrimitiveType, Float32Type, Float64Type, Int32Type, Int64Type, TimestampNanosecondType,
+    UInt64Type,
 };
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, Datum, Float64Array, Int64Array, NullArray, PrimitiveArray,
+    RecordBatch, StringArray, TimestampNanosecondArray, UInt32Array, UInt64Array,
+};
+use arrow_buffer::BooleanBuffer;
 use arrow_cast::{CastOptions, cast, cast_with_options};
 use arrow_ord::cmp;
 use arrow_schema::{DataType, TimeUnit};
@@ -72,6 +76,55 @@ pub(crate) enum LogicOp {
     Xor,
 }
 
+/// Compiled regex with fast paths for unescaped literal exact/prefix/suffix/contains patterns.
+///
+/// In Rust's `regex::Regex` default mode (`multi_line = false`), `^` and `$` match only the
+/// start and end of the entire string (never around internal `\n`), so these match `Regex::is_match`
+/// identically.
+#[derive(Debug, Clone)]
+pub(crate) enum RegexMatcher {
+    Exact(String),
+    Prefix(String),
+    Suffix(String),
+    Contains(String),
+    General(Regex),
+}
+
+impl RegexMatcher {
+    fn compile(pattern: &str) -> Result<Self> {
+        let re = Regex::new(pattern).map_err(|e| invalid(format!("bad regex: {e}")))?;
+        let (start, body) = match pattern.strip_prefix('^') {
+            Some(rest) => (true, rest),
+            None => (false, pattern),
+        };
+        let (end, lit) = match body.strip_suffix('$') {
+            Some(rest) => (true, rest),
+            None => (false, body),
+        };
+        const META: &[u8] = b"\\.+*?()[]{}|^$";
+        if lit.as_bytes().iter().any(|b| META.contains(b)) {
+            return Ok(Self::General(re));
+        }
+        Ok(match (start, end) {
+            (true, true) => Self::Exact(lit.to_string()),
+            (true, false) => Self::Prefix(lit.to_string()),
+            (false, true) => Self::Suffix(lit.to_string()),
+            (false, false) => Self::Contains(lit.to_string()),
+        })
+    }
+
+    #[inline]
+    fn is_match(&self, s: &str) -> bool {
+        match self {
+            Self::Exact(lit) => s == lit,
+            Self::Prefix(lit) => s.starts_with(lit.as_str()),
+            Self::Suffix(lit) => s.ends_with(lit.as_str()),
+            Self::Contains(lit) => s.contains(lit.as_str()),
+            Self::General(re) => re.is_match(s),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum Expr {
     Col(String),
@@ -86,7 +139,7 @@ pub(crate) enum Expr {
     IsNull(Box<Expr>, bool),
     /// `true` for isnotin.
     IsIn(Box<Expr>, Vec<Scalar>, bool),
-    Regex(Box<Expr>, Regex),
+    Regex(Box<Expr>, RegexMatcher),
     Where(Box<Expr>, Box<Expr>, Box<Expr>),
 }
 
@@ -161,8 +214,7 @@ fn parse_op(op: &str, map: &serde_json::Map<String, Json>, mut args: Vec<Expr>) 
                 .get("pattern")
                 .and_then(Json::as_str)
                 .ok_or_else(|| invalid("'regex_match' needs a 'pattern' string"))?;
-            let re = Regex::new(pattern).map_err(|e| invalid(format!("bad regex: {e}")))?;
-            Expr::Regex(next(), re)
+            Expr::Regex(next(), RegexMatcher::compile(pattern)?)
         }
         "where" => Expr::Where(next(), next(), next()),
         other => return Err(invalid(format!("unknown operator '{other}'"))),
@@ -222,6 +274,28 @@ impl Expr {
                 a.columns(out);
                 b.columns(out);
             }
+        }
+    }
+
+    /// Column names this expression can evaluate directly on a dictionary-encoded string array.
+    pub(crate) fn dict_columns(&self, out: &mut Vec<String>) {
+        match self {
+            Expr::Logic(_, a, b) => {
+                a.dict_columns(out);
+                b.dict_columns(out);
+            }
+            Expr::Not(a) => a.dict_columns(out),
+            Expr::IsIn(a, _, _) | Expr::Regex(a, _) | Expr::IsNull(a, _) => {
+                if let Expr::Col(c) = a.as_ref() {
+                    out.push(c.clone());
+                }
+            }
+            Expr::Cmp(_, a, b) => match (a.as_ref(), b.as_ref()) {
+                (Expr::Col(c), Expr::Lit(Scalar::Str(_)))
+                | (Expr::Lit(Scalar::Str(_)), Expr::Col(c)) => out.push(c.clone()),
+                _ => {}
+            },
+            _ => {}
         }
     }
 }
@@ -294,6 +368,7 @@ fn kind(t: &DataType) -> Kind {
         UInt8 | UInt16 | UInt32 | UInt64 => Kind::UInt,
         Float16 | Float32 | Float64 => Kind::Float,
         Utf8 | LargeUtf8 | Utf8View => Kind::Str,
+        Dictionary(_, v) if matches!(v.as_ref(), Utf8 | LargeUtf8 | Utf8View) => Kind::Str,
         Timestamp(..) => Kind::Ts,
         _ => Kind::Other,
     }
@@ -319,6 +394,9 @@ fn ts_as_ns(array: &ArrayRef, tz: Option<Arc<str>>) -> Result<ArrayRef> {
 
 /// `v` cast to `target` if that loses nothing (used to cast a literal, not a column).
 fn fit(v: &Val, target: &DataType) -> Option<Val> {
+    if matches!(target, DataType::Dictionary(..)) {
+        return None;
+    }
     let (from, to) = (kind(v.dt()), kind(target));
     let compatible = from == Kind::Null
         || (is_numeric(from) && is_numeric(to))
@@ -360,10 +438,21 @@ fn fit(v: &Val, target: &DataType) -> Option<Val> {
 
 /// The type two operands are compared or combined in (wide numeric types, as pandas).
 fn common_type(a: &DataType, b: &DataType) -> Result<DataType> {
+    let non_dict = |dt: &DataType| match dt {
+        DataType::Dictionary(_, v)
+            if matches!(
+                v.as_ref(),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            ) =>
+        {
+            DataType::LargeUtf8
+        }
+        _ => dt.clone(),
+    };
     let (ka, kb) = (kind(a), kind(b));
     Ok(match (ka, kb) {
-        (Kind::Null, _) => b.clone(),
-        (_, Kind::Null) => a.clone(),
+        (Kind::Null, _) => non_dict(b),
+        (_, Kind::Null) => non_dict(a),
         _ if is_numeric(ka) && is_numeric(kb) => {
             if ka == Kind::Float || kb == Kind::Float {
                 DataType::Float64
@@ -405,7 +494,9 @@ fn to_type(v: &Val, target: &DataType) -> Result<Val> {
 
 /// Bring two operands to one type, casting a literal rather than a column where possible.
 fn unify(a: &Val, b: &Val) -> Result<(Val, Val)> {
-    if a.dt() == b.dt() {
+    if a.dt() == b.dt()
+        && !(matches!(a.dt(), DataType::Dictionary(..)) && kind(a.dt()) == Kind::Str)
+    {
         return Ok((a.clone(), b.clone()));
     }
     if a.scalar
@@ -461,9 +552,167 @@ pub(crate) fn mask(v: &Val, len: usize) -> Result<BooleanArray> {
     }
 }
 
+fn flip_cmp(op: CmpOp) -> CmpOp {
+    match op {
+        CmpOp::Lt => CmpOp::Gt,
+        CmpOp::Le => CmpOp::Ge,
+        CmpOp::Gt => CmpOp::Lt,
+        CmpOp::Ge => CmpOp::Le,
+        other => other,
+    }
+}
+
+#[inline]
+fn cmp_ord<T: PartialOrd>(op: CmpOp, a: T, b: T) -> bool {
+    match op {
+        CmpOp::Eq => a == b,
+        CmpOp::Ne => a != b,
+        CmpOp::Lt => a < b,
+        CmpOp::Le => a <= b,
+        CmpOp::Gt => a > b,
+        CmpOp::Ge => a >= b,
+    }
+}
+
+/// IEEE-754 float comparison: matches pandas NaN semantics (`!=` true, all others false)
+/// in a single pass without Arrow's total_cmp + separate NaN scan.
+fn cmp_float<T>(op: CmpOp, a: &Val, b: &Val) -> BooleanArray
+where
+    T: ArrowPrimitiveType,
+    T::Native: PartialOrd + Copy,
+{
+    let ne = op == CmpOp::Ne;
+    let (pa, pb) = (a.array.as_primitive::<T>(), b.array.as_primitive::<T>());
+    let buf = match (a.scalar, b.scalar) {
+        (false, true) => cmp_float_scalar(op, pa, pb, ne),
+        (true, false) => cmp_float_scalar(flip_cmp(op), pb, pa, ne),
+        (true, true) => {
+            let bit = if pa.is_valid(0) && pb.is_valid(0) {
+                cmp_ord(op, pa.value(0), pb.value(0))
+            } else {
+                ne
+            };
+            BooleanBuffer::collect_bool(1, |_| bit)
+        }
+        (false, false) => {
+            let (va, vb) = (pa.values(), pb.values());
+            if pa.null_count() == 0 && pb.null_count() == 0 {
+                BooleanBuffer::collect_bool(va.len(), |i| cmp_ord(op, va[i], vb[i]))
+            } else {
+                BooleanBuffer::collect_bool(va.len(), |i| {
+                    if pa.is_valid(i) && pb.is_valid(i) {
+                        cmp_ord(op, va[i], vb[i])
+                    } else {
+                        ne
+                    }
+                })
+            }
+        }
+    };
+    BooleanArray::new(buf, None)
+}
+
+fn cmp_float_scalar<T>(
+    op: CmpOp,
+    col: &PrimitiveArray<T>,
+    scalar: &PrimitiveArray<T>,
+    ne: bool,
+) -> BooleanBuffer
+where
+    T: ArrowPrimitiveType,
+    T::Native: PartialOrd + Copy,
+{
+    let len = col.len();
+    if scalar.is_null(0) {
+        return if ne {
+            BooleanBuffer::new_set(len)
+        } else {
+            BooleanBuffer::new_unset(len)
+        };
+    }
+    let rhs = scalar.value(0);
+    let vals = col.values();
+    if col.null_count() == 0 {
+        match op {
+            CmpOp::Eq => BooleanBuffer::collect_bool(len, |i| vals[i] == rhs),
+            CmpOp::Ne => BooleanBuffer::collect_bool(len, |i| vals[i] != rhs),
+            CmpOp::Lt => BooleanBuffer::collect_bool(len, |i| vals[i] < rhs),
+            CmpOp::Le => BooleanBuffer::collect_bool(len, |i| vals[i] <= rhs),
+            CmpOp::Gt => BooleanBuffer::collect_bool(len, |i| vals[i] > rhs),
+            CmpOp::Ge => BooleanBuffer::collect_bool(len, |i| vals[i] >= rhs),
+        }
+    } else {
+        BooleanBuffer::collect_bool(len, |i| {
+            if col.is_valid(i) {
+                cmp_ord(op, vals[i], rhs)
+            } else {
+                ne
+            }
+        })
+    }
+}
+
+/// Evaluate a string comparison directly when a dictionary-encoded string column is compared
+/// against a string scalar.
+fn cmp_dict_str_scalar(op: CmpOp, col: &Val, scalar: &Val) -> Result<Option<Val>> {
+    if !matches!(col.dt(), DataType::Dictionary(..))
+        || kind(col.dt()) != Kind::Str
+        || !scalar.scalar
+        || kind(scalar.dt()) != Kind::Str
+    {
+        return Ok(None);
+    }
+    let ne = op == CmpOp::Ne;
+    if scalar.array.is_null(0) {
+        let len = col.array.len();
+        let buf = if ne {
+            BooleanBuffer::new_set(len)
+        } else {
+            BooleanBuffer::new_unset(len)
+        };
+        return Ok(Some(Val::column(Arc::new(BooleanArray::new(buf, None)))));
+    }
+    let rhs = first_str(scalar.array.as_ref())?;
+    let r = eval_string_pred(col.array.as_ref(), ne, |s| cmp_ord(op, s, rhs))?;
+    Ok(Some(Val::column(Arc::new(r))))
+}
+
+fn first_str(array: &dyn Array) -> Result<&str> {
+    if let Some(a) = array.as_string_opt::<i32>() {
+        Ok(a.value(0))
+    } else if let Some(a) = array.as_string_opt::<i64>() {
+        Ok(a.value(0))
+    } else if let Some(a) = array.as_string_view_opt() {
+        Ok(a.value(0))
+    } else {
+        Err(invalid(format!(
+            "expected a string column, got {}",
+            array.data_type()
+        )))
+    }
+}
+
 /// A comparison with pandas semantics: NaN and missing values are false, except for `!=`.
 fn compare(op: CmpOp, a: &Val, b: &Val) -> Result<Val> {
+    if let Some(v) = cmp_dict_str_scalar(op, a, b)? {
+        return Ok(v);
+    }
+    if let Some(v) = cmp_dict_str_scalar(flip_cmp(op), b, a)? {
+        return Ok(v);
+    }
     let (a, b) = unify(a, b)?;
+    if a.dt() == &DataType::Float64 {
+        return Ok(Val {
+            array: Arc::new(cmp_float::<Float64Type>(op, &a, &b)),
+            scalar: a.scalar && b.scalar,
+        });
+    }
+    if a.dt() == &DataType::Float32 {
+        return Ok(Val {
+            array: Arc::new(cmp_float::<Float32Type>(op, &a, &b)),
+            scalar: a.scalar && b.scalar,
+        });
+    }
     let mut r = match op {
         CmpOp::Eq => cmp::eq(&a, &b),
         CmpOp::Ne => cmp::neq(&a, &b),
@@ -472,7 +721,7 @@ fn compare(op: CmpOp, a: &Val, b: &Val) -> Result<Val> {
         CmpOp::Gt => cmp::gt(&a, &b),
         CmpOp::Ge => cmp::gt_eq(&a, &b),
     }?;
-    // Arrow orders NaN above everything; pandas says no comparison with NaN holds.
+    // Arrow orders NaN above everything; pandas says no comparison with NaN holds (Float16).
     for side in [&a, &b] {
         if let Some(nan) = nan_mask(&side.array)? {
             if nan.true_count() == 0 {
@@ -515,6 +764,50 @@ fn arith(op: ArithOp, a: &Val, b: &Val, len: usize) -> Result<Val> {
     };
     let (a, b) = (to_type(a, &target)?, to_type(b, &target)?);
     let scalar = a.scalar && b.scalar;
+    // Fast direct slice path for non-null Float64 arithmetic (avoids Arrow kernel/null overhead).
+    if target == DataType::Float64
+        && !scalar
+        && matches!(
+            op,
+            ArithOp::Add | ArithOp::Sub | ArithOp::Mul | ArithOp::Div
+        )
+        && a.array.null_count() == 0
+        && b.array.null_count() == 0
+    {
+        let av = a.array.as_primitive::<Float64Type>().values();
+        let bv = b.array.as_primitive::<Float64Type>().values();
+        let out: Vec<f64> = match (a.scalar, b.scalar) {
+            (false, false) => match op {
+                ArithOp::Add => av.iter().zip(bv.iter()).map(|(&x, &y)| x + y).collect(),
+                ArithOp::Sub => av.iter().zip(bv.iter()).map(|(&x, &y)| x - y).collect(),
+                ArithOp::Mul => av.iter().zip(bv.iter()).map(|(&x, &y)| x * y).collect(),
+                ArithOp::Div => av.iter().zip(bv.iter()).map(|(&x, &y)| x / y).collect(),
+                ArithOp::Pow => unreachable!(),
+            },
+            (false, true) => {
+                let s = bv[0];
+                match op {
+                    ArithOp::Add => av.iter().map(|&x| x + s).collect(),
+                    ArithOp::Sub => av.iter().map(|&x| x - s).collect(),
+                    ArithOp::Mul => av.iter().map(|&x| x * s).collect(),
+                    ArithOp::Div => av.iter().map(|&x| x / s).collect(),
+                    ArithOp::Pow => unreachable!(),
+                }
+            }
+            (true, false) => {
+                let s = av[0];
+                match op {
+                    ArithOp::Add => bv.iter().map(|&y| s + y).collect(),
+                    ArithOp::Sub => bv.iter().map(|&y| s - y).collect(),
+                    ArithOp::Mul => bv.iter().map(|&y| s * y).collect(),
+                    ArithOp::Div => bv.iter().map(|&y| s / y).collect(),
+                    ArithOp::Pow => unreachable!(),
+                }
+            }
+            (true, true) => unreachable!(),
+        };
+        return Ok(Val::column(Arc::new(Float64Array::from(out))));
+    }
     let array: ArrayRef = match op {
         ArithOp::Add => numeric::add_wrapping(&a, &b)?,
         ArithOp::Sub => numeric::sub_wrapping(&a, &b)?,
@@ -607,25 +900,156 @@ pub(crate) fn strings(array: &dyn Array) -> Result<Box<dyn Iterator<Item = Optio
     }
 }
 
+/// Evaluate a string predicate directly over a concrete Arrow string array (including
+/// `Dictionary(Int32, Utf8 | LargeUtf8 | Utf8View)`), avoiding per-row dynamic dispatch.
+/// Null elements evaluate to `null_val`.
+fn eval_string_pred(
+    array: &dyn Array,
+    null_val: bool,
+    pred: impl Fn(&str) -> bool,
+) -> Result<BooleanArray> {
+    if let Some(dict) = array.as_dictionary_opt::<Int32Type>() {
+        let vals = dict.values();
+        let lut: Vec<bool> = eval_string_lut(vals.as_ref(), null_val, &pred)?;
+        let keys = dict.keys();
+        let key_vals = keys.values();
+        let buf = if keys.null_count() == 0 {
+            BooleanBuffer::collect_bool(keys.len(), |i| lut[key_vals[i] as usize])
+        } else {
+            BooleanBuffer::collect_bool(keys.len(), |i| {
+                if keys.is_valid(i) {
+                    lut[key_vals[i] as usize]
+                } else {
+                    null_val
+                }
+            })
+        };
+        return Ok(BooleanArray::new(buf, None));
+    }
+    if matches!(
+        array.data_type(),
+        DataType::Dictionary(_, v)
+            if matches!(
+                v.as_ref(),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            )
+    ) {
+        let cast_arr = cast(array, &DataType::LargeUtf8)?;
+        return eval_string_pred(cast_arr.as_ref(), null_val, pred);
+    }
+    let buf = if let Some(a) = array.as_string_opt::<i32>() {
+        if a.null_count() == 0 {
+            BooleanBuffer::collect_bool(a.len(), |i| pred(a.value(i)))
+        } else {
+            BooleanBuffer::collect_bool(a.len(), |i| {
+                if a.is_valid(i) {
+                    pred(a.value(i))
+                } else {
+                    null_val
+                }
+            })
+        }
+    } else if let Some(a) = array.as_string_opt::<i64>() {
+        if a.null_count() == 0 {
+            BooleanBuffer::collect_bool(a.len(), |i| pred(a.value(i)))
+        } else {
+            BooleanBuffer::collect_bool(a.len(), |i| {
+                if a.is_valid(i) {
+                    pred(a.value(i))
+                } else {
+                    null_val
+                }
+            })
+        }
+    } else if let Some(a) = array.as_string_view_opt() {
+        if a.null_count() == 0 {
+            BooleanBuffer::collect_bool(a.len(), |i| pred(a.value(i)))
+        } else {
+            BooleanBuffer::collect_bool(a.len(), |i| {
+                if a.is_valid(i) {
+                    pred(a.value(i))
+                } else {
+                    null_val
+                }
+            })
+        }
+    } else {
+        return Err(invalid(format!(
+            "expected a string column, got {}",
+            array.data_type()
+        )));
+    };
+    Ok(BooleanArray::new(buf, None))
+}
+
+/// Evaluate `pred` once per unique dictionary value.
+fn eval_string_lut(
+    vals: &dyn Array,
+    null_val: bool,
+    pred: &impl Fn(&str) -> bool,
+) -> Result<Vec<bool>> {
+    if let Some(a) = vals.as_string_opt::<i32>() {
+        Ok((0..a.len())
+            .map(|i| {
+                if a.is_valid(i) {
+                    pred(a.value(i))
+                } else {
+                    null_val
+                }
+            })
+            .collect())
+    } else if let Some(a) = vals.as_string_opt::<i64>() {
+        Ok((0..a.len())
+            .map(|i| {
+                if a.is_valid(i) {
+                    pred(a.value(i))
+                } else {
+                    null_val
+                }
+            })
+            .collect())
+    } else if let Some(a) = vals.as_string_view_opt() {
+        Ok((0..a.len())
+            .map(|i| {
+                if a.is_valid(i) {
+                    pred(a.value(i))
+                } else {
+                    null_val
+                }
+            })
+            .collect())
+    } else {
+        Err(invalid(format!(
+            "expected a string column, got {}",
+            vals.data_type()
+        )))
+    }
+}
+
 /// Whether each value is one of `values`, compared in the column's family; missing is false.
-fn is_in(v: &Val, values: &[Scalar], len: usize) -> Result<Vec<bool>> {
+fn is_in(v: &Val, values: &[Scalar], len: usize, negated: bool) -> Result<BooleanArray> {
     let array = v.broadcast(len)?;
     let dt = array.data_type().clone();
-    Ok(match kind(&dt) {
+    let result = match kind(&dt) {
         Kind::Str => {
-            let set: HashSet<&str> = values
+            let needles: Vec<&str> = values
                 .iter()
                 .filter_map(|s| match s {
                     Scalar::Str(s) => Some(s.as_str()),
                     _ => None,
                 })
                 .collect();
-            strings(array.as_ref())?
-                .map(|s| s.is_some_and(|s| set.contains(s)))
-                .collect()
+            if needles.is_empty() {
+                BooleanArray::new(BooleanBuffer::new_unset(len), None)
+            } else if needles.len() <= 8 {
+                eval_string_pred(array.as_ref(), false, |s| needles.contains(&s))?
+            } else {
+                let set: AHashSet<&str> = needles.into_iter().collect();
+                eval_string_pred(array.as_ref(), false, |s| set.contains(s))?
+            }
         }
         Kind::Float => {
-            let set: HashSet<u64> = values
+            let set: AHashSet<u64> = values
                 .iter()
                 .filter_map(|s| match s {
                     Scalar::Int(i) => Some(*i as f64),
@@ -636,17 +1060,23 @@ fn is_in(v: &Val, values: &[Scalar], len: usize) -> Result<Vec<bool>> {
                 .map(|f| (f + 0.0).to_bits())
                 .collect();
             let f = cast(&array, &DataType::Float64)?;
-            f.as_primitive::<Float64Type>()
-                .iter()
-                .map(|x| x.is_some_and(|x| set.contains(&(x + 0.0).to_bits())))
-                .collect()
+            let f = f.as_primitive::<Float64Type>();
+            let vals = f.values();
+            let buf = if f.null_count() == 0 {
+                BooleanBuffer::collect_bool(len, |i| set.contains(&(vals[i] + 0.0).to_bits()))
+            } else {
+                BooleanBuffer::collect_bool(len, |i| {
+                    f.is_valid(i) && set.contains(&(vals[i] + 0.0).to_bits())
+                })
+            };
+            BooleanArray::new(buf, None)
         }
         Kind::Int | Kind::UInt | Kind::Bool | Kind::Ts => {
             let factor = match &dt {
                 DataType::Timestamp(unit, _) => unit_factor(*unit),
                 _ => 1,
             };
-            let set: HashSet<i128> = values
+            let set: AHashSet<i128> = values
                 .iter()
                 .filter_map(|s| match s {
                     Scalar::Int(i) => Some(i128::from(*i)),
@@ -657,26 +1087,155 @@ fn is_in(v: &Val, values: &[Scalar], len: usize) -> Result<Vec<bool>> {
                     _ => None,
                 })
                 .collect();
-            let hit = |x: Option<i128>| x.is_some_and(|x| set.contains(&x));
-            if kind(&dt) == Kind::UInt {
+            let buf = if kind(&dt) == Kind::UInt {
                 let u = cast(&array, &DataType::UInt64)?;
                 let u = u.as_primitive::<UInt64Type>();
-                u.iter().map(|x| hit(x.map(i128::from))).collect()
+                let vals = u.values();
+                if u.null_count() == 0 {
+                    BooleanBuffer::collect_bool(len, |i| set.contains(&i128::from(vals[i])))
+                } else {
+                    BooleanBuffer::collect_bool(len, |i| {
+                        u.is_valid(i) && set.contains(&i128::from(vals[i]))
+                    })
+                }
             } else {
-                let i = cast(&array, &DataType::Int64)?;
-                let i = i.as_primitive::<Int64Type>();
-                i.iter().map(|x| hit(x.map(i128::from))).collect()
+                let i_arr = cast(&array, &DataType::Int64)?;
+                let i_arr = i_arr.as_primitive::<Int64Type>();
+                let vals = i_arr.values();
+                if i_arr.null_count() == 0 {
+                    BooleanBuffer::collect_bool(len, |i| set.contains(&i128::from(vals[i])))
+                } else {
+                    BooleanBuffer::collect_bool(len, |i| {
+                        i_arr.is_valid(i) && set.contains(&i128::from(vals[i]))
+                    })
+                }
+            };
+            BooleanArray::new(buf, None)
+        }
+        Kind::Null => BooleanArray::new(BooleanBuffer::new_unset(len), None),
+        Kind::Other => return Err(invalid(format!("isin is not supported for {dt}"))),
+    };
+    Ok(if negated {
+        BooleanArray::new(!result.values(), None)
+    } else {
+        result
+    })
+}
+
+/// Evaluate `lhs op rhs`, fusing two-step Float64 `(a * b) +/- c` or `c +/- (a * b)` in one pass
+/// when `a * b` itself evaluates in Float64 (at least one factor is float) and all operands are
+/// non-null. Operands are evaluated at most once even when fusion does not apply, keeping nested
+/// arithmetic strictly linear.
+fn eval_arith(op: ArithOp, lhs: &Expr, rhs: &Expr, batch: &RecordBatch, len: usize) -> Result<Val> {
+    if matches!(op, ArithOp::Add | ArithOp::Sub)
+        && let Some((mul_a, mul_b, other, mul_on_left)) = match (lhs, rhs) {
+            (Expr::Arith(ArithOp::Mul, a, b), c) => Some((a.as_ref(), b.as_ref(), c, true)),
+            (c, Expr::Arith(ArithOp::Mul, a, b)) => Some((a.as_ref(), b.as_ref(), c, false)),
+            _ => None,
+        }
+    {
+        let (va, vb, vc) = (
+            eval(mul_a, batch)?,
+            eval(mul_b, batch)?,
+            eval(other, batch)?,
+        );
+        let (ka, kb, kc) = (kind(va.dt()), kind(vb.dt()), kind(vc.dt()));
+        let can_fuse = is_numeric(ka)
+            && is_numeric(kb)
+            && is_numeric(kc)
+            // Require `a * b` itself to evaluate in Float64 so `(int * int) +/- float` preserves
+            // wrapping Int64 multiplication semantics and precision.
+            && (ka == Kind::Float || kb == Kind::Float)
+            && va.array.null_count() == 0
+            && vb.array.null_count() == 0
+            && vc.array.null_count() == 0
+            && !(va.scalar && vb.scalar && vc.scalar);
+        if can_fuse {
+            let (fa, fb, fc) = (
+                to_type(&va, &DataType::Float64)?,
+                to_type(&vb, &DataType::Float64)?,
+                to_type(&vc, &DataType::Float64)?,
+            );
+            let av = fa.array.as_primitive::<Float64Type>().values();
+            let bv = fb.array.as_primitive::<Float64Type>().values();
+            let cv = fc.array.as_primitive::<Float64Type>().values();
+            let fused: Option<Vec<f64>> = match (fa.scalar, fb.scalar, fc.scalar, op, mul_on_left) {
+                (false, true, false, ArithOp::Add, _) => {
+                    let s = bv[0];
+                    Some(av.iter().zip(cv.iter()).map(|(&x, &y)| x * s + y).collect())
+                }
+                (true, false, false, ArithOp::Add, _) => {
+                    let s = av[0];
+                    Some(bv.iter().zip(cv.iter()).map(|(&x, &y)| s * x + y).collect())
+                }
+                (false, true, false, ArithOp::Sub, true) => {
+                    let s = bv[0];
+                    Some(av.iter().zip(cv.iter()).map(|(&x, &y)| x * s - y).collect())
+                }
+                (false, true, false, ArithOp::Sub, false) => {
+                    let s = bv[0];
+                    Some(av.iter().zip(cv.iter()).map(|(&x, &y)| y - x * s).collect())
+                }
+                (true, false, false, ArithOp::Sub, true) => {
+                    let s = av[0];
+                    Some(bv.iter().zip(cv.iter()).map(|(&x, &y)| s * x - y).collect())
+                }
+                (true, false, false, ArithOp::Sub, false) => {
+                    let s = av[0];
+                    Some(bv.iter().zip(cv.iter()).map(|(&x, &y)| y - s * x).collect())
+                }
+                (false, false, false, ArithOp::Add, _) => Some(
+                    av.iter()
+                        .zip(bv.iter())
+                        .zip(cv.iter())
+                        .map(|((&x, &y), &z)| x * y + z)
+                        .collect(),
+                ),
+                (false, false, false, ArithOp::Sub, true) => Some(
+                    av.iter()
+                        .zip(bv.iter())
+                        .zip(cv.iter())
+                        .map(|((&x, &y), &z)| x * y - z)
+                        .collect(),
+                ),
+                (false, false, false, ArithOp::Sub, false) => Some(
+                    av.iter()
+                        .zip(bv.iter())
+                        .zip(cv.iter())
+                        .map(|((&x, &y), &z)| z - x * y)
+                        .collect(),
+                ),
+                (false, false, true, ArithOp::Add, _) => {
+                    let s = cv[0];
+                    Some(av.iter().zip(bv.iter()).map(|(&x, &y)| x * y + s).collect())
+                }
+                (false, false, true, ArithOp::Sub, true) => {
+                    let s = cv[0];
+                    Some(av.iter().zip(bv.iter()).map(|(&x, &y)| x * y - s).collect())
+                }
+                (false, false, true, ArithOp::Sub, false) => {
+                    let s = cv[0];
+                    Some(av.iter().zip(bv.iter()).map(|(&x, &y)| s - x * y).collect())
+                }
+                _ => None,
+            };
+            if let Some(out) = fused {
+                return Ok(Val::column(Arc::new(Float64Array::from(out))));
             }
         }
-        Kind::Null => vec![false; len],
-        Kind::Other => return Err(invalid(format!("isin is not supported for {dt}"))),
-    })
+        let prod = arith(ArithOp::Mul, &va, &vb, len)?;
+        return if mul_on_left {
+            arith(op, &prod, &vc, len)
+        } else {
+            arith(op, &vc, &prod, len)
+        };
+    }
+    arith(op, &eval(lhs, batch)?, &eval(rhs, batch)?, len)
 }
 
 /// Evaluate `expr` over `batch`.
 pub(crate) fn eval(expr: &Expr, batch: &RecordBatch) -> Result<Val> {
     let len = batch.num_rows();
-    let bools = |b: Vec<bool>| Val::column(Arc::new(BooleanArray::from(b)));
     Ok(match expr {
         Expr::Col(name) => {
             let i = batch
@@ -690,7 +1249,7 @@ pub(crate) fn eval(expr: &Expr, batch: &RecordBatch) -> Result<Val> {
             scalar: true,
         },
         Expr::Cmp(op, a, b) => compare(*op, &eval(a, batch)?, &eval(b, batch)?)?,
-        Expr::Arith(op, a, b) => arith(*op, &eval(a, batch)?, &eval(b, batch)?, len)?,
+        Expr::Arith(op, a, b) => eval_arith(*op, a, b, batch, len)?,
         Expr::Logic(op, a, b) => {
             let (a, b) = (mask(&eval(a, batch)?, len)?, mask(&eval(b, batch)?, len)?);
             let r = match op {
@@ -715,24 +1274,44 @@ pub(crate) fn eval(expr: &Expr, batch: &RecordBatch) -> Result<Val> {
             Val::column(Arc::new(r))
         }
         Expr::IsIn(a, values, negated) => {
-            let mut r = is_in(&eval(a, batch)?, values, len)?;
-            if *negated {
-                r.iter_mut().for_each(|x| *x = !*x);
-            }
-            bools(r)
+            Val::column(Arc::new(is_in(&eval(a, batch)?, values, len, *negated)?))
         }
         Expr::Regex(a, re) => {
             let array = eval(a, batch)?.broadcast(len)?;
-            bools(
-                strings(array.as_ref())?
-                    .map(|s| s.is_some_and(|s| re.is_match(s)))
-                    .collect(),
-            )
+            let r = eval_string_pred(array.as_ref(), false, |s| re.is_match(s))?;
+            Val::column(Arc::new(r))
         }
         Expr::Where(c, a, b) => {
             let m = mask(&eval(c, batch)?, len)?;
             let (a, b) = unify(&eval(a, batch)?, &eval(b, batch)?)?;
-            Val::column(arrow_select::zip::zip(&m, &a, &b)?)
+            if a.dt() == &DataType::Float64
+                && !a.scalar
+                && !b.scalar
+                && a.array.null_count() == 0
+                && b.array.null_count() == 0
+            {
+                let av = a.array.as_primitive::<Float64Type>().values();
+                let bv = b.array.as_primitive::<Float64Type>().values();
+                let mut out = Vec::with_capacity(len);
+                let chunks = m.values().bit_chunks();
+                let mut idx = 0usize;
+                for mut word in chunks.iter() {
+                    for _ in 0..64 {
+                        out.push(if (word & 1) != 0 { av[idx] } else { bv[idx] });
+                        word >>= 1;
+                        idx += 1;
+                    }
+                }
+                let mut rem = chunks.remainder_bits();
+                while idx < len {
+                    out.push(if (rem & 1) != 0 { av[idx] } else { bv[idx] });
+                    rem >>= 1;
+                    idx += 1;
+                }
+                Val::column(Arc::new(Float64Array::from(out)))
+            } else {
+                Val::column(arrow_select::zip::zip(&m, &a, &b)?)
+            }
         }
     })
 }
@@ -899,6 +1478,263 @@ mod tests {
             op("gt", json!({"col": "nope"}), json!({"value": 1})),
         ] {
             assert!(eval(&parse(&bad).unwrap(), &b).is_err(), "evaluated {bad}");
+        }
+    }
+
+    #[test]
+    fn regex_fast_paths_match_regex_crate_including_newlines() {
+        let patterns = [
+            "foo", "^foo", "foo$", "^foo$", "7$", "a.b", "a+b", "a\\$b", "(ab|cd)", "", "^$",
+        ];
+        let inputs = [
+            "",
+            "foo",
+            "foobar",
+            "barfoo",
+            "bar\nfoo",
+            "foo\nbar",
+            "ord-007",
+            "ord-007\n",
+            "a.b",
+            "axb",
+            "aab",
+            "a$b",
+            "ab",
+            "cd",
+        ];
+        for pat in patterns {
+            let matcher = RegexMatcher::compile(pat).unwrap();
+            let reference = Regex::new(pat).unwrap();
+            for s in inputs {
+                assert_eq!(
+                    matcher.is_match(s),
+                    reference.is_match(s),
+                    "pattern={pat:?} input={s:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dict_strings_and_fused_float_eval_match_reference() {
+        use arrow_array::DictionaryArray;
+        let dict: DictionaryArray<Int32Type> = vec![Some("AAA"), None, Some("BBB"), Some("AAA")]
+            .into_iter()
+            .collect();
+        let a = Float64Array::from(vec![1.5, f64::NAN, -2.0, 4.0]);
+        let b = Float64Array::from(vec![0.5, 1.0, 3.0, -1.0]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "t",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                true,
+            ),
+            Field::new("a", DataType::Float64, false),
+            Field::new("b", DataType::Float64, false),
+        ]));
+        let rb =
+            RecordBatch::try_new(schema, vec![Arc::new(dict), Arc::new(a), Arc::new(b)]).unwrap();
+
+        // Dict equality, inequality, isin, regex_match.
+        let t = || json!({"col": "t"});
+        let eval_mask = |j: Json| -> Vec<bool> {
+            mask(&eval(&parse(&j).unwrap(), &rb).unwrap(), rb.num_rows())
+                .unwrap()
+                .iter()
+                .map(Option::unwrap)
+                .collect()
+        };
+        assert_eq!(
+            eval_mask(op("eq", t(), json!({"value": "AAA"}))),
+            [true, false, false, true]
+        );
+        assert_eq!(
+            eval_mask(op("ne", t(), json!({"value": "AAA"}))),
+            [false, true, true, false]
+        );
+        assert_eq!(
+            eval_mask(json!({"op": "isin", "args": [t()], "values": ["BBB"]})),
+            [false, false, true, false]
+        );
+        assert_eq!(
+            eval_mask(json!({"op": "regex_match", "args": [t()], "pattern": "^A"})),
+            [true, false, false, true]
+        );
+
+        // Fused `a * 2 + b` (including NaN) and non-null `where(a > 0, a, b)` spanning >64 rows.
+        let fused = op(
+            "add",
+            op("mul", json!({"col": "a"}), json!({"value": 2.0})),
+            json!({"col": "b"}),
+        );
+        let res = eval(&parse(&fused).unwrap(), &rb).unwrap();
+        let vals = res.array.as_primitive::<Float64Type>();
+        assert_eq!(vals.value(0), 3.5);
+        assert!(vals.value(1).is_nan());
+        assert_eq!(vals.value(2), -1.0);
+        assert_eq!(vals.value(3), 7.0);
+
+        let n = 135;
+        let big_a = Float64Array::from_iter_values(
+            (0..n).map(|i| if i % 3 == 0 { -(i as f64) } else { i as f64 }),
+        );
+        let big_b = Float64Array::from_iter_values((0..n).map(|i| 1000.0 + i as f64));
+        let big = RecordBatch::try_from_iter(vec![
+            ("a", Arc::new(big_a) as ArrayRef),
+            ("b", Arc::new(big_b) as ArrayRef),
+        ])
+        .unwrap();
+        let wh = json!({"op": "where", "args": [
+            op("gt", json!({"col": "a"}), json!({"value": 0.0})),
+            json!({"col": "a"}),
+            json!({"col": "b"})
+        ]});
+        let picked = eval(&parse(&wh).unwrap(), &big).unwrap();
+        let pv = picked.array.as_primitive::<Float64Type>();
+        for i in 0..n {
+            let expected = if i % 3 == 0 || i == 0 {
+                1000.0 + i as f64
+            } else {
+                i as f64
+            };
+            assert_eq!(pv.value(i), expected, "row {i}");
+        }
+    }
+
+    #[test]
+    fn fused_mul_add_int_semantics_and_linear_nesting() {
+        // `(int64 * int64) + float64` must wrap Int64 multiply before converting to Float64,
+        // matching pandas and two-step evaluation (not converting ints to f64 before multiply).
+        let a = Int64Array::from(vec![1i64 << 62, (1i64 << 53) + 1]);
+        let b = Int64Array::from(vec![4i64, 3i64]);
+        let c = Float64Array::from(vec![0.5, 0.0]);
+        let rb = RecordBatch::try_from_iter(vec![
+            ("a", Arc::new(a) as ArrayRef),
+            ("b", Arc::new(b) as ArrayRef),
+            ("c", Arc::new(c) as ArrayRef),
+        ])
+        .unwrap();
+        let e = parse(&op(
+            "add",
+            op("mul", json!({"col": "a"}), json!({"col": "b"})),
+            json!({"col": "c"}),
+        ))
+        .unwrap();
+        let got = eval(&e, &rb).unwrap();
+        let vals = got.array.as_primitive::<Float64Type>();
+        assert_eq!(vals.value(0), 0.5);
+        assert_eq!(vals.value(1), (((1i64 << 53) + 1).wrapping_mul(3)) as f64);
+
+        // Deeply nested Horner polynomial `(((x * x + 1) * x + 1) ...)` must remain linear in
+        // depth (not exponential O(2^d)).
+        let x = Float64Array::from_iter_values((0..1024).map(|i| (i as f64) * 1e-4));
+        let rb_x = RecordBatch::try_from_iter(vec![("x", Arc::new(x) as ArrayRef)]).unwrap();
+        let mut horner = json!({"col": "x"});
+        for _ in 0..30 {
+            horner = op(
+                "add",
+                op("mul", horner, json!({"col": "x"})),
+                json!({"value": 1.0}),
+            );
+        }
+        let parsed = parse(&horner).unwrap();
+        let out = eval(&parsed, &rb_x).unwrap();
+        assert_eq!(out.array.len(), 1024);
+        assert_eq!(out.array.as_primitive::<Float64Type>().value(0), 1.0);
+    }
+
+    #[test]
+    fn dict_vs_dict_null_categorical_and_signed_zero_comparisons() {
+        use arrow_array::DictionaryArray;
+        use arrow_array::types::Int8Type;
+
+        let d1: DictionaryArray<Int32Type> =
+            vec![Some("AAA"), None, Some("BBB")].into_iter().collect();
+        let d2: DictionaryArray<Int32Type> = vec![Some("AAA"), Some("AAA"), Some("CCC")]
+            .into_iter()
+            .collect();
+        let cat: DictionaryArray<Int8Type> =
+            vec![Some("red"), None, Some("blue")].into_iter().collect();
+        let f64s = Float64Array::from(vec![-0.0, 0.0, f64::NAN]);
+        let f32s = arrow_array::Float32Array::from(vec![-0.0f32, 0.0f32, f32::NAN]);
+        let flag = BooleanArray::from(vec![true, false, true]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("d1", d1.data_type().clone(), true),
+            Field::new("d2", d2.data_type().clone(), true),
+            Field::new("cat", cat.data_type().clone(), true),
+            Field::new("f64", DataType::Float64, true),
+            Field::new("f32", DataType::Float32, true),
+            Field::new("flag", DataType::Boolean, false),
+        ]));
+        let rb = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(d1),
+                Arc::new(d2),
+                Arc::new(cat),
+                Arc::new(f64s),
+                Arc::new(f32s),
+                Arc::new(flag),
+            ],
+        )
+        .unwrap();
+        let run = |j: Json| -> Vec<bool> {
+            mask(&eval(&parse(&j).unwrap(), &rb).unwrap(), rb.num_rows())
+                .unwrap()
+                .iter()
+                .map(Option::unwrap)
+                .collect()
+        };
+        // Dictionary vs Dictionary and Dictionary vs Null.
+        assert_eq!(
+            run(op("eq", json!({"col": "d1"}), json!({"col": "d2"}))),
+            [true, false, false]
+        );
+        assert_eq!(
+            run(op("eq", json!({"col": "d1"}), json!({"value": null}))),
+            [false, false, false]
+        );
+        // `where(flag, dict1, dict2) == "AAA"`.
+        let wh = json!({"op": "where", "args": [
+            json!({"col": "flag"}),
+            json!({"col": "d1"}),
+            json!({"col": "d2"})
+        ]});
+        assert_eq!(
+            run(op("eq", wh, json!({"value": "AAA"}))),
+            [true, true, false]
+        );
+        // Int8-keyed Dictionary (pandas Categorical) works with ==, !=, <, isin, regex_match.
+        assert_eq!(
+            run(op("eq", json!({"col": "cat"}), json!({"value": "red"}))),
+            [true, false, false]
+        );
+        assert_eq!(
+            run(op("ne", json!({"col": "cat"}), json!({"value": "red"}))),
+            [false, true, true]
+        );
+        assert_eq!(
+            run(json!({"op": "isin", "args": [{"col": "cat"}], "values": ["blue"]})),
+            [false, false, true]
+        );
+        assert_eq!(
+            run(json!({"op": "regex_match", "args": [{"col": "cat"}], "pattern": "^b"})),
+            [false, false, true]
+        );
+        // IEEE-754 signed zero semantics (`-0.0 == 0.0` is true, `-0.0 < 0.0` is false).
+        for col in ["f64", "f32"] {
+            assert_eq!(
+                run(op("eq", json!({"col": col}), json!({"value": 0.0}))),
+                [true, true, false]
+            );
+            assert_eq!(
+                run(op("lt", json!({"col": col}), json!({"value": 0.0}))),
+                [false, false, false]
+            );
+            assert_eq!(
+                run(op("ne", json!({"col": col}), json!({"value": 0.0}))),
+                [false, false, true]
+            );
         }
     }
 }

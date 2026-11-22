@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
-use arrow_array::{RecordBatch, RecordBatchOptions};
-use arrow_schema::{DataType, FieldRef, Schema, SchemaRef};
+use arrow_array::{ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions};
+use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
 use futures::{StreamExt, TryStreamExt};
 use qdb_storage::{ReadReservation, Storage, StorageError};
 
@@ -32,6 +32,20 @@ const CHUNK_SHARE: usize = 4;
 /// Bytes assumed per value of a variable-width column when nothing better is known.
 const ASSUMED_VALUE_BYTES: usize = 32;
 
+/// Evaluator for a filter pushed into per-segment decode.
+pub(crate) type MaskEval = Arc<dyn Fn(&RecordBatch) -> Result<BooleanArray> + Send + Sync>;
+
+/// A leading filter pushed into per-segment decode (single column group, no row/date trim).
+#[derive(Clone)]
+pub(crate) struct SliceFilter {
+    /// Stored schema positions read by the filter.
+    pub filter_fields: Vec<usize>,
+    /// Stored schema positions that may stay dictionary-encoded while evaluating the filter.
+    pub dict_fields: Vec<usize>,
+    /// Evaluates the filter on a batch holding the filter columns, returning a keep mask.
+    pub eval_mask: MaskEval,
+}
+
 /// A read resolved to a version and the row slices it touches, before any data is fetched.
 pub(crate) struct ReadPlan {
     pub version: VersionRecord,
@@ -40,12 +54,17 @@ pub(crate) struct ReadPlan {
     stored: SchemaRef,
     /// Schema of the result: `fields` of `stored`, with its metadata.
     pub schema: SchemaRef,
-    fields: Vec<usize>,
+    pub fields: Vec<usize>,
     /// Selected row slices, as ranges of `index.segments`.
-    slices: Vec<std::ops::Range<usize>>,
+    pub slices: Vec<std::ops::Range<usize>>,
     /// Requested rows `[start, end)`.
     pub rows: (u64, u64),
     date_range: Option<(i64, i64)>,
+    /// Stored schema positions that may stay dictionary-encoded (`Dictionary(Int32, Utf8)`)
+    /// when decoded from Parquet (used by group-by queries).
+    pub dict_fields: Vec<usize>,
+    /// Optional leading filter pushed into segment decode.
+    pub slice_filter: Option<SliceFilter>,
 }
 
 impl ReadPlan {
@@ -57,6 +76,15 @@ impl ReadPlan {
     /// `schema`) and the absolute position of its first row.
     fn trim(&self, i: usize, batch: RecordBatch) -> Result<(RecordBatch, u64)> {
         let s = &self.slice(i)[0];
+        if self.slice_filter.is_some() {
+            let schema =
+                if self.dict_fields.is_empty() || batch.schema().fields() == self.schema.fields() {
+                    self.schema.clone()
+                } else {
+                    batch.schema()
+                };
+            return Ok((frame::with_schema(&batch, &schema)?, s.row_start));
+        }
         let (row_lo, row_hi) = self.rows;
         let lo = row_lo.max(s.row_start) - s.row_start;
         let hi = row_hi.min(s.row_end) - s.row_start;
@@ -65,13 +93,19 @@ impl ReadPlan {
         if let Some((date_lo, date_hi)) = self.date_range
             && batch.num_rows() > 0
         {
-            let ns = frame::index_ns(batch.column(0).as_ref())?;
+            let ns = frame::index_values(batch.column(0).as_ref())?;
             let a = ns.partition_point(|v| *v < date_lo);
             let b = ns.partition_point(|v| *v <= date_hi);
             batch = batch.slice(a, b.max(a) - a);
             first += a as u64;
         }
-        Ok((frame::with_schema(&batch, &self.schema)?, first))
+        let schema =
+            if self.dict_fields.is_empty() || batch.schema().fields() == self.schema.fields() {
+                self.schema.clone()
+            } else {
+                batch.schema()
+            };
+        Ok((frame::with_schema(&batch, &schema)?, first))
     }
 }
 
@@ -82,7 +116,7 @@ pub(crate) struct Fetched {
     /// Absolute position of the first returned row.
     pub first_row: Option<u64>,
     /// Storage ranges the batches view (only when fetched with views).
-    view_ranges: Vec<std::ops::Range<usize>>,
+    pub view_ranges: Vec<std::ops::Range<usize>>,
 }
 
 /// A streaming read from [`Library::scan`]: the selected row slices in order, fetched a
@@ -107,6 +141,9 @@ pub struct Scan {
     pending: Option<tokio::task::JoinHandle<Result<Fetched>>>,
     /// Batches of the current chunk not yet returned by [`Scan::next_batch`].
     ready: VecDeque<RecordBatch>,
+    /// Whether chunks may keep zero-copy views of pinned storage (internal query use only;
+    /// disables concurrent prefetch so at most one LMDB read transaction is open at a time).
+    views: bool,
 }
 
 /// Bytes of the rows `batches` hold (excluding unused parts of shared buffers).
@@ -120,6 +157,15 @@ fn decoded_bytes(batches: &[RecordBatch]) -> usize {
 
 impl Scan {
     pub(crate) fn new(library: Library, plan: ReadPlan, max_chunk: usize) -> Self {
+        Self::new_with_views(library, plan, max_chunk, false)
+    }
+
+    pub(crate) fn new_with_views(
+        library: Library,
+        plan: ReadPlan,
+        max_chunk: usize,
+        views: bool,
+    ) -> Self {
         let memory = library
             .storage
             .read_budget()
@@ -134,6 +180,7 @@ impl Scan {
             next: 0,
             pending: None,
             ready: VecDeque::new(),
+            views,
         }
     }
 
@@ -187,6 +234,17 @@ impl Scan {
     /// The next chunk of row slices (possibly with no batches if all were trimmed away), or
     /// `None` once the scan is exhausted. Must be called within a tokio runtime.
     pub(crate) async fn next_chunk(&mut self) -> Result<Option<Fetched>> {
+        if self.views {
+            let end = self.chunk_end();
+            if self.next == end {
+                return Ok(None);
+            }
+            let which = self.next..end;
+            self.next = end;
+            let fetched = self.library.fetch_planned(&self.plan, which, true).await?;
+            self.observe(&fetched.batches);
+            return Ok(Some(fetched));
+        }
         let Some(task) = self.pending.take().or_else(|| self.prefetch()) else {
             return Ok(None);
         };
@@ -219,11 +277,26 @@ impl Drop for Scan {
     }
 }
 
+/// Segment-local filter pushed into [`decode_file`].
+#[derive(Clone)]
+struct GroupFilter {
+    /// Segment column positions read by the filter, sorted.
+    filter_cols: Vec<usize>,
+    /// Target Arrow types for `filter_cols`.
+    filter_targets: Vec<DataType>,
+    /// Positions inside `filter_cols` that may stay dictionary-encoded during evaluation.
+    filter_dict_positions: Vec<usize>,
+    eval_mask: MaskEval,
+}
+
 /// One segment file to fetch and decode for [`Library::fetch_slices`], and the row slices
 /// (whole file or windows of it) that use it. Each file is decoded once per read.
 struct FileJob {
     key: String,
     cols: Vec<usize>,
+    target_types: Vec<DataType>,
+    dict_positions: Vec<usize>,
+    filter: Option<GroupFilter>,
     uses: Vec<FileUse>,
     /// Bytes the fetch will hold: the file's size (or, for range reads, the share of it the
     /// columns take), or an estimate for index objects written before sizes were recorded.
@@ -254,6 +327,9 @@ impl FileJob {
         Self {
             key: segment.key.clone(),
             cols: group.cols.clone(),
+            target_types: group.target_types.clone(),
+            dict_positions: group.dict_positions.clone(),
+            filter: group.filter.clone(),
             uses: Vec::new(),
             estimate,
             ranged,
@@ -265,6 +341,13 @@ impl FileJob {
 struct GroupRead {
     /// The segment columns read, sorted.
     cols: Vec<usize>,
+    /// Target Arrow type for each column in `cols`.
+    target_types: Vec<DataType>,
+    /// Positions in `cols` that may stay dictionary-encoded when decoded from Parquet.
+    dict_positions: Vec<usize>,
+    /// Optional leading filter pushed into per-segment decode (only when all columns live in
+    /// this single group).
+    filter: Option<GroupFilter>,
     /// Estimated bytes per row of a whole file, for index objects that do not record sizes.
     row_bytes: usize,
     /// When the columns can be read as byte ranges, the share of each file they take.
@@ -285,6 +368,8 @@ impl ColumnPlan {
         schema: &Schema,
         fields: &[usize],
         range_reads: bool,
+        dict_fields: &[usize],
+        slice_filter: Option<&SliceFilter>,
     ) -> Result<Self> {
         let has_index = index.index_column.is_some();
         let mut location: HashMap<usize, (usize, usize)> = HashMap::new();
@@ -306,12 +391,36 @@ impl ColumnPlan {
             located.push((g, col));
             read.entry(g).or_default().push(f);
         }
+        let single_group = read.len() == 1;
         let groups = read
             .into_iter()
             .map(|(g, read)| {
-                let mut cols: Vec<usize> = read.iter().map(|f| location[f].1).collect();
-                cols.sort_unstable();
-                cols.dedup();
+                let mut pairs: Vec<(usize, usize)> =
+                    read.iter().map(|&f| (location[&f].1, f)).collect();
+                pairs.sort_unstable_by_key(|&(col, _)| col);
+                pairs.dedup_by_key(|p| p.0);
+                let cols: Vec<usize> = pairs.iter().map(|&(col, _)| col).collect();
+                let target_types: Vec<DataType> = pairs
+                    .iter()
+                    .map(|&(_, f)| schema.fields()[f].data_type().clone())
+                    .collect();
+                let dict_positions: Vec<usize> = pairs
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(pos, &(_, f))| dict_fields.contains(&f).then_some(pos))
+                    .collect();
+                let filter = if let Some(sf) = slice_filter {
+                    if !single_group {
+                        return Err(QdbError::invalid(
+                            "pushed slice filter requires a single column group",
+                        ));
+                    }
+                    Some(build_group_filter(g, sf, &location, schema).ok_or_else(|| {
+                        QdbError::invalid("pushed slice filter columns missing from group")
+                    })?)
+                } else {
+                    None
+                };
                 let stored = index.column_groups.get(g).into_iter().flatten().copied();
                 let file_fields: Vec<usize> =
                     has_index.then_some(0).into_iter().chain(stored).collect();
@@ -326,14 +435,55 @@ impl ColumnPlan {
                     });
                 let group = GroupRead {
                     cols,
+                    target_types,
+                    dict_positions,
+                    filter,
                     row_bytes,
                     range_share,
                 };
-                (g, group)
+                Ok((g, group))
             })
-            .collect();
+            .collect::<Result<BTreeMap<_, _>>>()?;
         Ok(Self { located, groups })
     }
+}
+
+/// Map a [`SliceFilter`]'s schema positions into segment column positions for group `g`.
+fn build_group_filter(
+    g: usize,
+    sf: &SliceFilter,
+    location: &HashMap<usize, (usize, usize)>,
+    schema: &Schema,
+) -> Option<GroupFilter> {
+    let mut fpairs: Vec<(usize, usize)> = Vec::with_capacity(sf.filter_fields.len());
+    for &f in &sf.filter_fields {
+        let &(fg, fcol) = location.get(&f)?;
+        if fg != g {
+            return None;
+        }
+        fpairs.push((fcol, f));
+    }
+    fpairs.sort_unstable_by_key(|&(col, _)| col);
+    fpairs.dedup_by_key(|p| p.0);
+    if fpairs.is_empty() {
+        return None;
+    }
+    let filter_cols: Vec<usize> = fpairs.iter().map(|&(col, _)| col).collect();
+    let filter_targets: Vec<DataType> = fpairs
+        .iter()
+        .map(|&(_, f)| schema.fields()[f].data_type().clone())
+        .collect();
+    let filter_dict_positions: Vec<usize> = fpairs
+        .iter()
+        .enumerate()
+        .filter_map(|(pos, &(_, f))| sf.dict_fields.contains(&f).then_some(pos))
+        .collect();
+    Some(GroupFilter {
+        filter_cols,
+        filter_targets,
+        filter_dict_positions,
+        eval_mask: sf.eval_mask.clone(),
+    })
 }
 
 /// The files to fetch for `slices`, one job per file and set of columns, each listing the
@@ -446,6 +596,89 @@ enum Views {
     Trim,
 }
 
+/// Cast columns of `batch` to `target_types` in parallel on the worker thread, leaving
+/// requested dictionary columns intact.
+fn cast_decoded_batch(
+    batch: RecordBatch,
+    target_types: &[DataType],
+    dict_positions: &[usize],
+) -> Result<RecordBatch> {
+    let mut needs_cast = false;
+    for (k, (col, want)) in batch.columns().iter().zip(target_types).enumerate() {
+        let keep_dict =
+            dict_positions.contains(&k) && matches!(col.data_type(), DataType::Dictionary(..));
+        if !keep_dict && col.data_type() != want {
+            needs_cast = true;
+            break;
+        }
+    }
+    if !needs_cast {
+        return Ok(batch);
+    }
+    let schema = batch.schema();
+    let mut fields = Vec::with_capacity(batch.num_columns());
+    let mut columns = Vec::with_capacity(batch.num_columns());
+    for (k, (col, want)) in batch.columns().iter().zip(target_types).enumerate() {
+        let keep_dict =
+            dict_positions.contains(&k) && matches!(col.data_type(), DataType::Dictionary(..));
+        let arr: ArrayRef = if keep_dict || col.data_type() == want {
+            col.clone()
+        } else {
+            arrow_cast::cast(col, want)?
+        };
+        fields.push(Arc::new(Field::new(
+            schema.field(k).name(),
+            arr.data_type().clone(),
+            true,
+        )));
+        columns.push(arr);
+    }
+    Ok(RecordBatch::try_new_with_options(
+        Arc::new(Schema::new(fields)),
+        columns,
+        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )?)
+}
+
+/// Filter a decoded IPC batch on the worker thread, casting schema-evolved `Null` columns
+/// before evaluation and any narrowed `Utf8`/`Binary` columns only for surviving rows.
+fn filter_ipc_batch(
+    batch: RecordBatch,
+    target_types: &[DataType],
+    eval_mask: &(dyn Fn(&RecordBatch) -> Result<BooleanArray> + Sync),
+) -> Result<RecordBatch> {
+    // Cast only Null-typed (pre-evolution) columns before filter evaluation; `expr` handles
+    // narrowed Utf8/Binary directly so we only widen surviving rows.
+    let eval_batch = if batch
+        .columns()
+        .iter()
+        .zip(target_types)
+        .any(|(c, w)| c.data_type() == &DataType::Null && w != &DataType::Null)
+    {
+        cast_decoded_batch(batch, target_types, &[])?
+    } else {
+        batch
+    };
+    let mask = eval_mask(&eval_batch)?;
+    let kept = mask.true_count();
+    if kept == 0 {
+        let fields: Vec<FieldRef> = eval_batch
+            .schema()
+            .fields()
+            .iter()
+            .zip(target_types)
+            .map(|(f, dt)| Arc::new(Field::new(f.name(), dt.clone(), true)))
+            .collect();
+        return Ok(RecordBatch::new_empty(Arc::new(Schema::new(fields))));
+    }
+    let filtered = if kept == eval_batch.num_rows() {
+        eval_batch
+    } else {
+        arrow_select::filter::filter_record_batch(&eval_batch, &mask)?
+    };
+    cast_decoded_batch(filtered, target_types, &[])
+}
+
 /// Decode one file for all its uses, handling views of the fetched bytes as `views` says.
 async fn decode_file(
     item: Result<FetchedFile>,
@@ -453,23 +686,61 @@ async fn decode_file(
 ) -> Result<(Vec<Decoded>, Option<std::ops::Range<usize>>)> {
     let (job, payload, reservation) = item?;
     let FileJob {
-        key, cols, uses, ..
+        key,
+        cols,
+        target_types,
+        dict_positions,
+        filter,
+        uses,
+        ..
     } = job;
-    // A few bytes of Parquet can decode to megabytes, so Parquet never decodes inline.
-    let small = match &payload {
-        Payload::Whole(Some(bytes)) => {
-            !codec::is_parquet(bytes) && bytes.len() < INLINE_DECODE_BYTES
-        }
-        Payload::Whole(None) => true,
-        Payload::Ranges(_, pieces) => {
-            pieces.iter().map(bytes::Bytes::len).sum::<usize>() < INLINE_DECODE_BYTES
-        }
-    };
+    // A few bytes of Parquet can decode to megabytes, and pushed filters run CPU work, so
+    // neither decodes inline on the async worker.
+    let small = filter.is_none()
+        && match &payload {
+            Payload::Whole(Some(bytes)) => {
+                !codec::is_parquet(bytes) && bytes.len() < INLINE_DECODE_BYTES
+            }
+            Payload::Whole(None) => true,
+            Payload::Ranges(_, pieces) => {
+                pieces.iter().map(bytes::Bytes::len).sum::<usize>() < INLINE_DECODE_BYTES
+            }
+        };
     let decode = move || -> Result<(Vec<Decoded>, Option<std::ops::Range<usize>>)> {
+        // Two-phase Parquet late materialization when a leading filter is pushed down.
+        if let (Some(gf), Payload::Whole(Some(bytes))) = (&filter, &payload)
+            && codec::is_parquet(bytes)
+        {
+            let parts = uses
+                .into_iter()
+                .map(|(slice, group, window)| {
+                    let part = codec::decode_parquet_filtered(
+                        &key,
+                        bytes.clone(),
+                        &cols,
+                        &target_types,
+                        &dict_positions,
+                        window,
+                        &gf.filter_cols,
+                        &gf.filter_targets,
+                        &gf.filter_dict_positions,
+                        gf.eval_mask.as_ref(),
+                    )?;
+                    Ok((slice, group, cols.clone(), part))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            drop(reservation);
+            return Ok((parts, None));
+        }
+
+        let hints = codec::DecodeHints {
+            target_types: Some(&target_types),
+            dict_positions: &dict_positions,
+        };
         let (batch, input) = match payload {
             Payload::Whole(bytes) => {
                 let bytes = bytes.ok_or_else(|| QdbError::corrupt(&key, "segment is missing"))?;
-                codec::decode_view(&key, bytes, Some(cols.clone()))?
+                codec::decode_view_with(&key, bytes, Some(cols.clone()), &hints)?
             }
             Payload::Ranges(layout, pieces) => layout.decode(&key, &cols, pieces)?,
         };
@@ -477,6 +748,10 @@ async fn decode_file(
             .into_iter()
             .map(|(slice, group, window)| {
                 let part = codec::apply_window(&key, &batch, window)?;
+                let part = match &filter {
+                    Some(gf) => filter_ipc_batch(part, &target_types, gf.eval_mask.as_ref())?,
+                    None => cast_decoded_batch(part, &target_types, &dict_positions)?,
+                };
                 Ok((slice, group, cols.clone(), part))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -517,7 +792,7 @@ impl Library {
         fields: &[usize],
     ) -> Result<RecordBatch> {
         let (mut batches, _) = self
-            .fetch_slices(index, schema, &[slice], fields, false)
+            .fetch_slices(index, schema, &[slice], fields, false, &[], None)
             .await?;
         Ok(batches.pop().expect("one batch per slice"))
     }
@@ -526,6 +801,7 @@ impl Library {
     ///
     /// Segments are fetched in groups with one `get_many` each (one LMDB transaction) and
     /// decoded in parallel; small segments are decoded inline to avoid a thread hop.
+    #[allow(clippy::too_many_arguments)]
     async fn fetch_slices(
         &self,
         index: &IndexRecord,
@@ -533,9 +809,18 @@ impl Library {
         slices: &[&[SegmentEntry]],
         fields: &[usize],
         views: bool,
+        dict_fields: &[usize],
+        slice_filter: Option<&SliceFilter>,
     ) -> Result<(Vec<RecordBatch>, Vec<std::ops::Range<usize>>)> {
         let range_reads = !self.storage.values_pin_storage() && self.storage.prefers_range_reads();
-        let columns = ColumnPlan::new(index, schema, fields, range_reads)?;
+        let columns = ColumnPlan::new(
+            index,
+            schema,
+            fields,
+            range_reads,
+            dict_fields,
+            slice_filter,
+        )?;
         let files = file_jobs(slices, &columns)?;
         let decoded = self.fetch_files(files, views).await?;
         let mut ranges: Vec<std::ops::Range<usize>> =
@@ -551,12 +836,13 @@ impl Library {
 
         let out_fields: Vec<FieldRef> =
             fields.iter().map(|&f| schema.fields()[f].clone()).collect();
-        let out_schema = frame::bare_schema(out_fields.clone());
+        let base_schema = frame::bare_schema(out_fields.clone());
         let batches = slices
             .iter()
             .enumerate()
             .map(|(i, slice)| {
-                let rows = (slice[0].row_end - slice[0].row_start) as usize;
+                let default_rows = (slice[0].row_end - slice[0].row_start) as usize;
+                let mut schema_differs = false;
                 let slice_arrays = columns
                     .located
                     .iter()
@@ -565,16 +851,39 @@ impl Library {
                         let array = arrays.get(&(i, g, col)).cloned().ok_or_else(|| {
                             QdbError::corrupt(&slice[0].key, "decoded column missing")
                         })?;
-                        // Older segments may hold a column as Null before its type was known.
-                        if array.data_type() == field.data_type() {
-                            Ok(array)
+                        if array.data_type() != field.data_type() {
+                            if matches!(array.data_type(), DataType::Dictionary(..))
+                                && !dict_fields.is_empty()
+                            {
+                                schema_differs = true;
+                                Ok(array)
+                            } else {
+                                Ok(arrow_cast::cast(&array, field.data_type())?)
+                            }
                         } else {
-                            Ok(arrow_cast::cast(&array, field.data_type())?)
+                            Ok(array)
                         }
                     })
                     .collect::<Result<Vec<_>>>()?;
+                let rows = slice_arrays.first().map_or(default_rows, |a| a.len());
+                let batch_schema = if schema_differs {
+                    let fields: Vec<FieldRef> = out_fields
+                        .iter()
+                        .zip(&slice_arrays)
+                        .map(|(f, a)| {
+                            if a.data_type() == f.data_type() {
+                                f.clone()
+                            } else {
+                                Arc::new(f.as_ref().clone().with_data_type(a.data_type().clone()))
+                            }
+                        })
+                        .collect();
+                    frame::bare_schema(fields)
+                } else {
+                    base_schema.clone()
+                };
                 Ok(RecordBatch::try_new_with_options(
-                    out_schema.clone(),
+                    batch_schema,
                     slice_arrays,
                     &RecordBatchOptions::new().with_row_count(Some(rows)),
                 )?)
@@ -681,12 +990,30 @@ impl Library {
         schema: SchemaRef,
         options: &ReadOptions,
     ) -> Result<ReadPlan> {
+        self.make_plan_with(symbol, version, index, schema, options, true)
+    }
+
+    /// Like [`Self::make_plan`], optionally omitting the timeseries index column when a query
+    /// (such as a `groupby`) does not reference or trim by it.
+    pub(crate) fn make_plan_with(
+        &self,
+        symbol: &str,
+        version: VersionRecord,
+        index: IndexRecord,
+        schema: SchemaRef,
+        options: &ReadOptions,
+        include_index: bool,
+    ) -> Result<ReadPlan> {
         let has_index = index.index_column.is_some();
 
         let fields: Vec<usize> = match &options.columns {
             None => (0..schema.fields().len()).collect(),
             Some(columns) => {
-                let mut fields = if has_index { vec![0] } else { vec![] };
+                let mut fields = if has_index && (include_index || options.date_range.is_some()) {
+                    vec![0]
+                } else {
+                    vec![]
+                };
                 for name in columns {
                     let pos = schema.index_of(name).map_err(|_| {
                         QdbError::invalid(format!("column '{name}' does not exist in '{symbol}'"))
@@ -737,7 +1064,153 @@ impl Library {
             slices,
             rows,
             date_range: options.date_range,
+            dict_fields: Vec::new(),
+            slice_filter: None,
         })
+    }
+
+    /// Fused parallel decode + partial aggregation for single-group aggregations on pinned
+    /// stores (LMDB). Fetches all segment views in one transaction and fans out across warm Tokio
+    /// blocking tasks so each decoded segment folds directly into its local aggregator while hot
+    /// in L2 cache (no intermediate `Vec<RecordBatch>`, no `std::thread::scope` thread spawns).
+    /// Returns `Ok(false)` when the fast path does not apply.
+    pub(crate) async fn fuse_aggregate(
+        &self,
+        plan: &Arc<ReadPlan>,
+        agg: &mut crate::query::agg::Aggregator,
+    ) -> Result<bool> {
+        const MAX_FUSED_SLICES: usize = 64;
+        if !self.storage.values_pin_storage()
+            || plan.slices.is_empty()
+            || plan.slices.len() > MAX_FUSED_SLICES
+            || plan.slice_filter.is_some()
+        {
+            return Ok(false);
+        }
+        let columns = ColumnPlan::new(
+            &plan.index,
+            &plan.stored,
+            &plan.fields,
+            false,
+            &plan.dict_fields,
+            None,
+        )?;
+        if columns.groups.len() != 1 {
+            return Ok(false);
+        }
+        let (&g, group) = columns.groups.iter().next().expect("single group");
+        let order: Vec<usize> = columns
+            .located
+            .iter()
+            .map(|&(_, col)| {
+                group
+                    .cols
+                    .binary_search(&col)
+                    .expect("located column is in group.cols")
+            })
+            .collect();
+        let identity_order = order.iter().enumerate().all(|(i, &p)| i == p);
+
+        let n_slices = plan.slices.len();
+        let mut keys = Vec::with_capacity(n_slices);
+        let mut windows = Vec::with_capacity(n_slices);
+        for i in 0..n_slices {
+            let slice = plan.slice(i);
+            let rows = (slice[0].row_end - slice[0].row_start) as usize;
+            let seg = slice
+                .iter()
+                .find(|s| s.group == g)
+                .ok_or_else(|| QdbError::corrupt(&slice[0].key, format!("missing group {g}")))?;
+            keys.push(seg.key.clone());
+            windows.push(seg.offset.map(|o| (o as usize, rows)));
+        }
+        let values = self.storage.get_many(&keys).await?;
+        let mut items = Vec::with_capacity(n_slices);
+        for ((i, (key, val)), window) in keys.into_iter().zip(values).enumerate().zip(windows) {
+            let bytes = val.ok_or_else(|| QdbError::corrupt(&key, "segment is missing"))?;
+            items.push((i, key, bytes, window));
+        }
+
+        let cols = Arc::new(group.cols.clone());
+        let target_types = Arc::new(group.target_types.clone());
+        let dict_positions = Arc::new(group.dict_positions.clone());
+        let order = Arc::new(order);
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(n_slices);
+        let per = n_slices.div_ceil(workers);
+
+        let mut handles = Vec::with_capacity(workers);
+        let mut rest = items;
+        while !rest.is_empty() {
+            let tail = rest.split_off(per.min(rest.len()));
+            let chunk = std::mem::replace(&mut rest, tail);
+            let plan = plan.clone();
+            let cols = cols.clone();
+            let target_types = target_types.clone();
+            let dict_positions = dict_positions.clone();
+            let order = order.clone();
+            let mut partial = agg.fresh();
+            handles.push(tokio::task::spawn_blocking(move || -> Result<_> {
+                let hints = codec::DecodeHints {
+                    target_types: Some(&target_types),
+                    dict_positions: &dict_positions,
+                };
+                for (slice_idx, key, bytes, window) in chunk {
+                    let (decoded, _) =
+                        codec::decode_view_with(&key, bytes, Some((*cols).clone()), &hints)?;
+                    let windowed = codec::apply_window(&key, &decoded, window)?;
+                    drop(decoded);
+                    let casted = cast_decoded_batch(windowed, &target_types, &dict_positions)?;
+                    let ordered = if identity_order {
+                        casted
+                    } else {
+                        casted.project(&order)?
+                    };
+                    let (trimmed, _) = plan.trim(slice_idx, ordered)?;
+                    if trimmed.num_rows() > 0 {
+                        partial.update(&trimmed)?;
+                    }
+                }
+                Ok(partial)
+            }));
+        }
+        // Join every spawned task even if an earlier one fails so no detached blocking worker
+        // remains alive holding an LMDB read transaction.
+        let mut partials = Vec::with_capacity(handles.len());
+        let mut first_err: Option<QdbError> = None;
+        for handle in handles {
+            match handle.await.map_err(join_error) {
+                Ok(Ok(partial)) => {
+                    if first_err.is_none() {
+                        partials.push(partial);
+                    }
+                }
+                Ok(Err(e)) | Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        if !partials.is_empty() {
+            // Merge on the blocking pool so high-cardinality hash remaps never block async workers.
+            let mut dst = agg.fresh();
+            std::mem::swap(agg, &mut dst);
+            let merged = tokio::task::spawn_blocking(move || -> Result<_> {
+                for partial in partials {
+                    dst.merge(partial)?;
+                }
+                Ok(dst)
+            })
+            .await
+            .map_err(join_error)??;
+            *agg = merged;
+        }
+        Ok(true)
     }
 
     /// Fetch the planned row slices `which` (positions in the plan's selection), trimmed to
@@ -750,7 +1223,15 @@ impl Library {
     ) -> Result<Fetched> {
         let selected: Vec<&[SegmentEntry]> = which.clone().map(|i| plan.slice(i)).collect();
         let (batches, view_ranges) = self
-            .fetch_slices(&plan.index, &plan.stored, &selected, &plan.fields, views)
+            .fetch_slices(
+                &plan.index,
+                &plan.stored,
+                &selected,
+                &plan.fields,
+                views,
+                &plan.dict_fields,
+                plan.slice_filter.as_ref(),
+            )
             .await?;
         let mut out = Vec::with_capacity(batches.len());
         let mut first_row = None;
@@ -770,7 +1251,41 @@ impl Library {
 
     /// Read a symbol: the selected rows and columns of one version, fetched in parallel.
     pub async fn read(&self, symbol: &str, options: ReadOptions) -> Result<ReadResult> {
-        let plan = self.plan(symbol, &options).await?;
+        self.read_inner(symbol, options, false).await
+    }
+
+    /// Like [`Library::read`], keeping dictionary-encoded Parquet string columns as
+    /// `Dictionary(Int32, Utf8)` in the returned batches while `result.schema` still holds the
+    /// stored schema. Used by Python pandas < 3 reads to build shared Python strings without
+    /// expanding and re-hashing every row.
+    pub async fn read_preserving_string_dicts(
+        &self,
+        symbol: &str,
+        options: ReadOptions,
+    ) -> Result<ReadResult> {
+        self.read_inner(symbol, options, true).await
+    }
+
+    async fn read_inner(
+        &self,
+        symbol: &str,
+        options: ReadOptions,
+        preserve_string_dicts: bool,
+    ) -> Result<ReadResult> {
+        let mut plan = self.plan(symbol, &options).await?;
+        if preserve_string_dicts {
+            plan.dict_fields = plan
+                .fields
+                .iter()
+                .copied()
+                .filter(|&f| {
+                    matches!(
+                        plan.stored.field(f).data_type(),
+                        DataType::Utf8 | DataType::LargeUtf8
+                    )
+                })
+                .collect();
+        }
         let fetched = self
             .fetch_planned(&plan, 0..plan.slices.len(), options.allow_views)
             .await?;

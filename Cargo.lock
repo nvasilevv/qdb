@@ -1746,12 +1746,14 @@ version = "0.1.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
+ "arrow-cast",
  "arrow-data",
  "arrow-schema",
  "async-trait",
  "pyo3",
  "pyo3-arrow",
  "qdb-core",
+ "serde",
  "serde_json",
  "tokio",
 ]

@@ -1,9 +1,13 @@
 //! Normalization of incoming tables and Arrow helpers shared by read and write paths.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::Int64Type;
+use arrow_array::types::{
+    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+    TimestampSecondType,
+};
 use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions};
 use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef, TimeUnit};
 
@@ -132,7 +136,7 @@ pub(crate) fn normalize(input: InputTable, index_column: Option<&str>) -> Result
     let (schema, order, has_index) = normalized_schema(&input.schema, index_column)?;
     let mut batches = Vec::with_capacity(input.batches.len());
     let mut num_rows = 0;
-    let mut last_index: Option<i64> = None;
+    let mut last_raw: Option<i64> = None;
     for batch in input.batches {
         let batch = normalize_batch(batch, &order, &schema)?;
         if batch.num_rows() == 0 {
@@ -143,9 +147,11 @@ pub(crate) fn normalize(input: InputTable, index_column: Option<&str>) -> Result
             if idx.null_count() > 0 {
                 return Err(QdbError::invalid("index column must not contain nulls"));
             }
-            let values = index_ns(idx.as_ref())?;
-            check_sorted(&values, last_index)?;
-            last_index = values.last().copied();
+            let (raw, _) = raw_timestamps(idx.as_ref())?;
+            check_sorted_raw(raw, last_raw)?;
+            if let Some(&last) = raw.last() {
+                last_raw = Some(last);
+            }
         }
         num_rows += batch.num_rows();
         batches.push(batch);
@@ -159,9 +165,26 @@ pub(crate) fn normalize(input: InputTable, index_column: Option<&str>) -> Result
     })
 }
 
-fn check_sorted(values: &[i64], previous: Option<i64>) -> Result<()> {
-    if let (Some(prev), Some(first)) = (previous, values.first())
-        && *first < prev
+/// Raw integer ticks and nanosecond scale factor of a timestamp array (zero-copy).
+fn raw_timestamps(array: &dyn Array) -> Result<(&[i64], i64)> {
+    let DataType::Timestamp(unit, _) = array.data_type() else {
+        return Err(QdbError::invalid(format!(
+            "index column must be a timestamp, got {}",
+            array.data_type()
+        )));
+    };
+    let values: &[i64] = match unit {
+        TimeUnit::Second => array.as_primitive::<TimestampSecondType>().values(),
+        TimeUnit::Millisecond => array.as_primitive::<TimestampMillisecondType>().values(),
+        TimeUnit::Microsecond => array.as_primitive::<TimestampMicrosecondType>().values(),
+        TimeUnit::Nanosecond => array.as_primitive::<TimestampNanosecondType>().values(),
+    };
+    Ok((values, unit_factor(*unit)))
+}
+
+fn check_sorted_raw(values: &[i64], previous: Option<i64>) -> Result<()> {
+    if let (Some(prev), Some(&first)) = (previous, values.first())
+        && first < prev
     {
         return Err(QdbError::UnsortedIndex(
             "index values must be non-decreasing".into(),
@@ -185,22 +208,25 @@ pub(crate) fn unit_factor(unit: TimeUnit) -> i64 {
     }
 }
 
-/// Timestamp values converted to nanoseconds.
-pub(crate) fn index_ns(array: &dyn Array) -> Result<Vec<i64>> {
-    let DataType::Timestamp(unit, _) = array.data_type() else {
-        return Err(QdbError::invalid(format!(
-            "index column must be a timestamp, got {}",
-            array.data_type()
-        )));
-    };
-    let factor = unit_factor(*unit);
-    let ints = arrow_cast::cast(array, &DataType::Int64)?;
-    Ok(ints
-        .as_primitive::<Int64Type>()
-        .values()
-        .iter()
-        .map(|v| v.saturating_mul(factor))
-        .collect())
+/// Timestamp values in nanoseconds, borrowing directly without copying for nanosecond arrays.
+pub(crate) fn index_values(array: &dyn Array) -> Result<Cow<'_, [i64]>> {
+    let (raw, factor) = raw_timestamps(array)?;
+    if factor == 1 {
+        Ok(Cow::Borrowed(raw))
+    } else {
+        Ok(Cow::Owned(
+            raw.iter().map(|v| v.saturating_mul(factor)).collect(),
+        ))
+    }
+}
+
+/// First and last timestamp values in nanoseconds, in O(1) without copying.
+pub(crate) fn index_bounds_ns(array: &dyn Array) -> Result<Option<(i64, i64)>> {
+    let (raw, factor) = raw_timestamps(array)?;
+    Ok(raw
+        .first()
+        .zip(raw.last())
+        .map(|(&a, &b)| (a.saturating_mul(factor), b.saturating_mul(factor))))
 }
 
 /// The schema without schema-level metadata, as stored inside segments.
@@ -385,4 +411,43 @@ pub(crate) fn physical(field: &FieldRef, array: &ArrayRef) -> Result<(FieldRef, 
         Arc::new(field.as_ref().clone().with_data_type(narrow)),
         cast,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::TimestampSecondArray;
+
+    #[test]
+    fn normalize_checks_unsorted_seconds_timestamps_beyond_nanosecond_range() {
+        // Year ~3000 and year ~2500 in seconds both saturate to i64::MAX when scaled to ns;
+        // comparing raw ticks detects that the second batch is out of order.
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Second, None),
+            false,
+        )]));
+        let b1 = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(TimestampSecondArray::from(vec![
+                32_503_680_000i64,
+            ]))],
+        )
+        .unwrap();
+        let b2 = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(TimestampSecondArray::from(vec![
+                16_725_225_600i64,
+            ]))],
+        )
+        .unwrap();
+        let res = normalize(
+            InputTable {
+                schema,
+                batches: vec![b1, b2],
+            },
+            Some("ts"),
+        );
+        assert!(matches!(res, Err(QdbError::UnsortedIndex(_))));
+    }
 }

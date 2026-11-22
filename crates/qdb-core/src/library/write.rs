@@ -1,9 +1,12 @@
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use arrow_array::{RecordBatch, RecordBatchOptions};
 use arrow_schema::{FieldRef, Schema, SchemaRef};
-use futures::StreamExt;
-use qdb_storage::{PutMode, StorageError};
+use qdb_storage::{PutMode, StorageError, WriteValue};
 
-use crate::codec;
+use crate::codec::{self, EncodedSegment};
 use crate::error::{QdbError, Result};
 use crate::frame::{self, Frame, InputTable};
 use crate::keys;
@@ -16,22 +19,27 @@ use super::{Library, UpdateOptions, WriteOptions, now_ns, row_slices};
 
 const IO_CONCURRENCY: usize = 16;
 const MAX_COMMIT_ATTEMPTS: usize = 32;
-/// Bytes of segments per write transaction on stores with batched writes. Moderate batches
-/// keep the disk streaming while later segments encode; 8-64 MB measured within noise.
-const BATCH_WRITE_BYTES: usize = 32 << 20;
+/// Bytes of zero-copy streamed segments per write transaction on stores with batched writes.
+/// Large enough that typical uncompressed writes (up to 512 MiB) commit in one atomic
+/// transaction with one fsync, while bounding dirty-page memory for multi-gigabyte writes.
+const BATCH_WRITE_BYTES: usize = 512 << 20;
+/// Cap on freshly materialized (compressed) segment buffers held in RAM before flushing a
+/// batch transaction, bounding peak heap memory on large compressed writes.
+const BATCH_MATERIALIZED_BYTES: usize = 64 << 20;
 
 /// Objects to create atomically with a version record. On stores with batched writes this
-/// includes the last data segments, so a small write commits in a single transaction.
+/// includes the last data segments, so a write up to [`BATCH_WRITE_BYTES`] commits in a single
+/// transaction.
 struct PendingIndex {
     key: String,
     bytes: bytes::Bytes,
-    unflushed: Vec<(String, bytes::Bytes, PutMode)>,
+    unflushed: Vec<(String, WriteValue, PutMode)>,
 }
 
-/// Newly written segment keys and any encoded bytes waiting to go into the commit transaction.
+/// Newly written segment keys and any encoded payloads waiting to go into the commit transaction.
 struct NewObjects {
     keys: Vec<String>,
-    unflushed: Vec<(String, bytes::Bytes, PutMode)>,
+    unflushed: Vec<(String, WriteValue, PutMode)>,
 }
 
 /// What a new version written from segments records.
@@ -124,9 +132,10 @@ fn update_range(frame: &Frame, date_range: Option<(i64, i64)>) -> Result<(i64, i
     let mut data_min = None;
     let mut data_max = None;
     for batch in &frame.batches {
-        let ns = frame::index_ns(batch.column(0).as_ref())?;
-        data_min = data_min.or(ns.first().copied());
-        data_max = ns.last().copied().or(data_max);
+        if let Some((lo, hi)) = frame::index_bounds_ns(batch.column(0).as_ref())? {
+            data_min = data_min.or(Some(lo));
+            data_max = Some(hi);
+        }
     }
     match (date_range, data_min, data_max) {
         (Some((s, e)), _, _) if s > e => {
@@ -162,9 +171,9 @@ fn renumber(slices: impl Iterator<Item = Vec<SegmentEntry>>) -> Vec<SegmentEntry
     out
 }
 
-/// Build the per-group batch for one column group of `chunk`, narrowing wide variable-width
-/// offsets where they fit 32 bits.
-fn group_batch(
+/// Build the per-group batch for one column group of `chunk` without physical narrowing
+/// (cheap O(cols) pointer copy; `codec::encode_segment_for_write` narrows only for IPC).
+fn slice_group_batch(
     chunk: &RecordBatch,
     fields: &[FieldRef],
     positions: &[usize],
@@ -177,9 +186,8 @@ fn group_batch(
     let mut segment_fields = Vec::with_capacity(positions.len() + usize::from(has_index));
     let mut arrays = Vec::with_capacity(positions.len() + usize::from(has_index));
     for i in cols {
-        let (field, array) = frame::physical(&fields[i], chunk.column(i))?;
-        segment_fields.push(field);
-        arrays.push(array);
+        segment_fields.push(fields[i].clone());
+        arrays.push(chunk.column(i).clone());
     }
     Ok(RecordBatch::try_new_with_options(
         frame::bare_schema(segment_fields),
@@ -211,13 +219,15 @@ impl Library {
         for chunk in chunks {
             let rows = chunk.num_rows() as u64;
             let (index_start, index_end) = if frame.has_index {
-                let ns = frame::index_ns(chunk.column(0).as_ref())?;
-                (ns.first().copied(), ns.last().copied())
+                match frame::index_bounds_ns(chunk.column(0).as_ref())? {
+                    Some((lo, hi)) => (Some(lo), Some(hi)),
+                    None => (None, None),
+                }
             } else {
                 (None, None)
             };
             for (group, positions) in groups.iter().enumerate() {
-                let batch = group_batch(&chunk, &fields, positions, frame.has_index)?;
+                let batch = slice_group_batch(&chunk, &fields, positions, frame.has_index)?;
                 let entry = SegmentEntry {
                     key: self.keys.new_data(symbol),
                     row_start: row,
@@ -248,40 +258,136 @@ impl Library {
         let compression = self.options.compression;
         let storage = self.storage.clone();
         let batched = storage.prefers_batched_writes();
-        let mut encoded = futures::stream::iter(jobs)
-            .map(|(entry, batch)| {
-                let storage = storage.clone();
-                tokio::spawn(async move {
-                    let (bytes, encoding) = codec::encode_segment(&batch, compression)?;
-                    let entry = SegmentEntry {
-                        encoding,
-                        size: Some(bytes.len() as u64),
-                        ..entry
-                    };
-                    if batched {
-                        return Ok::<_, QdbError>((entry, Some(bytes)));
-                    }
-                    // A fresh random key: nothing to guard, and a plain write may be
-                    // retried freely.
-                    storage.put(&entry.key, bytes, PutMode::Overwrite).await?;
-                    Ok((entry, None))
+        let streaming = batched && storage.supports_streaming_writes();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let spawn_job = |(entry, batch): (SegmentEntry, RecordBatch)| {
+            let storage = storage.clone();
+            let cancelled = cancelled.clone();
+            tokio::spawn(async move {
+                if cancelled.load(Ordering::Acquire) {
+                    return Err(QdbError::Storage(StorageError::Backend(
+                        "upload cancelled after earlier segment failure".into(),
+                    )));
+                }
+                let seg = tokio::task::spawn_blocking(move || {
+                    codec::encode_segment_for_write(&batch, compression, streaming)
                 })
+                .await
+                .map_err(|e| QdbError::Storage(StorageError::Backend(e.to_string())))??;
+                let entry = SegmentEntry {
+                    encoding: seg.encoding(),
+                    size: Some(seg.len() as u64),
+                    ..entry
+                };
+                if batched {
+                    let value = match seg {
+                        EncodedSegment::Bytes(b, _) => WriteValue::Bytes(b),
+                        EncodedSegment::UncompressedIpc { batch, len } => WriteValue::Stream {
+                            len,
+                            write: Arc::new(move |w| codec::write_ipc_uncompressed(&batch, w)),
+                        },
+                    };
+                    return Ok::<_, QdbError>((entry, Some(value)));
+                }
+                if cancelled.load(Ordering::Acquire) {
+                    return Err(QdbError::Storage(StorageError::Backend(
+                        "upload cancelled after earlier segment failure".into(),
+                    )));
+                }
+                let bytes = match seg {
+                    EncodedSegment::Bytes(b, _) => b,
+                    EncodedSegment::UncompressedIpc { batch, .. } => {
+                        tokio::task::spawn_blocking(move || {
+                            codec::encode_batch(&batch, crate::Compression::None)
+                        })
+                        .await
+                        .map_err(|e| QdbError::Storage(StorageError::Backend(e.to_string())))??
+                    }
+                };
+                if cancelled.load(Ordering::Acquire) {
+                    return Err(QdbError::Storage(StorageError::Backend(
+                        "upload cancelled after earlier segment failure".into(),
+                    )));
+                }
+                // A fresh random key: nothing to guard, and a plain write may be
+                // retried freely.
+                storage.put(&entry.key, bytes, PutMode::Overwrite).await?;
+                Ok((entry, None))
             })
-            .buffered(IO_CONCURRENCY);
-        // Local transactional stores: segments are written in batches of ~32 MB.
+        };
+
+        // Keep at most `IO_CONCURRENCY` jobs spawned at once so on error we stop pulling new
+        // jobs immediately and await only the <= IO_CONCURRENCY - 1 tasks already in flight.
+        let mut job_iter = jobs.into_iter();
+        let mut in_flight = VecDeque::with_capacity(IO_CONCURRENCY);
+        let mut spawned_keys: Vec<String> = Vec::new();
+        while in_flight.len() < IO_CONCURRENCY
+            && let Some(job) = job_iter.next()
+        {
+            spawned_keys.push(job.0.key.clone());
+            in_flight.push_back(spawn_job(job));
+        }
+
+        // Local transactional stores: segments are written in batches of up to BATCH_WRITE_BYTES
+        // (or BATCH_MATERIALIZED_BYTES for freshly materialized compressed payloads).
         let mut segments = Vec::new();
         let mut keys = Vec::new();
-        let mut pending: Vec<(String, bytes::Bytes, PutMode)> = Vec::new();
-        let mut pending_bytes = 0;
-        while let Some(joined) = encoded.next().await {
-            let (entry, bytes) =
-                joined.map_err(|e| QdbError::Storage(StorageError::Backend(e.to_string())))??;
-            if let Some(bytes) = bytes {
-                pending_bytes += bytes.len();
-                pending.push((entry.key.clone(), bytes, PutMode::Overwrite));
-                if pending_bytes >= BATCH_WRITE_BYTES {
-                    self.storage.put_many(std::mem::take(&mut pending)).await?;
+        let mut flushed_keys: Vec<String> = Vec::new();
+        let mut pending: Vec<(String, WriteValue, PutMode)> = Vec::new();
+        let mut pending_bytes = 0usize;
+        let mut pending_materialized = 0usize;
+        while let Some(handle) = in_flight.pop_front() {
+            let (entry, value) = match handle
+                .await
+                .map_err(|e| QdbError::Storage(StorageError::Backend(e.to_string())))
+                .and_then(|r| r)
+            {
+                Ok(pair) => pair,
+                Err(e) => {
+                    cancelled.store(true, Ordering::Release);
+                    for h in in_flight {
+                        let _ = h.await;
+                    }
+                    let to_delete = if batched {
+                        &flushed_keys
+                    } else {
+                        &spawned_keys
+                    };
+                    if !to_delete.is_empty() {
+                        let _ = self.storage.delete_many(to_delete).await;
+                    }
+                    return Err(e);
+                }
+            };
+            if let Some(job) = job_iter.next() {
+                spawned_keys.push(job.0.key.clone());
+                in_flight.push_back(spawn_job(job));
+            }
+            if let Some(value) = value {
+                let len = value.len();
+                pending_bytes += len;
+                if matches!(value, WriteValue::Bytes(_)) {
+                    pending_materialized += len;
+                }
+                pending.push((entry.key.clone(), value, PutMode::Overwrite));
+                if pending_bytes >= BATCH_WRITE_BYTES
+                    || pending_materialized >= BATCH_MATERIALIZED_BYTES
+                {
+                    let batch_keys: Vec<String> =
+                        pending.iter().map(|(k, _, _)| k.clone()).collect();
+                    if let Err(e) = self.storage.put_values(std::mem::take(&mut pending)).await {
+                        cancelled.store(true, Ordering::Release);
+                        for h in in_flight {
+                            let _ = h.await;
+                        }
+                        if !flushed_keys.is_empty() {
+                            let _ = self.storage.delete_many(&flushed_keys).await;
+                        }
+                        return Err(e.into());
+                    }
+                    flushed_keys.extend(batch_keys);
                     pending_bytes = 0;
+                    pending_materialized = 0;
                 }
             }
             keys.push(entry.key.clone());
@@ -348,7 +454,7 @@ impl Library {
         &self,
         symbol: &str,
         record: IndexRecord,
-        unflushed: Vec<(String, bytes::Bytes, PutMode)>,
+        unflushed: Vec<(String, WriteValue, PutMode)>,
     ) -> Result<PendingIndex> {
         let pending = PendingIndex {
             key: self.keys.new_index(symbol),
@@ -398,13 +504,24 @@ impl Library {
             let key = self.keys.version(symbol, next);
             let attempt = if batched {
                 let mut items = Vec::new();
+                // Put the version record FIRST inside the atomic write transaction so a
+                // concurrent writer conflict fails immediately before serializing any segments.
+                items.push((
+                    key,
+                    WriteValue::Bytes(to_json(&record)),
+                    PutMode::CreateIdempotent,
+                ));
                 if let Some(index) = index {
                     items.extend(index.unflushed.iter().cloned());
-                    items.push((index.key.clone(), index.bytes.clone(), PutMode::Overwrite));
+                    items.push((
+                        index.key.clone(),
+                        WriteValue::Bytes(index.bytes.clone()),
+                        PutMode::Overwrite,
+                    ));
                 }
-                items.push((key, to_json(&record), PutMode::CreateIdempotent));
-                items.push(symbol_entry());
-                self.storage.put_many(items).await
+                let (sym_k, sym_v, sym_m) = symbol_entry();
+                items.push((sym_k, WriteValue::Bytes(sym_v), sym_m));
+                self.storage.put_values(items).await
             } else {
                 self.storage
                     .put(&key, to_json(&record), PutMode::CreateIdempotent)
@@ -518,7 +635,7 @@ impl Library {
         if frame.has_index {
             let stored_end = index.segments.last().and_then(|s| s.index_end);
             let new_start = match frame.batches.first() {
-                Some(b) => frame::index_ns(b.column(0).as_ref())?.first().copied(),
+                Some(b) => frame::index_bounds_ns(b.column(0).as_ref())?.map(|(lo, _)| lo),
                 None => None,
             };
             if let (Some(end), Some(start)) = (stored_end, new_start)
@@ -671,7 +788,7 @@ impl Library {
                 continue;
             }
             let idx = self.fetch_slice(index, schema, slice, &[0]).await?;
-            let ns = frame::index_ns(idx.column(0).as_ref())?;
+            let ns = frame::index_values(idx.column(0).as_ref())?;
             let small = |from: usize, to: usize| from < to && to - from < small_window;
             let parts = [
                 (0, ns.partition_point(|v| *v < start), &mut split.before),

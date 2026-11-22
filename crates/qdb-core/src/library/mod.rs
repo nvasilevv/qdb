@@ -17,8 +17,8 @@ use crate::model::{
     from_json,
 };
 
-pub(crate) use read::ReadPlan;
 pub use read::Scan;
+pub(crate) use read::{MaskEval, ReadPlan, SliceFilter};
 
 /// Which version of a symbol to read.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -227,6 +227,10 @@ impl Library {
 
     pub fn options(&self) -> &LibraryOptions {
         &self.options
+    }
+
+    pub(crate) fn values_pin_storage(&self) -> bool {
+        self.storage.values_pin_storage()
     }
 
     async fn get_json<T: for<'de> serde::Deserialize<'de>>(&self, key: &str) -> Result<Option<T>> {
