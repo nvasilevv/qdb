@@ -26,11 +26,38 @@ disk" table.
 DuckDB stores each symbol as a table with the index in a `ts` column. It has no versions or
 per-symbol metadata, so `read_metadata` and `list_versions` are not measured for it.
 
+## Local S3 / R2 testing (no AWS or Cloudflare accounts)
+
+`local_s3.py` starts an ephemeral local S3-compatible server on loopback (`versitygw` when
+installed, else the `moto` emulator in `ci/s3_emulator.py`, or an existing `--endpoint` such as
+MinIO or RustFS), using `--region auto` so both `s3://` and `r2://` work with no cloud accounts.
+
+```bash
+# Verify QDB's capabilities over both s3:// and r2:// (lifecycle, R2 env config, CRUD,
+# versioning/snapshots/GC, QueryBuilder, Polars scan, HTTP 206 byte-range reads, read_memory
+# budget, optimistic concurrency, S3 credentials callback, QDB4 compression):
+python benchmarks/s3_capabilities.py --schemes s3,r2 --out s3_capabilities.json
+
+# Benchmark QDB (s3:// and r2://) vs ArcticDB (s3://) on the same suite and datasets:
+python benchmarks/compare_arcticdb.py --verify --rounds 3 \
+  --engines qdb-s3,qdb-r2,arcticdb-s3 --out s3_results.json
+python benchmarks/render_comparison.py s3_results.json
+
+# Run QDB's Rust conformance or Python pytest S3/R2 suites without manual emulator setup:
+python benchmarks/local_s3.py -- pytest -k "s3 or r2"
+python benchmarks/local_s3.py -- cargo test -p qdb-storage --test conformance -- s3_backend r2_backend
+```
+
+For full-scale S3/R2 benchmarks, install [`versitygw`](https://github.com/versity/versitygw/releases)
+(Apache 2.0 single binary, POSIX backend); `moto` works for the capability suite and unit tests
+without external binaries.
+
 ## In CI
 
-`.github/workflows/perf-comparison.yml` runs the comparison against the latest ArcticDB and
-DuckDB releases when a PR is opened or reopened, and posts the table as a PR comment (updated
-in place on later runs; fork and Dependabot PRs only get the job summary). Run it on
-demand from the Actions tab ("Performance comparison" → "Run workflow"): pick the branch, and
-optionally a PR number, the number of rounds or an ArcticDB version. Results from shared
-runners are noisy; `RESULTS.md` holds the controlled measurements.
+`.github/workflows/perf-comparison.yml` runs both the local (LMDB / DuckDB) comparison and the
+local `versitygw` S3/R2 capability suite + `qdb-s3` / `qdb-r2` / `arcticdb-s3` benchmark when a
+PR is opened or reopened, and posts the combined report as a PR comment (updated in place on
+later runs; fork and Dependabot PRs only get the job summary). Run it on demand from the Actions
+tab ("Performance comparison" → "Run workflow"): pick the branch, and optionally a PR number, the
+number of rounds or an ArcticDB version. Results from shared runners are noisy; `RESULTS.md`
+holds the controlled measurements.

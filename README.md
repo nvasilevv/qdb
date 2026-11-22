@@ -159,8 +159,16 @@ cargo clippy --workspace --all-targets -- -D warnings && cargo fmt --all --check
 ruff check python tests && ruff format --check python tests
 ```
 
-Set `QDB_TEST_S3_URI` (e.g. against a local emulator, `python ci/s3_emulator.py`) to run the S3 tests too; see
-`.github/workflows/ci.yml`.
+To test S3 and R2 locally without AWS or Cloudflare accounts, run the capability suite or wrap
+`pytest` / `cargo test` with `benchmarks/local_s3.py` (uses `versitygw` if installed, else the
+`moto` emulator in `ci/s3_emulator.py`):
+
+```bash
+python benchmarks/s3_capabilities.py              # verify QDB capabilities on s3:// and r2://
+python benchmarks/local_s3.py -- pytest -k "s3 or r2"
+```
+
+See `benchmarks/README.md` and `.github/workflows/ci.yml` for details.
 
 Docs: [architecture](docs/ARCHITECTURE.md), [on-disk format](docs/FORMAT.md),
 [roadmap](docs/ROADMAP.md).

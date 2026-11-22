@@ -39,6 +39,8 @@ jobs:
       pull-requests: write # post the results comment
     env:
       ROUNDS: ${{ inputs.rounds || '3' }}
+      VERSITYGW_VERSION: "1.11.0"
+      VERSITYGW_SHA256: "1f075c9dc92fef232f5b3c7465711ddc5e1b062b2b6df4a3bd246a4be5b35b52"
     steps:
       - uses: actions/checkout@v5
         with:
@@ -89,6 +91,19 @@ jobs:
           python -m pip install . polars duckdb "arcticdb${ARCTICDB_VERSION:+==$ARCTICDB_VERSION}"
           python -m pip list
 
+      - name: Install local S3 server (versitygw)
+        shell: bash
+        run: |
+          archive="versitygw_v${VERSITYGW_VERSION}_Linux_x86_64.tar.gz"
+          dir="$RUNNER_TEMP/versitygw"
+          mkdir -p "$dir"
+          curl -fsSL "https://github.com/versity/versitygw/releases/download/v${VERSITYGW_VERSION}/${archive}" -o "$dir/$archive"
+          echo "${VERSITYGW_SHA256}  $dir/$archive" | sha256sum -c -
+          tar -xzf "$dir/$archive" -C "$dir"
+          install -m 0755 "$dir/versitygw_v${VERSITYGW_VERSION}_Linux_x86_64/versitygw" "$dir/versitygw"
+          echo "$dir" >> "$GITHUB_PATH"
+          "$dir/versitygw" --version
+
       - name: Run benchmarks
         run: >-
           python benchmarks/compare_arcticdb.py
@@ -98,11 +113,39 @@ jobs:
           --workdir "$RUNNER_TEMP"
           --out results.json
 
+      - name: Run S3 / R2 capability tests
+        id: s3_caps
+        continue-on-error: true
+        run: >-
+          python benchmarks/s3_capabilities.py
+          --server versitygw
+          --schemes s3,r2
+          --workdir "$RUNNER_TEMP"
+          --out s3_capabilities.json
+
+      - name: Run S3 / R2 benchmarks
+        id: s3_bench
+        continue-on-error: true
+        run: >-
+          python benchmarks/compare_arcticdb.py
+          --verify
+          --rounds "$ROUNDS"
+          --engines qdb-s3,qdb-r2,arcticdb-s3
+          --s3-server versitygw
+          --workdir "$RUNNER_TEMP"
+          --out s3_results.json
+
       - name: Render report
+        shell: bash
         env:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          python benchmarks/render_comparison.py results.json --run-url "$RUN_URL" > report.md
+          args=()
+          [ -s s3_capabilities.json ] && args+=(--s3-capabilities s3_capabilities.json)
+          [ -s s3_results.json ] && args+=(--s3-results s3_results.json)
+          python benchmarks/render_comparison.py results.json \
+            "${args[@]}" \
+            --run-url "$RUN_URL" > report.md
           cat report.md >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
@@ -111,6 +154,8 @@ jobs:
           name: perf-comparison
           path: |
             results.json
+            s3_capabilities.json
+            s3_results.json
             report.md
           if-no-files-found: ignore
 
@@ -130,6 +175,12 @@ jobs:
           else
             gh pr comment "$PR" -R "$GITHUB_REPOSITORY" --body-file report.md
           fi
+
+      - name: Check S3 / R2 steps
+        if: steps.s3_caps.outcome == 'failure' || steps.s3_bench.outcome == 'failure'
+        run: |
+          echo "::error::S3 / R2 capability tests or benchmarks failed (see report above)"
+          exit 1
 
       - name: Report failure on the PR
         if: failure() && steps.pr.outputs.number != ''

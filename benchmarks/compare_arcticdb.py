@@ -39,7 +39,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -48,6 +50,19 @@ import numpy as np
 import pandas as pd
 import polars as pl
 import pyarrow as pa
+
+_BENCH_DIR = str(Path(__file__).resolve().parent)
+if _BENCH_DIR not in sys.path:
+    sys.path.insert(0, _BENCH_DIR)
+
+from local_s3 import (  # noqa: E402
+    DEFAULT_ACCESS_KEY,
+    DEFAULT_BUCKET,
+    DEFAULT_REGION,
+    DEFAULT_SECRET_KEY,
+    LocalS3,
+    local_s3,
+)
 
 ROWS_PER_SEGMENT = 100_000
 COLUMNS_PER_SEGMENT = 127
@@ -266,14 +281,48 @@ class DuckDBLibrary:
 
 
 ENGINES = ("qdb", "arcticdb", "duckdb")
+S3_ENGINES = ("qdb-s3", "qdb-r2", "arcticdb-s3")
+ALL_ENGINES = (*ENGINES, *S3_ENGINES)
 # Operations an engine has no equivalent for; they are left out of its results.
 UNSUPPORTED = {"duckdb": {"read_metadata", "list_versions"}}
 
 
-def open_library(engine: str, path: Path):
-    """Open a fresh library of ``engine`` in ``path``."""
+def base_engine(engine: str) -> str:
+    """Underlying library name for an engine entry (e.g. ``qdb-r2`` -> ``qdb``)."""
+    return engine.split("-", 1)[0]
+
+
+def is_s3_engine(engine: str) -> bool:
+    return engine in S3_ENGINES
+
+
+def open_library(engine: str, path: Path, s3: LocalS3 | None = None, s3_prefix: str | None = None):
+    """Open a fresh library of ``engine`` in ``path`` (or under ``s3_prefix`` for S3/R2)."""
     if engine == "duckdb":
         return DuckDBLibrary(path)
+    if engine in ("qdb-s3", "qdb-r2"):
+        if s3 is None or s3_prefix is None:
+            raise ValueError(f"{engine} requires an S3 endpoint and prefix")
+        import qdb
+
+        scheme = "r2" if engine == "qdb-r2" else "s3"
+        ac = qdb.Arctic(s3.qdb_uri(scheme, s3_prefix))
+        opts = qdb.LibraryOptions(
+            rows_per_segment=ROWS_PER_SEGMENT,
+            columns_per_segment=COLUMNS_PER_SEGMENT,
+            compression="lz4",
+        )
+        return ac.create_library("bench", opts)
+    if engine == "arcticdb-s3":
+        if s3 is None or s3_prefix is None:
+            raise ValueError("arcticdb-s3 requires an S3 endpoint and prefix")
+        import arcticdb
+
+        ac = arcticdb.Arctic(s3.arcticdb_uri(s3_prefix))
+        opts = arcticdb.LibraryOptions(
+            rows_per_segment=ROWS_PER_SEGMENT, columns_per_segment=COLUMNS_PER_SEGMENT
+        )
+        return ac.create_library("bench", opts)
     uri = f"lmdb://{path}?map_size={MAP_SIZE}"
     if engine == "qdb":
         import qdb
@@ -298,7 +347,7 @@ def open_library(engine: str, path: Path):
 
 def write_polars(engine: str, lib, symbol: str, df: pl.DataFrame):
     """Write a Polars frame whose ``ts`` column is the index."""
-    if engine in ("qdb", "duckdb"):
+    if base_engine(engine) in ("qdb", "duckdb"):
         return lib.write(symbol, df, index_column="ts")
     # Arrow/Polars input is experimental in ArcticDB 6.x and off by default.
     lib._nvs._set_allow_arrow_input(True)
@@ -413,13 +462,14 @@ QUERIES = make_queries()
 
 def query_runner(engine: str) -> Callable[[Query, object, str], object]:
     """A function running a query on (library, symbol) and returning a pandas frame."""
-    if engine == "duckdb":
+    base = base_engine(engine)
+    if base == "duckdb":
 
         def run_sql(query: Query, lib: DuckDBLibrary, symbol: str):
             return lib.con.sql(query.sql.format(t=_ident(symbol))).df().set_index(query.index)
 
         return run_sql
-    if engine == "qdb":
+    if base == "qdb":
         from qdb import QueryBuilder, where
     else:
         from arcticdb import QueryBuilder, where
@@ -445,9 +495,23 @@ def timeit(fn: Callable[[], object], reps: int, warmup: int = 1) -> dict:
     return {"median": statistics.median(times), "min": min(times), "reps": reps, "samples": times}
 
 
-def run_suite(engine: str, workdir: Path) -> dict:
+def run_suite(
+    engine: str,
+    workdir: Path,
+    s3: LocalS3 | None = None,
+    s3_prefix: str | None = None,
+) -> dict:
     """Run every benchmark for one engine and return the timings by operation."""
     results: dict[str, dict] = {}
+    unsupported = UNSUPPORTED.get(base_engine(engine), ())
+
+    def open_section(section: str):
+        prefix = f"{s3_prefix}/{section}" if s3_prefix else None
+        return open_library(engine, workdir / section, s3=s3, s3_prefix=prefix), prefix
+
+    def cleanup_section(prefix: str | None) -> None:
+        if s3 is not None and prefix is not None:
+            s3.delete_prefix(prefix)
 
     def record(name: str, stats: dict, **extra):
         stats.update(extra)
@@ -456,7 +520,7 @@ def run_suite(engine: str, workdir: Path) -> dict:
 
     # ---- long numeric timeseries ------------------------------------------------
     df = long_frame()
-    lib = open_library(engine, workdir / "long")
+    lib, pfx = open_section("long")
     counter = iter(range(1000))
     record(
         "write numeric 5Mx10",
@@ -502,7 +566,7 @@ def run_suite(engine: str, workdir: Path) -> dict:
     )
     record("head(100)", timeit(lambda: lib.head("long", 100).data, reps=50))
     record("tail(100)", timeit(lambda: lib.tail("long", 100).data, reps=50))
-    if "read_metadata" not in UNSUPPORTED.get(engine, ()):
+    if "read_metadata" not in unsupported:
         record("read_metadata", timeit(lambda: lib.read_metadata("long"), reps=100))
     run_query = query_runner(engine)
     for query in QUERIES:
@@ -518,18 +582,19 @@ def run_suite(engine: str, workdir: Path) -> dict:
 
     patch = tail_frame(update_start, 10_000, cols, 99)
     record("update 10k rows (middle)", timeit(lambda: lib.update("long", patch), reps=5))
-    if "list_versions" not in UNSUPPORTED.get(engine, ()):
+    if "list_versions" not in unsupported:
         record("list_versions (~40 versions)", timeit(lambda: lib.list_versions("long"), reps=20))
     record(
         "read after 30 appends",
         timeit(lambda: lib.read("long", date_range=(next_start, None)).data, reps=20),
     )
-    appends = patch = None
+    appends = patch = lib = None
     gc.collect()
+    cleanup_section(pfx)
 
     # ---- polars input ---------------------------------------------------------------
     pdf = pl.from_pandas(long_frame().reset_index())
-    lib_pl = open_library(engine, workdir / "polars")
+    lib_pl, pfx = open_section("polars")
     counter_pl = iter(range(1000))
     record(
         "write polars 5Mx10",
@@ -544,12 +609,13 @@ def run_suite(engine: str, workdir: Path) -> dict:
         "read polars-written -> polars",
         timeit(lambda: lib_pl.read("p", output_format="polars").data, reps=5),
     )
-    pdf = None
+    pdf = lib_pl = None
     gc.collect()
+    cleanup_section(pfx)
 
     # ---- strings ----------------------------------------------------------------------
     sdf = string_frame()
-    lib_s = open_library(engine, workdir / "strings")
+    lib_s, pfx = open_section("strings")
     counter_s = iter(range(1000))
     record("write strings 1Mx3", timeit(lambda: lib_s.write(f"s{next(counter_s)}", sdf), reps=3))
     for i in range(4):
@@ -565,12 +631,13 @@ def run_suite(engine: str, workdir: Path) -> dict:
     for query in QUERIES:
         if query.dataset == "strings":
             record(query.name, timeit(lambda q=query: run_query(q, lib_s, "s"), reps=10))
-    sdf = None
+    sdf = lib_s = None
     gc.collect()
+    cleanup_section(pfx)
 
     # ---- wide -------------------------------------------------------------------------
     wdf = wide_frame()
-    lib_w = open_library(engine, workdir / "wide")
+    lib_w, pfx = open_section("wide")
     counter_w = iter(range(1000))
     record("write wide 10kx2000", timeit(lambda: lib_w.write(f"x{next(counter_w)}", wdf), reps=3))
     for i in range(4):
@@ -583,11 +650,12 @@ def run_suite(engine: str, workdir: Path) -> dict:
     record(
         "read 10 of 2000 columns", timeit(lambda: lib_w.read("wide", columns=some).data, reps=10)
     )
-    wdf = None
+    wdf = lib_w = None
     gc.collect()
+    cleanup_section(pfx)
 
     # ---- many small symbols -----------------------------------------------------------
-    lib_m = open_library(engine, workdir / "small")
+    lib_m, pfx = open_section("small")
     smalls = [small_frame(i) for i in range(SMALL_SYMBOLS + 1)]
     it_w = iter(range(SMALL_SYMBOLS + 1))
     record(
@@ -602,22 +670,53 @@ def run_suite(engine: str, workdir: Path) -> dict:
         timeit(lambda: lib_m.read(f"sym{next(it_r) % SMALL_SYMBOLS}").data, reps=SMALL_SYMBOLS),
     )
     record(f"list_symbols ({SMALL_SYMBOLS} symbols)", timeit(lambda: lib_m.list_symbols(), reps=20))
+    lib_m = None
+    gc.collect()
+    cleanup_section(pfx)
     return results
 
 
 # --------------------------------------------------------------------------- storage
 
 
-def storage(workdir: Path, engines: list[str]) -> dict[str, dict[str, float]]:
-    """On-disk MB of each dataset per engine, plus ``parquet`` (pandas ``to_parquet``)."""
+def storage(
+    workdir: Path,
+    engines: list[str],
+    s3: LocalS3 | None = None,
+    s3_prefix: str | None = None,
+) -> dict[str, dict[str, float]]:
+    """Stored MB of each dataset per engine, plus ``parquet`` (pandas ``to_parquet``)."""
+    all_s3 = all(is_s3_engine(e) for e in engines)
     sizes: dict[str, dict[str, float]] = {e: {} for e in [*engines, "parquet"]}
-    for name, make in STORAGE_DATASETS.items():
+    for idx, (name, make) in enumerate(STORAGE_DATASETS.items()):
         df = make()
         for engine in sizes:
             path = workdir / engine
             if engine == "parquet":
                 path.mkdir()
-                df.to_parquet(path / "data.parquet")
+                parquet_file = path / "data.parquet"
+                df.to_parquet(parquet_file)
+                nbytes = parquet_file.stat().st_size if all_s3 else disk_bytes(path)
+                sizes[engine][name] = nbytes / 1e6
+                print(f"storage {name}: {engine} {sizes[engine][name]:.1f} MB", file=sys.stderr)
+                shutil.rmtree(path)
+            elif is_s3_engine(engine):
+                assert s3 is not None and s3_prefix is not None
+                prefix = f"{s3_prefix}/{idx}-{engine}"
+                try:
+                    lib = open_library(engine, path, s3=s3, s3_prefix=prefix)
+                    lib.write("data", df)
+                    del lib
+                    gc.collect()
+                    _, nbytes = s3.prefix_stats(prefix)
+                    if nbytes == 0:
+                        raise RuntimeError(
+                            f"no objects under {prefix!r} after writing {name!r} with {engine}"
+                        )
+                    sizes[engine][name] = nbytes / 1e6
+                    print(f"storage {name}: {engine} {sizes[engine][name]:.1f} MB", file=sys.stderr)
+                finally:
+                    s3.delete_prefix(prefix)
             else:
                 lib = open_library(engine, path)
                 lib.write("data", df)
@@ -625,9 +724,9 @@ def storage(workdir: Path, engines: list[str]) -> dict[str, dict[str, float]]:
                     lib.checkpoint()  # move the data out of the write-ahead log into the file
                 del lib
                 gc.collect()
-            sizes[engine][name] = disk_bytes(path) / 1e6
-            print(f"storage {name}: {engine} {sizes[engine][name]:.1f} MB", file=sys.stderr)
-            shutil.rmtree(path)
+                sizes[engine][name] = disk_bytes(path) / 1e6
+                print(f"storage {name}: {engine} {sizes[engine][name]:.1f} MB", file=sys.stderr)
+                shutil.rmtree(path)
         del df
         gc.collect()
     return sizes
@@ -636,13 +735,39 @@ def storage(workdir: Path, engines: list[str]) -> dict[str, dict[str, float]]:
 # --------------------------------------------------------------------------- verify
 
 
-def verify(workdir: Path, engines: list[str]) -> None:
+def _verify_baseline(engines: list[str]) -> str:
+    """QDB engine to compare every other selected engine against during ``--verify``."""
+    if not any(is_s3_engine(e) for e in engines):
+        return "qdb"
+    if "qdb-s3" in engines:
+        return "qdb-s3"
+    if "qdb-r2" in engines:
+        return "qdb-r2"
+    return "qdb-s3"
+
+
+def verify(
+    workdir: Path,
+    engines: list[str],
+    s3: LocalS3 | None = None,
+    s3_prefix: str | None = None,
+) -> None:
     """Every engine must return the same data as QDB for the benchmarked reads and queries.
 
     Datasets are checked one at a time and compared natively (no object conversion) to keep
     peak memory low.
     """
-    libs = {e: open_library(e, workdir / e) for e in dict.fromkeys(["qdb", *engines])}
+    baseline = _verify_baseline(engines)
+
+    libs = {
+        e: open_library(
+            e,
+            workdir / e,
+            s3=s3,
+            s3_prefix=f"{s3_prefix}/{e}" if s3_prefix else None,
+        )
+        for e in dict.fromkeys([baseline, *engines])
+    }
     runners = {e: query_runner(e) for e in libs}
     for name, make in (("long", long_frame), ("strings", string_frame), ("wide", wide_frame)):
         df = make()
@@ -657,15 +782,18 @@ def verify(workdir: Path, engines: list[str]) -> None:
         df = None
         gc.collect()
         for label, kwargs in reads.items():
-            q = libs["qdb"].read(name, **kwargs).data
+            q = libs[baseline].read(name, **kwargs).data
             for engine, lib in libs.items():
-                if engine == "qdb":
+                if engine == baseline:
                     continue
                 other = lib.read(name, **kwargs).data
                 pd.testing.assert_frame_equal(
                     q, other, check_freq=False, check_dtype=False, check_index_type=False
                 )
-                print(f"verified {name}/{label}: {engine} == qdb, {len(q)} rows", file=sys.stderr)
+                print(
+                    f"verified {name}/{label}: {engine} == {baseline}, {len(q)} rows",
+                    file=sys.stderr,
+                )
                 del other
                 gc.collect()
             del q
@@ -673,9 +801,9 @@ def verify(workdir: Path, engines: list[str]) -> None:
         for query in QUERIES:
             if query.dataset != name:
                 continue
-            q = runners["qdb"](query, libs["qdb"], name)
+            q = runners[baseline](query, libs[baseline], name)
             for engine, lib in libs.items():
-                if engine == "qdb":
+                if engine == baseline:
                     continue
                 other = runners[engine](query, lib, name)
                 if query.unordered:
@@ -683,7 +811,10 @@ def verify(workdir: Path, engines: list[str]) -> None:
                 pd.testing.assert_frame_equal(
                     q, other, check_freq=False, check_dtype=False, check_index_type=False
                 )
-                print(f"verified {query.name}: {engine} == qdb, {len(q)} rows", file=sys.stderr)
+                print(
+                    f"verified {query.name}: {engine} == {baseline}, {len(q)} rows",
+                    file=sys.stderr,
+                )
                 del other
                 gc.collect()
             del q
@@ -698,24 +829,28 @@ EXTENSION_MODULES = {"qdb": "qdb._qdb", "arcticdb": "arcticdb_ext", "duckdb": "_
 
 def extension_identity(engine: str) -> dict:
     """Path and SHA-256 of the engine's native extension, which the child has already loaded."""
-    module = sys.modules.get(EXTENSION_MODULES[engine]) or sys.modules[engine]
+    base = base_engine(engine)
+    module = sys.modules.get(EXTENSION_MODULES[base]) or sys.modules[base]
     path = Path(module.__file__)
     return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
 
 
-def child(engine: str, out: Path, engines: list[str]) -> None:
+def child(engine: str, out: Path, engines: list[str], s3: LocalS3 | None = None) -> None:
     """Run the suite (or the equality check) in this process and write the results."""
     workdir = Path(tempfile.mkdtemp(prefix=f"bench-{engine}-", dir=out.parent))
+    s3_prefix = f"bench-{engine}-{uuid.uuid4().hex[:10]}" if s3 is not None else None
     try:
         if engine == "verify":
-            verify(workdir, engines)
+            verify(workdir, engines, s3=s3, s3_prefix=s3_prefix)
             return
         if engine == "storage":
-            out.write_text(json.dumps(storage(workdir, engines)))
+            out.write_text(json.dumps(storage(workdir, engines, s3=s3, s3_prefix=s3_prefix)))
             return
-        results = run_suite(engine, workdir)
+        results = run_suite(engine, workdir, s3=s3, s3_prefix=s3_prefix)
         out.write_text(json.dumps({"build": extension_identity(engine), "results": results}))
     finally:
+        if s3 is not None and s3_prefix is not None:
+            s3.delete_prefix(s3_prefix)
         shutil.rmtree(workdir, ignore_errors=True)
 
 
@@ -753,12 +888,13 @@ def installed_version(package: str) -> str | None:
 
 def environment(engines: list[str]) -> dict:
     """Machine and library versions recorded with the results."""
+    packages = dict.fromkeys(base_engine(e) for e in engines)
     return {
         "python": platform.python_version(),
         "platform": platform.platform(),
         "cpu": cpu_model(),
         "cpus": os.cpu_count(),
-        **{engine: installed_version(engine) for engine in engines},
+        **{pkg: installed_version(pkg) for pkg in packages},
         "pandas": pd.__version__,
         "pyarrow": pa.__version__,
         "polars": pl.__version__,
@@ -766,14 +902,34 @@ def environment(engines: list[str]) -> dict:
     }
 
 
+def _s3_child_args(s3: LocalS3 | None) -> list[str]:
+    if s3 is None:
+        return []
+    args = [
+        "--s3-endpoint",
+        s3.endpoint,
+        "--s3-bucket",
+        s3.bucket,
+        "--s3-region",
+        s3.region,
+        "--s3-access-key",
+        s3.access_key,
+        "--s3-secret-key",
+        s3.secret_key,
+    ]
+    if s3.data_dir is not None:
+        args += ["--s3-data-dir", str(s3.data_dir)]
+    return args
+
+
 def main() -> None:
     """Parse arguments and run the rounds (or, with ``--child``, one engine)."""
     parser = argparse.ArgumentParser()
-    parser.add_argument("--child", choices=[*ENGINES, "verify", "storage"])
+    parser.add_argument("--child", choices=[*ALL_ENGINES, "verify", "storage"])
     parser.add_argument(
         "--engines",
         default="qdb,arcticdb",
-        help=f"comma-separated engines to benchmark, from {', '.join(ENGINES)}",
+        help=f"comma-separated engines to benchmark, from {', '.join(ALL_ENGINES)}",
     )
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--out", type=Path, default=Path("results.json"))
@@ -785,90 +941,139 @@ def main() -> None:
         help="comma-separated engine order used in every round, e.g. 'arcticdb,qdb' "
         "(default: rotate the order between rounds)",
     )
+    parser.add_argument("--s3-server", choices=["auto", "versitygw", "moto"], default="auto")
+    parser.add_argument("--s3-endpoint", default=None)
+    parser.add_argument("--s3-bucket", default=DEFAULT_BUCKET)
+    parser.add_argument("--s3-region", default=DEFAULT_REGION)
+    parser.add_argument("--s3-access-key", default=DEFAULT_ACCESS_KEY)
+    parser.add_argument("--s3-secret-key", default=DEFAULT_SECRET_KEY)
+    parser.add_argument("--s3-data-dir", type=Path, default=None, help=argparse.SUPPRESS)
     args = parser.parse_args()
-    engines = [e.strip() for e in (args.engine_order or args.engines).split(",")]
-    unknown = set(engines) - set(ENGINES)
+    engines = [e.strip() for e in (args.engine_order or args.engines).split(",") if e.strip()]
+    unknown = set(engines) - set(ALL_ENGINES)
     if unknown:
         parser.error(f"unknown engines: {', '.join(sorted(unknown))}")
+    has_s3 = any(is_s3_engine(e) for e in engines)
+    has_local = any(not is_s3_engine(e) for e in engines)
+    if has_s3 and has_local:
+        parser.error("cannot mix local engines (qdb/arcticdb/duckdb) with S3/R2 engines in one run")
 
     if args.child:
-        child(args.child, args.out, engines)
+        s3 = (
+            LocalS3(
+                endpoint=args.s3_endpoint,
+                bucket=args.s3_bucket,
+                region=args.s3_region,
+                access_key=args.s3_access_key,
+                secret_key=args.s3_secret_key,
+                server_kind="versitygw" if args.s3_data_dir else "external",
+                data_dir=args.s3_data_dir,
+            )
+            if args.s3_endpoint
+            else None
+        )
+        child(args.child, args.out, engines, s3=s3)
         return
 
     base = Path(tempfile.mkdtemp(prefix="qdb-bench-", dir=args.workdir))
-    try:
-        # Each in its own process, so the timed runs share the memory cap with nothing else.
-        def run_child(kind: str) -> Path:
-            out = base / kind
-            subprocess.run(
-                [
-                    sys.executable,
-                    __file__,
-                    "--child",
-                    kind,
-                    "--engines",
-                    ",".join(engines),
-                    "--out",
-                    str(out),
-                ],
-                check=True,
-            )
-            return out
-
-        if args.verify:
-            run_child("verify")
-        if args.rounds == 0:
-            return
-        sizes = json.loads(run_child("storage").read_text())
-        rounds: dict[str, list[dict]] = {e: [] for e in engines}
-        builds: dict[str, list[dict]] = {e: [] for e in engines}
-        orders: list[list[str]] = []
-        os.sync()  # every engine, including the first, starts on a settled disk
-        time.sleep(SETTLE_SECONDS)
-        for r in range(args.rounds):
-            shift = 0 if args.engine_order else r % len(engines)
-            order = engines[shift:] + engines[:shift]
-            orders.append(order)
-            for engine in order:
-                print(f"round {r + 1}/{args.rounds}: {engine}", file=sys.stderr, flush=True)
-                out = base / f"{engine}-{r}.json"
-                subprocess.run(
-                    [sys.executable, __file__, "--child", engine, "--out", str(out)], check=True
-                )
-                data = json.loads(out.read_text())
-                rounds[engine].append(data["results"])
-                builds[engine].append(data["build"])
-                # Let the previous engine's file deletions and writeback finish so they do not
-                # slow down whichever engine runs next.
-                os.sync()
-                time.sleep(SETTLE_SECONDS)
-        summary = {}
-        for engine, runs in rounds.items():
-            summary[engine] = {}
-            for op in runs[0]:
-                key = "value" if "value" in runs[0][op] else "median"
-                summary[engine][op] = statistics.median(run[op][key] for run in runs)
-        args.out.write_text(
-            json.dumps(
-                {
-                    "environment": environment(engines),
-                    "engines": engines,
-                    "command": [Path(sys.executable).name, *sys.argv],
-                    "source": git_revision(),
-                    "builds": builds,
-                    "verified": args.verify,
-                    # Engine order of each round; rounds[engine][i] ran in round i.
-                    "orders": orders,
-                    "rounds": rounds,
-                    "summary": summary,
-                    # On-disk MB by engine (and "parquet") and dataset.
-                    "storage": sizes,
-                },
-                indent=1,
-            )
+    s3_cm = (
+        local_s3(
+            server=args.s3_server,
+            endpoint=args.s3_endpoint,
+            bucket=args.s3_bucket,
+            region=args.s3_region,
+            access_key=args.s3_access_key,
+            secret_key=args.s3_secret_key,
+            workdir=base,
         )
-        print_table(summary)
-        print_storage(sizes)
+        if has_s3
+        else nullcontext(None)
+    )
+    try:
+        with s3_cm as s3:
+            s3_args = _s3_child_args(s3)
+
+            # Each in its own process, so the timed runs share the memory cap with nothing else.
+            def run_child(kind: str) -> Path:
+                out = base / kind
+                subprocess.run(
+                    [
+                        sys.executable,
+                        __file__,
+                        "--child",
+                        kind,
+                        "--engines",
+                        ",".join(engines),
+                        "--out",
+                        str(out),
+                        *s3_args,
+                    ],
+                    check=True,
+                )
+                return out
+
+            if args.verify:
+                run_child("verify")
+            if args.rounds == 0:
+                return
+            sizes = json.loads(run_child("storage").read_text())
+            rounds: dict[str, list[dict]] = {e: [] for e in engines}
+            builds: dict[str, list[dict]] = {e: [] for e in engines}
+            orders: list[list[str]] = []
+            os.sync()  # every engine, including the first, starts on a settled disk
+            time.sleep(SETTLE_SECONDS)
+            for r in range(args.rounds):
+                shift = 0 if args.engine_order else r % len(engines)
+                order = engines[shift:] + engines[:shift]
+                orders.append(order)
+                for engine in order:
+                    print(f"round {r + 1}/{args.rounds}: {engine}", file=sys.stderr, flush=True)
+                    out = base / f"{engine}-{r}.json"
+                    subprocess.run(
+                        [
+                            sys.executable,
+                            __file__,
+                            "--child",
+                            engine,
+                            "--out",
+                            str(out),
+                            *s3_args,
+                        ],
+                        check=True,
+                    )
+                    data = json.loads(out.read_text())
+                    rounds[engine].append(data["results"])
+                    builds[engine].append(data["build"])
+                    # Let the previous engine's file deletions and writeback finish so they do not
+                    # slow down whichever engine runs next.
+                    os.sync()
+                    time.sleep(SETTLE_SECONDS)
+            summary = {}
+            for engine, runs in rounds.items():
+                summary[engine] = {}
+                for op in runs[0]:
+                    key = "value" if "value" in runs[0][op] else "median"
+                    summary[engine][op] = statistics.median(run[op][key] for run in runs)
+            payload = {
+                "environment": environment(engines),
+                "engines": engines,
+                "command": [Path(sys.executable).name, *sys.argv],
+                "source": git_revision(),
+                "builds": builds,
+                "verified": args.verify,
+                # Engine order of each round; rounds[engine][i] ran in round i.
+                "orders": orders,
+                "rounds": rounds,
+                "summary": summary,
+                # Stored MB by engine (and "parquet") and dataset.
+                "storage": sizes,
+            }
+            if s3 is not None:
+                payload["storage_backend"] = "s3"
+                payload["s3_server"] = s3.server_kind
+            args.out.write_text(json.dumps(payload, indent=1))
+            print_table(summary)
+            print_storage(sizes)
     finally:
         shutil.rmtree(base, ignore_errors=True)
 
