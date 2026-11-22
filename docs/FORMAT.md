@@ -1,4 +1,4 @@
-# On-disk format (format versions 1–4)
+# On-disk format (format versions 1–5)
 
 All objects live in one flat key space. Metadata objects are JSON; data segments are native
 `QDB4` columnar files, Arrow IPC files, or (legacy v3) Parquet files. Any change older readers
@@ -17,8 +17,13 @@ be 1–255 bytes with no control characters. `_qdb` is reserved as a library nam
 | Key | Content | Mutability |
 |---|---|---|
 | `_qdb/libraries/{lib}` | `LibraryConfig` | created once |
-| `{lib}/symbols/{sym}` | symbol name (UTF-8); its presence lists the symbol | overwritten |
+| `{lib}/symbols/{sym}` | symbol name (UTF-8); its presence lists the symbol (v1–v4) | overwritten |
+| `{lib}/symbols/.m` | `SymbolListManifest` (format version 5) | CAS-updated (`If-Match` / generation) |
+| `{lib}/symbols/.a/{sym}/{uuid}` | empty per-write add marker (format version 5) | created once, deleted on compaction |
+| `{lib}/symbols/.d/{sym}/{uuid}` | empty deletion tombstone (format version 5) | created once, deleted on compaction |
 | `{lib}/versions/{sym}/{version:020}` | `VersionRecord` | created once (atomic create) |
+| `{lib}/versions/{sym}/~d/{ts}_{uuid}` | pending version-deletion marker (format version 5) | created before delete, removed after `~e` |
+| `{lib}/versions/{sym}/~e` | random deletion-epoch nonce (format version 5) | overwritten on version delete |
 | `{lib}/index/{sym}/{uuid}` | `IndexRecord` | immutable |
 | `{lib}/data/{sym}/{uuid}` | `QDB4` columnar, Arrow IPC, or legacy Parquet segment | immutable |
 | `{lib}/snapshots/{snap}` | `SnapshotRecord` | created once |
@@ -34,6 +39,14 @@ numerically. The latest version is the highest-numbered version key.
 {"format_version": 1, "name": "research",
  "options": {"rows_per_segment": 100000, "columns_per_segment": 127, "compression": "lz4"}}
 ```
+
+Libraries created on local stores (`mem://`, `file://`, `lmdb://`) write `format_version: 1`.
+Libraries created on remote object stores (`s3://`, `r2://`, `gs://`, `az://`) write
+`format_version: 5` to opt into symbol-list compaction (`SymbolListManifest` and tombstones under
+`{lib}/symbols/`) and version-deletion epoch markers (`{lib}/versions/{sym}/~e`, which sort after
+all decimal version keys so readers can validate cached version lists with `ListObjectsV2`
+`start-after`). Existing v1–v4 remote libraries stay uncompacted and continue to work without
+migration.
 
 `compression` is `lz4`, `zstd` or `none`. It is a preference, applied per segment:
 
@@ -201,3 +214,48 @@ The index column (if any) followed by the group's columns, in schema order, as o
 {"format_version": 1, "name": "eod", "created_ns": 1730000000000000000,
  "metadata": "<base64>", "versions": [<VersionRecord>, ...]}
 ```
+
+### SymbolListManifest
+
+Used by libraries with `LibraryConfig.format_version >= 5` (created by default on remote object
+stores; also readable if copied to local disk):
+
+```json
+{"format_version": 5, "nonce": "8f2a...", "symbols": ["AAPL", "MSFT"]}
+```
+
+- Stored at `{lib}/symbols/.m`. Because name escaping encodes `.` as `%2E`, `.m`, `.a/...`, and
+  `.d/...` can never collide with any escaped symbol name (and any unknown dot-prefixed key is
+  ignored by readers).
+- Writers place a unique empty add marker at `{lib}/symbols/.a/{sym}/{uuid}` on commit (and
+  periodically trigger best-effort compaction so markers stay bounded on write-heavy workloads).
+  Deleting the last live version of a symbol writes a pre-emptive tombstone at
+  `{lib}/symbols/.d/{sym}/{uuid}` before removing the version objects and a second one after
+  (so a concurrent compaction during deletion cannot lose the tombstone).
+- `list_symbols` lists `{lib}/symbols/`, merges the manifest (if present) with any pending add
+  markers, checks every tombstoned symbol against `{lib}/versions/{sym}/` (keeping it if live
+  versions exist, dropping it otherwise), and—on remote stores, once at least 32 deltas accumulate
+  or tombstones exist alongside a manifest—verifies newly added symbols against
+  `{lib}/versions/{sym}/` and attempts a best-effort conditional PUT (`CreateNew` for the first
+  manifest, `put_if_match` using ETag and/or GCS generation from `GET` metadata thereafter) with a
+  fresh random `nonce`. Compaction errors (such as read-only credentials) never fail `list_symbols`,
+  and only the CAS winner deletes observed add markers first and observed tombstones only after
+  add-marker deletion succeeds.
+- Compaction needs a store that enforces these conditional PUTs (`If-None-Match: *`, `If-Match`,
+  or the GCS generation precondition), as S3, R2, GCS and Azure do. On a store that ignores them,
+  two compactors can both commit and the second can drop a symbol only the first one saw.
+
+### Version-list markers
+
+Libraries with `LibraryConfig.format_version >= 5` keep two kinds of marker next to the version
+records. Both sort after every decimal version key, and `~d/` sorts before `~e`:
+
+- Deleting versions writes `{lib}/versions/{sym}/~d/{unix_secs:012}_{uuid}`, deletes the version
+  records, overwrites `{lib}/versions/{sym}/~e` with a fresh random nonce, then removes its `~d/`
+  marker.
+- Readers cache a symbol's version list only when no `~d/` marker is present, and revalidate it
+  with a `start-after` listing from the second-newest cached version. That listing returns the
+  newest version, `~e` and any `~d/` marker; a changed `~e` or any `~d/` marker drops the cache.
+- A `~d/` marker older than one hour, by the clock of the client that sees it, is treated as left
+  by a crashed deleter and removed by the next delete of that symbol. This assumes deletes finish,
+  and client clocks agree, within an hour.

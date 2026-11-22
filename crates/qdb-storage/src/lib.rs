@@ -105,6 +105,19 @@ impl WriteValue {
     }
 }
 
+/// One object returned by [`Storage::list_entries`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListEntry {
+    pub key: String,
+    /// Backend content tag (e.g. S3/R2/Azure ETag) that changes whenever the object's contents
+    /// change, or `None` on backends without reliable content tags.
+    pub etag: Option<String>,
+    /// Backend object version / generation identifier (e.g. GCS generation required by
+    /// conditional `PutMode::Update`), or `None` when unused.
+    pub version: Option<String>,
+    pub size: u64,
+}
+
 /// A flat, ordered key space.
 ///
 /// Keys are `/`-separated UTF-8 strings made only of characters that are safe on every
@@ -114,14 +127,60 @@ pub trait Storage: Send + Sync + Debug {
     /// Fetch an object, or `None` if it does not exist.
     async fn get(&self, key: &str) -> Result<Option<Bytes>>;
 
+    /// Fetch an object along with its optional `(etag, version)` content tags for conditional
+    /// updates (e.g. S3/R2/Azure ETag and GCS `x-goog-generation`, which GCS listings omit).
+    async fn get_with_meta(
+        &self,
+        key: &str,
+    ) -> Result<Option<(Bytes, Option<String>, Option<String>)>> {
+        Ok(self.get(key).await?.map(|b| (b, None, None)))
+    }
+
     /// Write an object atomically.
     async fn put(&self, key: &str, value: Bytes, mode: PutMode) -> Result<()>;
+
+    /// Replace an existing object only if its current content tag / version matches.
+    /// Returns `Ok(true)` if updated, `Ok(false)` if the precondition failed, the object was
+    /// missing, or the backend does not support conditional updates.
+    async fn put_if_match(
+        &self,
+        _key: &str,
+        _value: Bytes,
+        _etag: Option<&str>,
+        _version: Option<&str>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
 
     /// Delete an object. Deleting a missing key is not an error.
     async fn delete(&self, key: &str) -> Result<()>;
 
     /// List every key starting with `prefix`, sorted ascending.
     async fn list(&self, prefix: &str) -> Result<Vec<String>>;
+
+    /// List every object starting with `prefix` along with its size and optional content tag,
+    /// sorted ascending by key.
+    async fn list_entries(&self, prefix: &str) -> Result<Vec<ListEntry>> {
+        Ok(self
+            .list(prefix)
+            .await?
+            .into_iter()
+            .map(|key| ListEntry {
+                key,
+                etag: None,
+                version: None,
+                size: 0,
+            })
+            .collect())
+    }
+
+    /// List every object starting with `prefix` whose key is strictly greater than `after`,
+    /// sorted ascending by key. On S3/R2/GCS/Azure this maps to `ListObjectsV2` `start-after`.
+    async fn list_entries_after(&self, prefix: &str, after: &str) -> Result<Vec<ListEntry>> {
+        let mut entries = self.list_entries(prefix).await?;
+        entries.retain(|e| e.key.as_str() > after);
+        Ok(entries)
+    }
 
     /// Fetch several objects, returned in the order given.
     ///
@@ -231,6 +290,12 @@ pub trait Storage: Send + Sync + Debug {
             self.delete(key).await?;
         }
         Ok(())
+    }
+
+    /// True when this store is a remote object store (S3, R2, Azure, GCS) where network round
+    /// trips dominate small metadata operations and backend ETags identify immutable content.
+    fn is_remote(&self) -> bool {
+        false
     }
 
     /// Short human-readable description, e.g. `lmdb:///data/qdb`.

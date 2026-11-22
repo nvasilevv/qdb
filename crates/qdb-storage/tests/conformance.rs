@@ -53,6 +53,55 @@ async fn check_backend(storage: Arc<dyn Storage>) {
         storage.list("lib/x/").await.unwrap(),
         vec!["lib/x/1", "lib/x/2"]
     );
+    let entries = storage.list_entries("lib/x/").await.unwrap();
+    let entry_keys: Vec<&str> = entries.iter().map(|e| e.key.as_str()).collect();
+    assert_eq!(entry_keys, vec!["lib/x/1", "lib/x/2"]);
+    let after = storage
+        .list_entries_after("lib/x/", "lib/x/1")
+        .await
+        .unwrap();
+    let after_keys: Vec<&str> = after.iter().map(|e| e.key.as_str()).collect();
+    assert_eq!(after_keys, vec!["lib/x/2"]);
+    assert!(
+        storage
+            .list_entries_after("lib/x/", "lib/x/2")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    if storage.is_remote() {
+        assert_eq!(entries[0].size, 3);
+        assert_eq!(entries[1].size, 4);
+        let etag = entries[0].etag.as_deref();
+        let version = entries[0].version.as_deref();
+        assert!(
+            etag.is_some() || version.is_some(),
+            "remote list_entries must include etag or version"
+        );
+        assert!(
+            storage
+                .put_if_match("lib/x/1", Bytes::from_static(b"one-cas"), etag, version)
+                .await
+                .unwrap(),
+            "put_if_match with current tag should succeed"
+        );
+        assert!(
+            !storage
+                .put_if_match("lib/x/1", Bytes::from_static(b"stale"), etag, version)
+                .await
+                .unwrap(),
+            "put_if_match with stale tag should return false"
+        );
+        assert_eq!(
+            storage.get("lib/x/1").await.unwrap().as_deref(),
+            Some(&b"one-cas"[..])
+        );
+        // Restore original payload for the rest of the conformance check.
+        storage
+            .put("lib/x/1", Bytes::from_static(b"one"), PutMode::Overwrite)
+            .await
+            .unwrap();
+    }
     assert_eq!(
         storage.list("lib/").await.unwrap(),
         vec!["lib/x/1", "lib/x/2", "lib/y/1"]
@@ -233,6 +282,42 @@ async fn check_backend(storage: Arc<dyn Storage>) {
 #[tokio::test]
 async fn memory_backend() {
     check_backend(qdb_storage::open("mem://").unwrap()).await;
+}
+
+#[tokio::test]
+async fn remote_object_storage_pool_entries_and_cas() {
+    use object_store::memory::InMemory;
+    use qdb_storage::ObjectStorage;
+
+    let store =
+        Arc::new(ObjectStorage::new(Arc::new(InMemory::new()), "mock-remote").with_remote(true));
+    assert!(store.is_remote());
+    check_backend(store.clone()).await;
+
+    // Exercise the download BufferPool (>= 64 KiB and <= 16 MiB on a remote store).
+    let payload = Bytes::from(
+        (0..(256 << 10))
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>(),
+    );
+    store
+        .put("pooled/a", payload.clone(), PutMode::Overwrite)
+        .await
+        .unwrap();
+    for _ in 0..4 {
+        let got = store.get("pooled/a").await.unwrap().unwrap();
+        assert_eq!(got, payload);
+        drop(got); // returns buffer to pool
+    }
+    let payload2 = Bytes::from(vec![0x5Au8; 128 << 10]);
+    store
+        .put("pooled/b", payload2.clone(), PutMode::Overwrite)
+        .await
+        .unwrap();
+    // Reusing a larger pooled buffer must expose only the exact payload length.
+    let got2 = store.get("pooled/b").await.unwrap().unwrap();
+    assert_eq!(got2.len(), payload2.len());
+    assert_eq!(got2, payload2);
 }
 
 #[tokio::test]

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{QdbError, Result};
 
 /// Newest format this build reads. Bumped on any change older readers cannot interpret.
-pub const FORMAT_VERSION: u32 = 4;
+pub const FORMAT_VERSION: u32 = 5;
 /// Format written for objects that use no newer-version features, so older readers keep working.
 pub(crate) const BASE_FORMAT_VERSION: u32 = 1;
 /// Index objects with windowed segment references (`SegmentEntry::offset`).
@@ -14,6 +14,8 @@ pub(crate) const WINDOWED_INDEX_FORMAT_VERSION: u32 = 2;
 pub(crate) const PARQUET_INDEX_FORMAT_VERSION: u32 = 3;
 /// Index objects referencing native columnar (`QDB4`) segments (`SegmentEntry::encoding`).
 pub(crate) const COLUMNAR_INDEX_FORMAT_VERSION: u32 = 4;
+/// Libraries on remote object stores that compact symbol markers into `{lib}/symbols/.m`.
+pub(crate) const SYMBOL_MANIFEST_FORMAT_VERSION: u32 = 5;
 
 pub const DEFAULT_ROWS_PER_SEGMENT: usize = 100_000;
 pub const DEFAULT_COLUMNS_PER_SEGMENT: usize = 127;
@@ -146,6 +148,15 @@ pub struct SnapshotRecord {
     #[serde(with = "b64_opt", default)]
     pub metadata: Option<Vec<u8>>,
     pub versions: Vec<VersionRecord>,
+}
+
+/// Compacted sorted list of live symbols on remote object stores (format version 5).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SymbolListManifest {
+    pub format_version: u32,
+    /// Random nonce so every committed manifest produces a distinct backend ETag.
+    pub nonce: String,
+    pub symbols: Vec<String>,
 }
 
 pub(crate) fn check_format(key: &str, version: u32) -> Result<()> {

@@ -793,14 +793,95 @@ impl PyLibrary {
             true,
         )?;
         let lib = self.inner.clone();
-        // Fast path for non-null fixed-width QDB4 reads on LMDB: decode straight from the mmap
-        // into one pyarrow pool buffer with zero intermediate column allocations or page faults.
-        let lib_direct = lib.clone();
-        let sym_direct = symbol.clone();
-        let opts_direct = options.clone();
-        if let Some(direct) = run(py, async move {
-            lib_direct
-                .try_prepare_direct_read(&sym_direct, &opts_direct, |v, s| {
+        let preserve_dicts = pandas_block && object_strings;
+        if lib.is_pinned_storage() || !lib.is_remote_storage() {
+            // Fast path for non-null fixed-width QDB4 reads on LMDB: decode straight from the mmap
+            // into one pyarrow pool buffer with zero intermediate column allocations or page faults.
+            // Other local stores (`mem://`, `file://`) take the general read below.
+            let lib_direct = lib.clone();
+            let sym_direct = symbol.clone();
+            let opts_direct = options.clone();
+            if let Some(direct) = run(py, async move {
+                lib_direct
+                    .try_prepare_direct_read(&sym_direct, &opts_direct, |v, s| {
+                        if pandas_block {
+                            pandas_block::supports_direct_pandas_schema(v, s)
+                        } else {
+                            pandas_block::supports_direct_arrow_schema(s)
+                        }
+                    })
+                    .await
+            })? {
+                let version = Py::new(py, PyVersionInfo::from(direct.version().clone()))?;
+                let first_row = direct.first_row();
+                if pandas_block && let Some(layout) = pandas_block::layout_direct(&direct) {
+                    let (data, index, rows) = pandas_block::fill_direct(py, direct, &layout)?;
+                    let (index_unit, index_tz) = match layout.index {
+                        Some((u, tz)) => (Some(u.to_string()), tz),
+                        None => (None, None),
+                    };
+                    return Ok(PyReadResult {
+                        table: None,
+                        version,
+                        first_row,
+                        block: Some((data.unbind(), index.map(Bound::unbind))),
+                        mixed: None,
+                        arrow_pool: None,
+                        block_dtype: Some(layout.code.to_string()),
+                        block_columns: layout.labels,
+                        block_column_index_name: layout.column_index_name,
+                        block_index_name: layout.index_label,
+                        block_rows: rows,
+                        index_unit,
+                        index_tz,
+                        index_dtype: None,
+                    });
+                }
+                if !pandas_block
+                    && let Some(layout) = pandas_block::layout_arrow_pool_direct(&direct)
+                {
+                    let schema = PySchema::new(direct.schema().clone());
+                    let rows = layout.rows;
+                    let (buf, spans) = pandas_block::fill_arrow_pool_direct(py, direct, &layout)?;
+                    return Ok(PyReadResult {
+                        table: None,
+                        version,
+                        first_row,
+                        block: None,
+                        mixed: None,
+                        arrow_pool: Some((buf.unbind(), schema, spans, rows)),
+                        block_dtype: None,
+                        block_columns: Vec::new(),
+                        block_column_index_name: None,
+                        block_index_name: None,
+                        block_rows: 0,
+                        index_unit: None,
+                        index_tz: None,
+                        index_dtype: None,
+                    });
+                }
+                // Drop pinned LMDB transaction off-GIL before falling back.
+                py.detach(|| drop(direct));
+            }
+            let result = run(py, async move {
+                if preserve_dicts {
+                    lib.read_preserving_string_dicts(&symbol, options).await
+                } else {
+                    lib.read(&symbol, options).await
+                }
+            })?;
+            return read_result(py, result, pandas_block, object_strings, None);
+        }
+
+        // Remote stores (S3, R2, GCS, Azure): plan once, attempting pipelined direct decode into a
+        // pyarrow pool buffer when eligible, and reusing the plan (and any already-fetched segment
+        // bytes) on fallback.
+        let lib_stream = lib.clone();
+        let sym_stream = symbol.clone();
+        let opts_stream = options.clone();
+        let prepared = match run(py, async move {
+            lib_stream
+                .prepare_streaming_direct_read(&sym_stream, &opts_stream, |v, s| {
                     if pandas_block {
                         pandas_block::supports_direct_pandas_schema(v, s)
                     } else {
@@ -809,63 +890,71 @@ impl PyLibrary {
                 })
                 .await
         })? {
-            let version = Py::new(py, PyVersionInfo::from(direct.version().clone()))?;
-            let first_row = direct.first_row();
-            if pandas_block && let Some(layout) = pandas_block::layout_direct(&direct) {
-                let (data, index, rows) = pandas_block::fill_direct(py, direct, &layout)?;
-                let (index_unit, index_tz) = match layout.index {
-                    Some((u, tz)) => (Some(u.to_string()), tz),
-                    None => (None, None),
-                };
-                return Ok(PyReadResult {
-                    table: None,
-                    version,
-                    first_row,
-                    block: Some((data.unbind(), index.map(Bound::unbind))),
-                    mixed: None,
-                    arrow_pool: None,
-                    block_dtype: Some(layout.code.to_string()),
-                    block_columns: layout.labels,
-                    block_column_index_name: layout.column_index_name,
-                    block_index_name: layout.index_label,
-                    block_rows: rows,
-                    index_unit,
-                    index_tz,
-                    index_dtype: None,
-                });
+            qdb_core::DirectPlanOrFallback::Direct(plan) => {
+                let version = Py::new(py, PyVersionInfo::from(plan.version().clone()))?;
+                let first_row = plan.first_row();
+                if pandas_block && let Some(layout) = pandas_block::layout_direct_streaming(&plan) {
+                    match pandas_block::fill_direct_streaming(py, plan, &layout, runtime())? {
+                        Ok((data, index, rows)) => {
+                            let (index_unit, index_tz) = match layout.index {
+                                Some((u, tz)) => (Some(u.to_string()), tz),
+                                None => (None, None),
+                            };
+                            return Ok(PyReadResult {
+                                table: None,
+                                version,
+                                first_row,
+                                block: Some((data.unbind(), index.map(Bound::unbind))),
+                                mixed: None,
+                                arrow_pool: None,
+                                block_dtype: Some(layout.code.to_string()),
+                                block_columns: layout.labels,
+                                block_column_index_name: layout.column_index_name,
+                                block_index_name: layout.index_label,
+                                block_rows: rows,
+                                index_unit,
+                                index_tz,
+                                index_dtype: None,
+                            });
+                        }
+                        Err(fallback) => fallback,
+                    }
+                } else if !pandas_block
+                    && let Some(layout) = pandas_block::layout_arrow_pool_streaming(&plan)
+                {
+                    let schema = PySchema::new(plan.schema().clone());
+                    let rows = layout.rows;
+                    match pandas_block::fill_arrow_pool_streaming(py, plan, &layout, runtime())? {
+                        Ok((buf, spans)) => {
+                            return Ok(PyReadResult {
+                                table: None,
+                                version,
+                                first_row,
+                                block: None,
+                                mixed: None,
+                                arrow_pool: Some((buf.unbind(), schema, spans, rows)),
+                                block_dtype: None,
+                                block_columns: Vec::new(),
+                                block_column_index_name: None,
+                                block_index_name: None,
+                                block_rows: 0,
+                                index_unit: None,
+                                index_tz: None,
+                                index_dtype: None,
+                            });
+                        }
+                        Err(fallback) => fallback,
+                    }
+                } else {
+                    plan.into_fallback()
+                }
             }
-            if !pandas_block && let Some(layout) = pandas_block::layout_arrow_pool_direct(&direct) {
-                let schema = PySchema::new(direct.schema().clone());
-                let rows = layout.rows;
-                let (buf, spans) = pandas_block::fill_arrow_pool_direct(py, direct, &layout)?;
-                return Ok(PyReadResult {
-                    table: None,
-                    version,
-                    first_row,
-                    block: None,
-                    mixed: None,
-                    arrow_pool: Some((buf.unbind(), schema, spans, rows)),
-                    block_dtype: None,
-                    block_columns: Vec::new(),
-                    block_column_index_name: None,
-                    block_index_name: None,
-                    block_rows: 0,
-                    index_unit: None,
-                    index_tz: None,
-                    index_dtype: None,
-                });
-            }
-            // Drop pinned LMDB transaction off-GIL before falling back.
-            py.detach(|| drop(direct));
-        }
-
-        let preserve_dicts = pandas_block && object_strings;
+            qdb_core::DirectPlanOrFallback::Fallback(fallback) => fallback,
+        };
+        let allow_views = options.allow_views;
         let result = run(py, async move {
-            if preserve_dicts {
-                lib.read_preserving_string_dicts(&symbol, options).await
-            } else {
-                lib.read(&symbol, options).await
-            }
+            lib.read_prepared(prepared, allow_views, preserve_dicts)
+                .await
         })?;
         read_result(py, result, pandas_block, object_strings, None)
     }

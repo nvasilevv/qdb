@@ -3,7 +3,7 @@ from __future__ import annotations
 import pickle
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING, Any
 
 import pandas as pd
@@ -116,7 +116,7 @@ def _as_of(as_of: AsOf) -> dict[str, Any]:
 
 
 def _created(ns: int) -> pd.Timestamp:
-    return pd.Timestamp(ns, unit="ns", tz="UTC")
+    return pd.Timestamp(ns, tz=UTC)
 
 
 def _pack(metadata: Any) -> bytes | None:
@@ -474,7 +474,7 @@ class Library:
     def list_versions(self, symbol: str | None = None) -> list[VersionInfo]:
         """Live versions, newest first, for one symbol or every symbol."""
         return [
-            VersionInfo(symbol=s, version=v, created=_created(c), snapshots=list(snaps))
+            VersionInfo(symbol=s, version=v, created=_created(c), snapshots=snaps)
             for s, v, c, snaps in self._inner.list_versions(symbol)
         ]
 

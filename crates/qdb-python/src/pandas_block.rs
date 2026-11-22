@@ -20,7 +20,7 @@ use arrow_schema::{DataType, Schema, TimeUnit};
 use pyo3::buffer::PyUntypedBuffer;
 use pyo3::ffi;
 use pyo3::prelude::*;
-use qdb_core::{DirectRead, ReadResult};
+use qdb_core::{DirectRead, ReadResult, StreamingDirectPlan};
 use serde::Deserialize;
 
 use crate::InvalidInput;
@@ -271,6 +271,11 @@ pub fn layout_direct(direct: &DirectRead) -> Option<Layout> {
     layout_direct_from(direct.version(), direct.schema())
 }
 
+/// Uniform numeric 2-D pandas block layout for a [`StreamingDirectPlan`].
+pub fn layout_direct_streaming(plan: &StreamingDirectPlan) -> Option<Layout> {
+    layout_direct_from(plan.version(), plan.schema())
+}
+
 fn layout_direct_from(
     version: &qdb_core::VersionRecord,
     schema: &arrow_schema::SchemaRef,
@@ -369,18 +374,29 @@ pub fn fill_direct<'py>(
 
 /// Pool-backed Arrow table layout for a [`DirectRead`].
 pub fn layout_arrow_pool_direct(direct: &DirectRead) -> Option<ArrowPoolLayout> {
-    let rows = direct.total_rows();
+    layout_arrow_pool_from_widths(direct.schema(), direct.widths(), direct.total_rows())
+}
+
+/// Pool-backed Arrow table layout for a [`StreamingDirectPlan`].
+pub fn layout_arrow_pool_streaming(plan: &StreamingDirectPlan) -> Option<ArrowPoolLayout> {
+    layout_arrow_pool_from_widths(plan.schema(), plan.widths(), plan.total_rows())
+}
+
+fn layout_arrow_pool_from_widths(
+    schema: &Schema,
+    widths: &[usize],
+    rows: usize,
+) -> Option<ArrowPoolLayout> {
     if rows == 0 {
         return None;
     }
-    let schema = direct.schema();
     let ncols = schema.fields().len();
     if ncols == 0 || schema.fields().iter().any(|f| has_extension_metadata(f)) {
         return None;
     }
     let mut spans = Vec::with_capacity(ncols);
     let mut offset = 0usize;
-    for &width in direct.widths() {
+    for &width in widths {
         offset = offset.checked_add(63)? & !63;
         let len = rows.checked_mul(width)?;
         spans.push((offset, len, width));
@@ -391,6 +407,92 @@ pub fn layout_arrow_pool_direct(direct: &DirectRead) -> Option<ArrowPoolLayout> 
         total_bytes: offset,
         rows,
     })
+}
+
+pub type BlockFill<'py> = (Bound<'py, PyAny>, Option<Bound<'py, PyAny>>, usize);
+
+/// Fetch and decode a [`StreamingDirectPlan`] straight into one column-major pyarrow pool block
+/// and optional index buffer. Returns `Ok(Ok((block, index, rows)))` on direct success, or
+/// `Ok(Err(PreparedRead))` if any segment requires the general fallback path (preserving the plan
+/// and any fetched whole-segment bytes).
+pub fn fill_direct_streaming<'py>(
+    py: Python<'py>,
+    plan: StreamingDirectPlan,
+    layout: &Layout,
+    runtime: &tokio::runtime::Runtime,
+) -> PyResult<Result<BlockFill<'py>, qdb_core::PreparedRead>> {
+    let rows = plan.total_rows();
+    let column_bytes = rows
+        .checked_mul(layout.item)
+        .ok_or_else(|| InvalidInput::new_err("result buffer too large"))?;
+    let total_block_bytes = column_bytes
+        .checked_mul(layout.data.len())
+        .ok_or_else(|| InvalidInput::new_err("result buffer too large"))?;
+    let (block, block_ptr) = pool_buffer(py, total_block_bytes)?;
+    let index = if layout.index.is_some() {
+        let index_bytes = rows
+            .checked_mul(8)
+            .ok_or_else(|| InvalidInput::new_err("result buffer too large"))?;
+        Some(pool_buffer(py, index_bytes)?)
+    } else {
+        None
+    };
+    let index_ptr = index.as_ref().map(|(_, p)| *p);
+    let mut dests = vec![(0usize, 0usize); plan.widths().len()];
+    if let Some(ptr) = index_ptr {
+        dests[0] = (ptr, rows * 8);
+    }
+    for (j, &pos) in layout.data.iter().enumerate() {
+        dests[pos] = (block_ptr + j * column_bytes, column_bytes);
+    }
+    let fallback = py
+        .detach(|| {
+            let ptrs: Vec<(*mut u8, usize)> =
+                dests.into_iter().map(|(p, l)| (p as *mut u8, l)).collect();
+            // SAFETY: `ptrs` points to freshly allocated disjoint pyarrow pool buffers that stay
+            // alive until `fetch_and_decode_into` (and its `DrainGuard`) completes.
+            runtime.block_on(unsafe { plan.fetch_and_decode_into(&ptrs) })
+        })
+        .map_err(crate::to_py)?;
+    if let Some(prepared) = fallback {
+        return Ok(Err(prepared));
+    }
+    Ok(Ok((block, index.map(|(b, _)| b), rows)))
+}
+
+/// Fetch and decode a [`StreamingDirectPlan`] straight into one combined pyarrow memory-pool
+/// buffer. Returns `Ok(Ok((buffer, spans)))` on direct success, or `Ok(Err(PreparedRead))` if
+/// any segment requires the general fallback path.
+pub fn fill_arrow_pool_streaming<'py>(
+    py: Python<'py>,
+    plan: StreamingDirectPlan,
+    layout: &ArrowPoolLayout,
+    runtime: &tokio::runtime::Runtime,
+) -> PyResult<Result<ArrowPoolFill<'py>, qdb_core::PreparedRead>> {
+    let (buffer, base_ptr) = pool_buffer(py, layout.total_bytes)?;
+    let dests: Vec<(usize, usize)> = layout
+        .spans
+        .iter()
+        .map(|&(off, len, _)| (base_ptr + off, len))
+        .collect();
+    let fallback = py
+        .detach(|| {
+            let ptrs: Vec<(*mut u8, usize)> =
+                dests.into_iter().map(|(p, l)| (p as *mut u8, l)).collect();
+            // SAFETY: `ptrs` points to disjoint 64-byte-aligned column spans inside `buffer`,
+            // alive until `fetch_and_decode_into` (and its `DrainGuard`) completes.
+            runtime.block_on(unsafe { plan.fetch_and_decode_into(&ptrs) })
+        })
+        .map_err(crate::to_py)?;
+    if let Some(prepared) = fallback {
+        return Ok(Err(prepared));
+    }
+    let col_spans = layout
+        .spans
+        .iter()
+        .map(|&(off, len, _)| (off, len))
+        .collect();
+    Ok(Ok((buffer, col_spans)))
 }
 
 /// Decode a [`DirectRead`] straight into one combined pyarrow memory-pool buffer.

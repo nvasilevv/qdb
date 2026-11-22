@@ -450,7 +450,9 @@ fn cloud<S: ObjectStore>(
         }
         None => ObjectStorage::new(Arc::new(store), base),
     };
-    let mut storage = storage.with_read_concurrency(read_concurrency);
+    let mut storage = storage
+        .with_read_concurrency(read_concurrency)
+        .with_remote(true);
     // The store's read memory budget (see [`crate::ReadBudget`]).
     if let Some(bytes) = uri.size_param("read_memory")? {
         storage = storage.with_read_memory(bytes);

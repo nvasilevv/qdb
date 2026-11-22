@@ -490,12 +490,21 @@ impl Library {
         make: impl Fn(u64) -> VersionRecord,
     ) -> Result<VersionRecord, CommitError> {
         let batched = self.storage.prefers_batched_writes();
+        let v5_layout = self.uses_v5_layout();
         let symbol_entry = || {
-            (
-                self.keys.symbol(symbol),
-                bytes::Bytes::from(symbol.to_string()),
-                PutMode::Overwrite,
-            )
+            if v5_layout {
+                (
+                    self.keys.symbol_add(symbol),
+                    bytes::Bytes::new(),
+                    PutMode::Overwrite,
+                )
+            } else {
+                (
+                    self.keys.symbol(symbol),
+                    bytes::Bytes::from(symbol.to_string()),
+                    PutMode::Overwrite,
+                )
+            }
         };
         for _ in 0..MAX_COMMIT_ATTEMPTS {
             let next = match base {
@@ -544,6 +553,12 @@ impl Library {
                                 error: e.into(),
                                 committed: true,
                             })?;
+                        if v5_layout
+                            && self.storage.is_remote()
+                            && self.meta_cache.should_compact_after_commit(&self.name)
+                        {
+                            let _ = self.list_symbols().await;
+                        }
                     }
                     return Ok(record);
                 }

@@ -4,15 +4,17 @@ use qdb_storage::{PutMode, Storage, StorageError};
 
 use crate::error::{QdbError, Result};
 use crate::keys::{self, LibraryKeys, REGISTRY_PREFIX};
-use crate::library::Library;
+use crate::library::{Library, MetaCache};
 use crate::model::{
-    BASE_FORMAT_VERSION, LibraryConfig, LibraryOptions, check_format, from_json, to_json,
+    BASE_FORMAT_VERSION, LibraryConfig, LibraryOptions, SYMBOL_MANIFEST_FORMAT_VERSION,
+    check_format, from_json, to_json,
 };
 
 /// Entry point: a storage location holding any number of libraries.
 #[derive(Debug, Clone)]
 pub struct Arctic {
     storage: Arc<dyn Storage>,
+    meta_cache: Arc<MetaCache>,
 }
 
 impl Arctic {
@@ -22,7 +24,10 @@ impl Arctic {
     }
 
     pub fn with_storage(storage: Arc<dyn Storage>) -> Self {
-        Self { storage }
+        Self {
+            storage,
+            meta_cache: Arc::new(MetaCache::default()),
+        }
     }
 
     pub fn storage(&self) -> &Arc<dyn Storage> {
@@ -40,8 +45,13 @@ impl Arctic {
     pub async fn create_library(&self, name: &str, options: LibraryOptions) -> Result<Library> {
         Self::validate_library_name(name)?;
         options.validate()?;
+        let format_version = if self.storage.is_remote() {
+            SYMBOL_MANIFEST_FORMAT_VERSION
+        } else {
+            BASE_FORMAT_VERSION
+        };
         let config = LibraryConfig {
-            format_version: BASE_FORMAT_VERSION,
+            format_version,
             name: name.to_string(),
             options: options.clone(),
         };
@@ -58,6 +68,8 @@ impl Arctic {
                 self.storage.clone(),
                 name.to_string(),
                 options,
+                format_version,
+                self.meta_cache.clone(),
             )),
             Err(StorageError::AlreadyExists(_)) => Err(QdbError::LibraryExists(name.to_string())),
             Err(e) => Err(e.into()),
@@ -77,6 +89,8 @@ impl Arctic {
             self.storage.clone(),
             config.name,
             config.options,
+            config.format_version,
+            self.meta_cache.clone(),
         ))
     }
 
