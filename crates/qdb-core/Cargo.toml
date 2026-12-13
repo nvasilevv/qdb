@@ -4,6 +4,7 @@ description = "QDB storage engine: versioned, Arrow-native dataframe storage"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [features]
 default = ["lmdb", "s3", "azure", "gcp"]

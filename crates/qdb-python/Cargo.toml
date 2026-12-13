@@ -4,6 +4,7 @@ description = "Python bindings for QDB"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [lib]
 name = "_qdb"
